@@ -263,7 +263,7 @@ pub fn env_pairs(global: &[EnvVar], own: &[EnvVar], id: &str) -> Vec<(String, St
     out
 }
 
-fn find_program(exe: &str) -> Option<PathBuf> {
+pub fn find_program(exe: &str) -> Option<PathBuf> {
     let p = PathBuf::from(exe);
     if p.is_absolute() || exe.contains('\\') || exe.contains('/') {
         return p.is_file().then_some(p);
@@ -297,20 +297,26 @@ pub fn check(p: &WorkspaceProfile, perms: &Permissions) -> Value {
     };
     let entry = |kind: &str, i: usize, name: &Option<String>, cmd: &[String], warnings: &mut Vec<String>| -> Value {
         let exe = cmd.first().cloned().unwrap_or_default();
-        let found = find_program(&exe.replace("{workspace_dir}", "C:\\"));
+        // A program inside the workspace state folder can only be checked once the workspace exists.
+        let in_workspace = exe.contains("{workspace_dir}");
+        let found = if in_workspace { None } else { find_program(&exe) };
         let allowed = perms.check_app(&exe).is_ok();
-        let store = exe.to_ascii_lowercase().contains(r"\windowsapps\");
+        // Store app aliases are often short names on PATH: look at the resolved path too.
+        let store = exe.to_ascii_lowercase().contains(r"\windowsapps\") || found.as_ref().map(|p| p.to_string_lossy().to_ascii_lowercase().contains(r"\windowsapps\")).unwrap_or(false);
         let browser = cmd.iter().any(|a| a.starts_with("--remote-debugging-port"));
         let udd = cmd.iter().find_map(|a| a.strip_prefix("--user-data-dir=")).map(String::from);
-        if found.is_none() {
+        if found.is_none() && !in_workspace {
             warnings.push(format!("{kind}[{i}] {exe:?} was not found on this PC"));
+        }
+        if store {
+            warnings.push(format!("{kind}[{i}] {exe:?} is a Microsoft Store app alias: it would open on the user's own desktop, so it is refused"));
         }
         if let Some(u) = &udd {
             if browser && !u.contains("{workspace_dir}") {
                 warnings.push(format!("{kind}[{i}] opens the browser profile folder {u}: a browser opens one profile in one process, so close the browser that uses it (or use a copy)"));
             }
         }
-        let state = if !allowed || store { "blocked" } else if found.is_none() { "missing" } else { "ready" };
+        let state = if !allowed || store { "blocked" } else if in_workspace { "checked_at_start" } else if found.is_none() { "missing" } else { "ready" };
         json!({"kind": kind, "index": i, "name": name, "program": exe, "resolved": found, "allowed": allowed, "store_app": store, "browser": browser, "user_data_dir": udd, "state": state})
     };
     let mut caps = vec![];
@@ -326,7 +332,7 @@ pub fn check(p: &WorkspaceProfile, perms: &Permissions) -> Value {
         }
     }
     let session = crate::win::session_id();
-    let ok = shape.is_ok() && caps.iter().all(|c| c["state"] == "ready") && session != 0;
+    let ok = shape.is_ok() && caps.iter().all(|c| c["state"] == "ready" || c["state"] == "checked_at_start") && session != 0;
     json!({
         "id": p.id,
         "ok": ok,

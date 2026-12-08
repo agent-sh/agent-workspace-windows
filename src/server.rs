@@ -910,7 +910,7 @@ fn step_of(action: &str, p: &impl Serialize) -> Value {
 /// Tools that run whatever the live control mode (stopping things, the control switch itself,
 /// the recipe book and the viewer). All other tools that are not read-only are blocked while
 /// paused or read_only; tools with dry_run are allowed with dry_run=true.
-const UNGUARDED: &[&str] = &["workspace_stop", "workspace_kill_app", "mcp_control_update", "workspace_open_viewer"];
+const UNGUARDED: &[&str] = &["workspace_stop", "workspace_kill_app", "mcp_control_update", "workspace_open_viewer", "workspace_close_viewer"];
 
 impl Server {
     fn guard_unless(&self, dry_run: Option<bool>) -> Option<CallToolResult> {

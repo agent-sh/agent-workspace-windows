@@ -932,9 +932,37 @@ pub struct Pty {
     pub input: HANDLE,
     /// Read end: the console's output as VT sequences.
     pub output: HANDLE,
+    closed: std::sync::atomic::AtomicBool,
 }
 unsafe impl Send for Pty {}
 unsafe impl Sync for Pty {}
+
+impl Pty {
+    /// Close the pseudo console (ends conhost; the output pipe then reaches EOF) and the input
+    /// pipe. Safe to call more than once.
+    pub fn close_console(&self) {
+        if !self.closed.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            unsafe {
+                windows_sys::Win32::System::Console::ClosePseudoConsole(self.hpc);
+                CloseHandle(self.input);
+            }
+        }
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl Drop for Pty {
+    fn drop(&mut self) {
+        self.close_console();
+        unsafe {
+            CloseHandle(self.output);
+            CloseHandle(self.process);
+        }
+    }
+}
 
 /// Start a command in a new pseudo console of cols x rows on a desktop, inside a job.
 #[allow(clippy::too_many_arguments)]
@@ -1021,7 +1049,7 @@ pub fn spawn_pty(desktop_name: &str, command_line: &str, cwd: Option<&str>, job:
         ResumeThread(pi.hThread);
         CloseHandle(pi.hThread);
     }
-    Ok(Pty { pid: pi.dwProcessId, process: pi.hProcess, hpc, input: in_w, output: out_r })
+    Ok(Pty { pid: pi.dwProcessId, process: pi.hProcess, hpc, input: in_w, output: out_r, closed: std::sync::atomic::AtomicBool::new(false) })
 }
 
 /// Exit code of a process handle, None while it runs.
@@ -1057,9 +1085,7 @@ pub fn read_handle(h: HANDLE, buf: &mut [u8]) -> Result<usize> {
     Ok(n as usize)
 }
 
-pub fn close_pty(p: &Pty) {
-    unsafe {
-        windows_sys::Win32::System::Console::ClosePseudoConsole(p.hpc);
-        CloseHandle(p.input);
-    }
+/// Wait for a process handle to be signalled (the process ended).
+pub fn wait_handle(h: HANDLE) {
+    unsafe { WaitForSingleObject(h, u32::MAX) };
 }

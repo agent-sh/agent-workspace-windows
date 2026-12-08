@@ -10,12 +10,39 @@ use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::System::Diagnostics::ToolHelp::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
-const APPS: &[&str] = &["revit.exe"];
+/// What a build's setup says and sets up (AW_SETUP_PROFILE at build time; see build.rs).
+struct Profile {
+    apps: Vec<String>,
+    recipes: String,
+    rtl: bool,
+    title: String,
+    ask: String,
+    done: String,
+    done_reopen: String,
+    failed: String,
+}
+
+fn profile() -> Profile {
+    let p: Value = serde_json::from_str(crate::guides::SETUP_PROFILE).unwrap_or(json!({}));
+    let s = |k: &str, d: &str| p[k].as_str().unwrap_or(d).to_string();
+    Profile {
+        apps: p["apps"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default(),
+        recipes: s("recipes", r"Documents\agent-recipes"),
+        rtl: p["rtl"].as_bool().unwrap_or(false),
+        title: s("title", "Claude"),
+        ask: s("ask", "Install the agent workspace for Claude on this PC?\n\nClaude will be able to work in apps in a hidden window of its own, without moving your mouse.\nClaude will close and reopen by itself."),
+        done: s("done", "Installed. Claude has reopened and is ready."),
+        done_reopen: s("done_reopen", "Installed.\nIf Claude is open, quit it (also from the icon by the clock) and open it again."),
+        failed: s("failed", "Setup did not finish. Send a screenshot of this message to whoever set this up."),
+    }
+}
 
 fn msg(text: &str, flags: u32) -> i32 {
+    let p = profile();
     let t = win::wide(text);
-    let c = win::wide("Claude");
-    unsafe { MessageBoxW(std::ptr::null_mut(), t.as_ptr(), c.as_ptr(), flags | MB_RTLREADING | MB_RIGHT | MB_SETFOREGROUND | MB_TOPMOST) }
+    let c = win::wide(&p.title);
+    let rtl = if p.rtl { MB_RTLREADING | MB_RIGHT } else { 0 };
+    unsafe { MessageBoxW(std::ptr::null_mut(), t.as_ptr(), c.as_ptr(), flags | rtl | MB_SETFOREGROUND | MB_TOPMOST) }
 }
 
 fn env_path(k: &str) -> Result<PathBuf> {
@@ -110,22 +137,17 @@ fn hide_console() {
 
 pub fn run() -> Result<()> {
     hide_console();
-    let ask = "להתקין את סביבת העבודה של Claude במחשב?\n\nClaude יוכל לעבוד ב-Revit בחלון נסתר משלו, בלי להזיז לך את העכבר.\nClaude ייסגר וייפתח מחדש לבד.";
-    if msg(ask, MB_OKCANCEL | MB_ICONQUESTION) != IDOK {
+    let p = profile();
+    if msg(&p.ask, MB_OKCANCEL | MB_ICONQUESTION) != IDOK {
         return Ok(());
     }
     match install() {
         Ok(restarted) => {
-            let done = if restarted {
-                "ההתקנה הסתיימה. Claude נפתח מחדש ומוכן."
-            } else {
-                "ההתקנה הסתיימה.\nאם Claude פתוח: סגרי אותו (גם מהסמל ליד השעון) ופתחי מחדש."
-            };
-            msg(done, MB_OK | MB_ICONINFORMATION);
+            msg(if restarted { &p.done } else { &p.done_reopen }, MB_OK | MB_ICONINFORMATION);
             Ok(())
         }
         Err(e) => {
-            msg(&format!("ההתקנה לא הצליחה. שלחי צילום מסך של ההודעה הזו לאבי.\n\n{e:#}"), MB_OK | MB_ICONERROR);
+            msg(&format!("{}\n\n{e:#}", p.failed), MB_OK | MB_ICONERROR);
             Err(e)
         }
     }
@@ -146,9 +168,13 @@ pub fn install() -> Result<bool> {
     if me != target {
         std::fs::copy(&me, &target).with_context(|| format!("could not copy to {}", target.display()))?;
     }
+    let p = profile();
     let perm = dir.join("permissions.json");
-    std::fs::write(&perm, serde_json::to_vec_pretty(&json!({"apps": APPS}))?)?;
-    let recipes = env_path("USERPROFILE")?.join("Documents").join("Claude-Notes").join("recipes");
+    std::fs::write(&perm, serde_json::to_vec_pretty(&json!({"apps": p.apps}))?)?;
+    let mut recipes = env_path("USERPROFILE")?;
+    for part in p.recipes.split(['\\', '/']).filter(|x| !x.is_empty()) {
+        recipes.push(part);
+    }
     std::fs::create_dir_all(&recipes)?;
     let guides = crate::guides::install_bundled()?;
     let cfg = env_path("APPDATA")?.join("Claude").join("claude_desktop_config.json");

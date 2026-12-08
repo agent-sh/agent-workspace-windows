@@ -92,7 +92,7 @@ fn refresh() {
         Ok((img, _, _)) => {
             let (w, h) = (img.width() as i32, img.height() as i32);
             let mut bgra = img.into_raw();
-            for px in bgra.chunks_exact_mut(4) {
+            for px in bgra.as_chunks_mut::<4>().0 {
                 px.swap(0, 2);
             }
             Frame { w, h, bgra, status: format!("{id}: {mode}   P pause  R resume  S stop") }

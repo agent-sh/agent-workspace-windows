@@ -800,7 +800,17 @@ pub fn spawn_captured(desktop_name: &str, command_line: &str, cwd: Option<&str>,
     if ok == 0 {
         bail!("CreateProcessW failed for {command_line:?}: error {e}");
     }
-    let run_job = create_anon_job()?;
+    let run_job = match create_anon_job() {
+        Ok(j) => j,
+        Err(e) => {
+            unsafe {
+                TerminateProcess(pi.hProcess, 1);
+                CloseHandle(pi.hThread);
+                CloseHandle(pi.hProcess);
+            }
+            return Err(e);
+        }
+    };
     unsafe {
         if AssignProcessToJobObject(job.0, pi.hProcess) == 0 || AssignProcessToJobObject(run_job.0, pi.hProcess) == 0 {
             let e = last_error();

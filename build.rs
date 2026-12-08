@@ -30,5 +30,13 @@ fn main() {
         code.push_str(&format!("    ({rel:?}, {body:?}),\n"));
     }
     code.push_str("];\n");
+    // Optional setup profile for the double-click installer (who it is for, which apps,
+    // which words): AW_SETUP_PROFILE = path to a JSON file. Defaults are neutral English.
+    println!("cargo:rerun-if-env-changed=AW_SETUP_PROFILE");
+    let profile = env::var("AW_SETUP_PROFILE").ok().map(|p| {
+        println!("cargo:rerun-if-changed={p}");
+        fs::read_to_string(&p).expect("AW_SETUP_PROFILE unreadable")
+    });
+    code.push_str(&format!("pub const SETUP_PROFILE: &str = {:?};\n", profile.unwrap_or_else(|| "{}".into())));
     fs::write(Path::new(&env::var("OUT_DIR").unwrap()).join("bundled_guides.rs"), code).unwrap();
 }

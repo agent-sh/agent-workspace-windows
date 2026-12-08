@@ -32,6 +32,24 @@ The 2 s on UI Automation actions is Windows' own behaviour on a desktop that is 
 - The clipboard is shared with the user (window station wide); typing uses `WM_CHAR`, not the clipboard.
 - Not a sandbox: apps run as the user with the user's files and network.
 
+
+## Compared with agent-workspace-linux
+
+| Area | Linux | Windows (this repo) |
+|---|---|---|
+| Isolation | Own display server per workspace (6 backends: X11, i3, KWin, GNOME, Hyprland, COSMIC); private input, focus, clipboard | Own Win32 desktop in the user's session; private input and focus; clipboard shared with the user |
+| Daemon + IPC | Per-workspace daemon, Unix socket | Per-workspace daemon inside the hidden desktop, named pipe |
+| Apps | launch, run_app (stdout), terminal/TUI tools, app logs, wait_app, profiles with setup and startup apps | launch (job object), list, kill; software_render for WPF |
+| Browser | Workspace-owned Chrome over CDP: open, targets, snapshot, navigate, search results, click | none yet |
+| Windows | list, active, wait, focus/raise/minimize/show/move/resize/close, per-window screenshot | list, wait, focus, move/resize, close, per-window screenshot |
+| Input | click, move, drag, scroll, key, type, paste, clipboard get/set, pointer; *_window variants | click, drag, scroll, key, type (window filter instead of *_window tools) |
+| Accessibility | not exposed as tools | ui_tree, ui_find, ui_invoke, ui_set_value, ui_read (UI Automation) |
+| Speed features | none | workspace_batch (many steps, one screenshot), recipe book (recipe_save from the event log, recipe_run) |
+| Agent UX | agent_context, session_brief, task_plan, action_catalog, guardrails, manifest, artifacts, env, ipc_info, cleanup_stale | doctor, status, events |
+| Viewer | GPUI monitor, list/close viewers | Win32 mirror window with pause/resume/stop |
+| Setup | install.sh, npm, Codex page | double-click self-installer (optional build-time profile and bundled skills/guides) |
+| Control and permissions | live control, app allowlist ceiling | same model |
+
 ## Build
 
 Cross-compiled from Linux: `cargo build --release --target x86_64-pc-windows-gnu` (needs `mingw-w64`).
@@ -42,4 +60,4 @@ Cross-compiled from Linux: `cargo build --release --target x86_64-pc-windows-gnu
 { "mcpServers": { "agent-workspace": { "command": "C:\\path\\agent-workspace-windows.exe", "args": ["mcp"] } } }
 ```
 
-`agent-workspace-windows doctor` checks the machine. Options: `--permissions FILE` (`{"apps": ["revit.exe"]}` limits what can be launched), `AGENT_WORKSPACE_RECIPES` (recipe folder).
+`agent-workspace-windows doctor` checks the machine. Double-clicked, the exe installs itself for the current user and adds itself to Claude Desktop; build with `AW_SETUP_PROFILE=profile.json` (apps, recipe folder, dialog text, `rtl`) and `AW_BUNDLE_GUIDES=dir` (skills to install into `%USERPROFILE%\\.claude\\skills`) to tailor it. Options: `--permissions FILE` (`{"apps": ["revit.exe"]}` limits what can be launched), `AGENT_WORKSPACE_RECIPES` (recipe folder).

@@ -150,9 +150,10 @@ pub fn install() -> Result<bool> {
     std::fs::write(&perm, serde_json::to_vec_pretty(&json!({"apps": APPS}))?)?;
     let recipes = env_path("USERPROFILE")?.join("Documents").join("Claude-Notes").join("recipes");
     std::fs::create_dir_all(&recipes)?;
+    let guides = crate::guides::install_bundled()?;
     let cfg = env_path("APPDATA")?.join("Claude").join("claude_desktop_config.json");
     write_config(&cfg, &target, &perm, &recipes)?;
-    let log = format!("installed {} at {}; config {}\n", env!("CARGO_PKG_VERSION"), target.display(), cfg.display());
+    let log = format!("installed {} at {}; config {}; skill files {} in {}\n", env!("CARGO_PKG_VERSION"), target.display(), cfg.display(), guides, crate::guides::skills_dir().display());
     let _ = std::fs::write(dir.join("install.log"), log);
     Ok(restart_claude())
 }

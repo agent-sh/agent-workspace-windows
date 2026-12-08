@@ -1,9 +1,14 @@
 //! agent-workspace-windows: a hidden Windows desktop that an AI agent controls over MCP.
+// A windowed program: a double-click shows only the setup dialogs, no console. MCP still works
+// over the pipes Claude passes in; command-line subcommands attach to the caller's console.
+#![cfg_attr(windows, windows_subsystem = "windows")]
 
 #[cfg(windows)]
 mod actions;
 #[cfg(windows)]
 mod daemon;
+#[cfg(windows)]
+mod installer;
 #[cfg(windows)]
 mod recipes;
 #[cfg(windows)]
@@ -68,8 +73,18 @@ async fn main() -> Result<()> {
             perms_path = it.next().cloned();
         }
     }
+    if matches!(args.get(1).map(String::as_str), Some("doctor") | Some("version") | Some("--version") | Some("install")) {
+        unsafe { windows_sys::Win32::System::Console::AttachConsole(u32::MAX) };
+    }
     match args.get(1).map(String::as_str) {
-        Some("mcp") | None => server::serve(Permissions::load(perms_path)?).await,
+        Some("mcp") => server::serve(Permissions::load(perms_path)?).await,
+        // Double-clicked (no arguments): set up for this user.
+        None => installer::run(),
+        Some("install") => {
+            let restarted = installer::install()?;
+            println!("installed; Claude restarted: {restarted}");
+            Ok(())
+        }
         Some("doctor") => {
             println!("{}", serde_json::to_string_pretty(&server::doctor())?);
             Ok(())

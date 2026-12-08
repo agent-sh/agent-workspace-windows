@@ -170,8 +170,14 @@ pub fn window_match(step: &Value) -> WindowMatch {
     if wm.title_contains.is_none() {
         wm.title_contains = s(step, "title_contains").map(String::from);
     }
+    if wm.class_contains.is_none() {
+        wm.class_contains = s(step, "class_contains").map(String::from);
+    }
+    if wm.pid.is_none() {
+        wm.pid = i(step, "pid").map(|p| p as u32);
+    }
     if wm.app.is_none() {
-        wm.app = s(step, "app").map(String::from);
+        wm.app = s(step, "app").or_else(|| s(step, "app_id")).map(String::from);
     }
     wm
 }
@@ -563,8 +569,10 @@ pub fn clipboard_chord(key: &str, mods: &[u16]) -> Option<&'static str> {
 /// other control through UI Automation's TextPattern. With cut, the selection is also deleted.
 /// Returns the text and the route taken.
 fn read_selection(id: &str, ctx: &mut Ctx, m: &ws::Manifest, w: &win::WinInfo, cut: bool) -> Result<(String, &'static str, Option<String>)> {
+    // A cut deletes only a selection the private clipboard can hold: not empty, at most 64 KiB.
+    let fits = |t: &str| !t.is_empty() && t.len() <= ws::CLIPBOARD_MAX;
     if is_workspace_browser(m, w) {
-        let (t, deleted) = crate::browser::selection(id, cut)?;
+        let (t, deleted) = crate::browser::selection(id, cut, ws::CLIPBOARD_MAX)?;
         return Ok((t, if cut && deleted { "browser_selection+delete" } else { "browser_selection" }, None));
     }
     let t = win::focus_of(keyboard_target(m, w, ctx)?);
@@ -576,7 +584,7 @@ fn read_selection(id: &str, ctx: &mut Ctx, m: &ws::Manifest, w: &win::WinInfo, c
             let all = win::get_text_utf16(t);
             let (a, b) = (a.min(all.len()), b.min(all.len()));
             let text = String::from_utf16_lossy(&all[a..b]);
-            if cut && !text.is_empty() {
+            if cut && fits(&text) {
                 win::replace_sel(t, "");
             }
             return Ok((text, if cut { "edit_em_getsel+em_replacesel" } else { "edit_em_getsel" }, Some(cls)));
@@ -584,7 +592,7 @@ fn read_selection(id: &str, ctx: &mut Ctx, m: &ws::Manifest, w: &win::WinInfo, c
     }
     // Rich text controls end lines with a bare \r; keep the usual \n.
     let text = crate::uia::selection_text(&m.desktop, t as isize as i64)?.replace("\r\n", "\n").replace('\r', "\n");
-    if cut && !text.is_empty() {
+    if cut && fits(&text) {
         let raw = t as isize;
         let del = win::vk("delete").unwrap_or(0x2E);
         win::on_desktop(&m.desktop, move || win::post_key(raw as _, del, &[], 1).map(|_| ()))??;
@@ -750,6 +758,17 @@ mod tests {
         let b = w(2, "*Main Form", "WindowsForms10.Window.8.app.0.y_r13_ad1");
         assert_eq!(lasting_target(&a, &[w(3, "Untitled - Notepad", "Notepad")]), vec![("class_contains", "WindowsForms10.Window".to_string())]);
         assert_eq!(lasting_target(&b, std::slice::from_ref(&a)), vec![("class_contains", "WindowsForms10.Window".to_string()), ("title_contains", "Main Form".to_string())]);
+    }
+
+    #[test]
+    fn top_level_window_fields_are_read() {
+        let wm = window_match(&json!({"action": "key", "class_contains": "Notepad", "title_contains": "doc", "pid": 5, "app_id": "form"}));
+        assert_eq!(wm.class_contains.as_deref(), Some("Notepad"));
+        assert_eq!(wm.title_contains.as_deref(), Some("doc"));
+        assert_eq!(wm.pid, Some(5));
+        assert_eq!(wm.app.as_deref(), Some("form"));
+        let nested = window_match(&json!({"action": "key", "window": {"class_contains": "Edit"}, "class_contains": "Other"}));
+        assert_eq!(nested.class_contains.as_deref(), Some("Edit"));
     }
 
     #[test]

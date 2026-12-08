@@ -878,13 +878,14 @@ pub fn insert_text(id: &str, text: &str) -> Result<Value> {
 
 const SELECTION_JS: &str = r##"(() => {
   const cut = __CUT__;
+  const fits = (t) => t.length > 0 && new TextEncoder().encode(t).length <= __MAX__;
   const e = document.activeElement;
   if (e && (e.tagName === "INPUT" || e.tagName === "TEXTAREA") && typeof e.selectionStart === "number") {
     if (e.type === "password") throw new Error("copying from a password field is blocked");
     const a = e.selectionStart, b = e.selectionEnd;
     const t = e.value.slice(a, b);
     let deleted = false;
-    if (cut && t && !e.readOnly && !e.disabled) {
+    if (cut && fits(t) && !e.readOnly && !e.disabled) {
       e.setRangeText("", a, b, "end");
       e.dispatchEvent(new Event("input", { bubbles: true }));
       deleted = true;
@@ -894,7 +895,7 @@ const SELECTION_JS: &str = r##"(() => {
   const s = window.getSelection();
   const t = s ? s.toString() : "";
   let deleted = false;
-  if (cut && t && e && e.isContentEditable) {
+  if (cut && fits(t) && e && e.isContentEditable) {
     document.execCommand("delete");
     deleted = true;
   }
@@ -902,10 +903,10 @@ const SELECTION_JS: &str = r##"(() => {
 })()"##;
 
 /// The selected text of the page in front (the focused field's selection, else the page
-/// selection), read through DevTools; with cut, an editable selection is deleted.
-pub fn selection(id: &str, cut: bool) -> Result<(String, bool)> {
+/// selection), read through DevTools; with cut, an editable selection that fits in max_bytes is deleted.
+pub fn selection(id: &str, cut: bool, max_bytes: usize) -> Result<(String, bool)> {
     let mut last = None;
     let (_b, _t, mut w) = page(id, &json!({}), &mut last)?;
-    let v = w.eval(&SELECTION_JS.replace("__CUT__", if cut { "true" } else { "false" }))?;
+    let v = w.eval(&SELECTION_JS.replace("__CUT__", if cut { "true" } else { "false" }).replace("__MAX__", &max_bytes.to_string()))?;
     Ok((v["text"].as_str().unwrap_or("").to_string(), v["deleted"] == true))
 }

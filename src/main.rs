@@ -8,6 +8,8 @@ mod actions;
 #[cfg(windows)]
 mod daemon;
 #[cfg(windows)]
+mod guides;
+#[cfg(windows)]
 mod installer;
 #[cfg(windows)]
 mod recipes;

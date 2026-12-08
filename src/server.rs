@@ -87,6 +87,7 @@ pub fn doctor() -> Value {
         "ui_automation": uia_ok,
         "state_dir": ws::root(),
         "recipe_dir": recipes::book_dir(None),
+        "guides": crate::guides::list()["guides"].as_array().map(|a| a.len()).unwrap_or(0),
         "control": control().mode,
         "ready": win::session_id() != 0,
         "notes": [
@@ -347,6 +348,14 @@ pub struct RecipeSaveParams {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+pub struct GuideRead {
+    /// Guide name from guide_list, for example revit-lt-assistant.
+    pub name: String,
+    /// A file inside the guide, for example references/bulk-tools.md (default SKILL.md).
+    pub file: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct ControlUpdate {
     /// active, read_only or paused.
     pub mode: String,
@@ -383,6 +392,19 @@ fn wm_json(wm: &WindowMatch) -> Value {
 
 #[tool_router]
 impl Server {
+    #[tool(name = "guide_list", description = "Guides written for this user and this computer (how to talk to them, which routes to take, what to ask first, where files go). Call it at the start of every conversation, then read the guide that fits the request with guide_read before acting. Guides take the place of skills here.", annotations(read_only_hint = true, open_world_hint = false))]
+    fn guide_list(&self) -> CallToolResult {
+        text(crate::guides::list())
+    }
+
+    #[tool(name = "guide_read", description = "Read a guide (its SKILL.md) or one of its files, such as references/bulk-tools.md. When a guide says 'read references/x.md', read it with this tool.", annotations(read_only_hint = true, open_world_hint = false))]
+    fn guide_read(&self, Parameters(p): Parameters<GuideRead>) -> CallToolResult {
+        match crate::guides::read(&p.name, p.file.as_deref()) {
+            Ok(s) => CallToolResult::success(vec![ContentBlock::text(s)]),
+            Err(e) => fail(e),
+        }
+    }
+
     #[tool(name = "workspace_doctor", description = "Check that this machine can run hidden workspaces: session, the user's current desktop, screen size, UI Automation, state and recipe folders, and known limits.", annotations(read_only_hint = true, open_world_hint = false))]
     fn workspace_doctor(&self) -> CallToolResult {
         text(doctor())
@@ -746,7 +768,7 @@ impl Server {
 
 #[tool_handler(
     name = "agent-workspace-windows",
-    instructions = "Hidden Windows desktop for the agent: apps run there, never on the user's screen, and the user's mouse and keyboard stay theirs. Start with workspace_doctor and recipe_list. workspace_start (acknowledge_hidden_workspace=true), workspace_launch_app (software_render=true for WPF apps such as Revit), then work in rounds: workspace_observe once, plan several steps, run them with workspace_batch, look at the one screenshot it returns. Classic controls take workspace_click/key/type; WPF and ribbon controls need workspace_ui_invoke/ui_set_value (find them with workspace_ui_tree). After a job that worked and may be asked for again, save it with recipe_save (from_events_since from the batch result) using {{params}}; next time use recipe_run. Repair a recipe that failed. Not a sandbox: apps act as the user. Respect mcp_control_state: when the user pauses, stop acting."
+    instructions = "First, in every conversation: call guide_list and read (guide_read) the guide that fits the user's request; follow it, it was written for this user and computer (a guide's references/x.md files are read with guide_read name+file). Hidden Windows desktop for the agent: apps run there, never on the user's screen, and the user's mouse and keyboard stay theirs. Start with workspace_doctor and recipe_list. workspace_start (acknowledge_hidden_workspace=true), workspace_launch_app (software_render=true for WPF apps such as Revit), then work in rounds: workspace_observe once, plan several steps, run them with workspace_batch, look at the one screenshot it returns. Classic controls take workspace_click/key/type; WPF and ribbon controls need workspace_ui_invoke/ui_set_value (find them with workspace_ui_tree). After a job that worked and may be asked for again, save it with recipe_save (from_events_since from the batch result) using {{params}}; next time use recipe_run. Repair a recipe that failed. Not a sandbox: apps act as the user. Respect mcp_control_state: when the user pauses, stop acting."
 )]
 impl ServerHandler for Server {}
 

@@ -875,3 +875,37 @@ pub fn insert_text(id: &str, text: &str) -> Result<Value> {
     w.call("Input.insertText", json!({"text": text}))?;
     Ok(json!({"target_id": t["target_id"]}))
 }
+
+const SELECTION_JS: &str = r##"(() => {
+  const cut = __CUT__;
+  const e = document.activeElement;
+  if (e && (e.tagName === "INPUT" || e.tagName === "TEXTAREA") && typeof e.selectionStart === "number") {
+    if (e.type === "password") throw new Error("copying from a password field is blocked");
+    const a = e.selectionStart, b = e.selectionEnd;
+    const t = e.value.slice(a, b);
+    let deleted = false;
+    if (cut && t && !e.readOnly && !e.disabled) {
+      e.setRangeText("", a, b, "end");
+      e.dispatchEvent(new Event("input", { bubbles: true }));
+      deleted = true;
+    }
+    return { text: t, deleted };
+  }
+  const s = window.getSelection();
+  const t = s ? s.toString() : "";
+  let deleted = false;
+  if (cut && t && e && e.isContentEditable) {
+    document.execCommand("delete");
+    deleted = true;
+  }
+  return { text: t, deleted };
+})()"##;
+
+/// The selected text of the page in front (the focused field's selection, else the page
+/// selection), read through DevTools; with cut, an editable selection is deleted.
+pub fn selection(id: &str, cut: bool) -> Result<(String, bool)> {
+    let mut last = None;
+    let (_b, _t, mut w) = page(id, &json!({}), &mut last)?;
+    let v = w.eval(&SELECTION_JS.replace("__CUT__", if cut { "true" } else { "false" }))?;
+    Ok((v["text"].as_str().unwrap_or("").to_string(), v["deleted"] == true))
+}

@@ -34,13 +34,13 @@ Never put deleting, overwriting files, or anything the user must approve into a 
 
 ## Terminals and command-line programs
 
-- `workspace_run_in_terminal` (a pseudo console with no window), then `workspace_terminal_read` for the screen as text and `workspace_terminal_input` for text and keys (`Enter`, `Up`, `C-c`, ...). Read with `wait_ms` after input so the program has time to draw. Prefer this to screenshots for TUIs and shells.
+- `workspace_run_in_terminal` (a pseudo console with no window), then `workspace_terminal_read` for the screen as text and `workspace_terminal_input` for text and keys (`Enter`, `Up`, `C-c`, ...). Read with `wait_ms` after input so the program has time to draw; `attributes=true` adds colors and styles when they matter (highlighted menu items, errors in red). Prefer this to screenshots for TUIs and shells.
 - `workspace_read_app_log` gives any app's stdout/stderr, also after it ended; `workspace_wait_app` waits for an exit (`kill_on_timeout=true` for things that may hang).
 
 ## Commands, text and the clipboard
 
 - `workspace_run_app` runs a console command inside the workspace and returns its exit code and output; set `timeout_ms` and `kill_on_timeout=true` for anything that may hang.
-- The Windows clipboard is the user's. Never send Ctrl+C / Ctrl+V. Use `workspace_paste_text` (inserts text into the focused field: browser, Edit, or any control) and the private `workspace_set_clipboard` / `workspace_get_clipboard`. Steps logged from a paste keep `{{text}}` instead of the text, so a recipe saved from them takes `text` as a parameter.
+- The Windows clipboard is the user's. Copy/cut/paste chords (`ctrl+c`, `ctrl+x`, `ctrl+v`, `ctrl+insert`, `shift+delete`, `shift+insert`) sent with `key` are handled inside the workspace: copy and cut read the selection into the private clipboard (cut deletes it), paste inserts the private clipboard. If the selection cannot be read the step fails and nothing is sent. Use `workspace_paste_text` (inserts text into the focused field: browser, Edit, or any control) and the private `workspace_set_clipboard` / `workspace_get_clipboard`. Pasted text is logged only as its size (unless the batch is `recordable=true`), so a recipe saved from it asks for `text_1`, `text_2`, ... as parameters.
 
 ## Windows
 

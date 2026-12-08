@@ -126,11 +126,11 @@ fn slug(name: &str) -> Result<String> {
     Ok(s)
 }
 
-fn path_of(dir: &PathBuf, name: &str) -> Result<PathBuf> {
+fn path_of(dir: &std::path::Path, name: &str) -> Result<PathBuf> {
     Ok(dir.join(format!("{}.json", slug(name)?)))
 }
 
-pub fn list(dir: &PathBuf) -> Vec<Value> {
+pub fn list(dir: &std::path::Path) -> Vec<Value> {
     let mut out = vec![];
     if let Ok(rd) = fs::read_dir(dir) {
         for e in rd.flatten() {
@@ -145,13 +145,13 @@ pub fn list(dir: &PathBuf) -> Vec<Value> {
     out
 }
 
-pub fn get(dir: &PathBuf, name: &str) -> Result<Recipe> {
+pub fn get(dir: &std::path::Path, name: &str) -> Result<Recipe> {
     let p = path_of(dir, name)?;
     let s = fs::read_to_string(&p).with_context(|| format!("no recipe {name:?} in {}", dir.display()))?;
     Ok(serde_json::from_str(&s)?)
 }
 
-pub fn put(dir: &PathBuf, r: &Recipe) -> Result<PathBuf> {
+pub fn put(dir: &std::path::Path, r: &Recipe) -> Result<PathBuf> {
     fs::create_dir_all(dir)?;
     let p = path_of(dir, &r.name)?;
     let tmp = p.with_extension("json.tmp");
@@ -160,7 +160,7 @@ pub fn put(dir: &PathBuf, r: &Recipe) -> Result<PathBuf> {
     Ok(p)
 }
 
-pub fn delete(dir: &PathBuf, name: &str) -> Result<bool> {
+pub fn delete(dir: &std::path::Path, name: &str) -> Result<bool> {
     let p = path_of(dir, name)?;
     Ok(fs::remove_file(p).is_ok())
 }
@@ -214,7 +214,7 @@ fn fill(v: &Value, params: &Map<String, Value>) -> Value {
     }
 }
 
-pub fn run(id: &str, dir: &PathBuf, name: &str, args: Map<String, Value>, max_width: Option<u32>, perms: &Permissions, recordable: bool) -> Result<BatchOut> {
+pub fn run(id: &str, dir: &std::path::Path, name: &str, args: Map<String, Value>, max_width: Option<u32>, perms: &Permissions, recordable: bool) -> Result<BatchOut> {
     let mut r = get(dir, name)?;
     let mut params = r.params.clone();
     for (k, v) in args {
@@ -254,7 +254,73 @@ pub fn run(id: &str, dir: &PathBuf, name: &str, args: Map<String, Value>, max_wi
     Ok(out)
 }
 
-pub fn save(id: Option<&str>, dir: &PathBuf, mut r: Recipe, from_events_since: Option<u64>, replace: bool) -> Result<(PathBuf, Recipe, bool)> {
+fn session_app_id(v: &Value) -> bool {
+    v.as_str().map(|s| s.strip_prefix("app-").map(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit())).unwrap_or(false)).unwrap_or(false)
+}
+
+fn stable_name(v: Option<&Value>) -> bool {
+    v.map(|v| v.as_str().map(|t| !t.is_empty()).unwrap_or(false) && !session_app_id(v)).unwrap_or(false)
+}
+
+/// Does the step name a window, but only by ids that belong to one session (window_id, pid,
+/// generated app id "app-N")? Such a target is gone in a new workspace.
+pub fn session_only_target(step: &Value) -> bool {
+    let window = step.get("window").filter(|w| w.is_object());
+    let get = |k: &str| window.and_then(|w| w.get(k)).filter(|v| !v.is_null()).or_else(|| step.get(k));
+    let named = |k: &str| get(k).map(|v| !v.is_null()).unwrap_or(false);
+    let stable = ["title_contains", "class_contains", "app_id", "app"].iter().any(|k| stable_name(get(k)));
+    let any = ["window_id", "pid", "title_contains", "class_contains", "app_id", "app"].iter().any(|k| named(k));
+    any && !stable
+}
+
+const POINTER_ACTIONS: &[&str] = &["click", "double_click", "right_click", "move", "drag", "scroll"];
+
+/// Every step that names its window must do so in a lasting way, or the recipe would act on
+/// another window (or, for pointer steps, click at workspace coordinates) next time.
+pub fn check_lasting_targets(steps: &[Value]) -> Result<()> {
+    for (index, step) in steps.iter().enumerate() {
+        if !session_only_target(step) {
+            continue;
+        }
+        let action = step.get("action").and_then(|a| a.as_str()).unwrap_or("").to_ascii_lowercase();
+        if POINTER_ACTIONS.contains(&action.as_str()) {
+            bail!("step {index} ({action}) uses coordinates relative to a window named only by window_id, pid or app id, which a new workspace will not have; add title_contains, class_contains or app (the launch name) to that step so the recipe clicks the same place");
+        }
+        bail!("step {index} ({action}) names its window only by window_id, pid or app id, which a new workspace will not have, so the recipe would act on another window; add title_contains, class_contains or app (the launch name) to that step");
+    }
+    Ok(())
+}
+
+/// Remove window_id, pid and generated app ids (they belong to one session) from a step that
+/// also names its window in a lasting way. Returns whether anything was removed.
+pub fn strip_session_ids(step: &mut Value) -> bool {
+    let mut stripped = false;
+    let mut clean = |o: &mut serde_json::Map<String, Value>| {
+        for k in ["window_id", "pid"] {
+            if o.remove(k).map(|v| !v.is_null()).unwrap_or(false) {
+                stripped = true;
+            }
+        }
+        for k in ["app", "app_id"] {
+            if o.get(k).map(session_app_id).unwrap_or(false) {
+                o.remove(k);
+                stripped = true;
+            }
+        }
+    };
+    if let Some(o) = step.get_mut("window").and_then(|w| w.as_object_mut()) {
+        clean(o);
+        o.retain(|_, v| !v.is_null());
+    }
+    if let Some(o) = step.as_object_mut() {
+        clean(o);
+        // empty fields that tools filled in say nothing in a recipe
+        o.retain(|_, v| !v.is_null());
+    }
+    stripped
+}
+
+pub fn save(id: Option<&str>, dir: &std::path::Path, mut r: Recipe, from_events_since: Option<u64>, replace: bool) -> Result<(PathBuf, Recipe, bool, bool)> {
     if r.steps.is_empty() {
         let since = from_events_since.ok_or_else(|| anyhow!("give steps, or from_events_since with a workspace id"))?;
         let id = id.ok_or_else(|| anyhow!("from_events_since needs the workspace id"))?;
@@ -266,6 +332,14 @@ pub fn save(id: Option<&str>, dir: &PathBuf, mut r: Recipe, from_events_since: O
         for p in text_params {
             r.params.entry(p).or_insert(Value::Null);
         }
+    }
+    if r.steps.iter().any(|s| s.get("action").and_then(|a| a.as_str()).map(|a| a.trim().is_empty()).unwrap_or(true)) {
+        bail!("every step must be an object with an \"action\"");
+    }
+    check_lasting_targets(&r.steps)?;
+    let mut stripped = false;
+    for s in r.steps.iter_mut() {
+        stripped |= strip_session_ids(s);
     }
     let existing = get(dir, &r.name).ok();
     if existing.is_some() && !replace {
@@ -283,5 +357,39 @@ pub fn save(id: Option<&str>, dir: &PathBuf, mut r: Recipe, from_events_since: O
     }
     r.updated = now;
     let p = put(dir, &r)?;
-    Ok((p, r, existing.is_some()))
+    Ok((p, r, existing.is_some(), stripped))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn session_only_targets_are_found() {
+        assert!(session_only_target(&json!({"action": "key", "window_id": 7})));
+        assert!(session_only_target(&json!({"action": "key", "app": "app-3"})));
+        assert!(session_only_target(&json!({"action": "key", "window": {"window_id": 7, "title_contains": null}})));
+        assert!(!session_only_target(&json!({"action": "key", "window_id": 7, "class_contains": "Notepad"})));
+        assert!(!session_only_target(&json!({"action": "key", "app": "form"})));
+        assert!(!session_only_target(&json!({"action": "key", "key": "enter"})));
+    }
+
+    #[test]
+    fn lasting_targets_are_required() {
+        let e = check_lasting_targets(&[json!({"action": "Click", "x": 1, "y": 2, "window_id": 7})]).unwrap_err().to_string();
+        assert!(e.starts_with("step 0 (click) uses coordinates"), "{e}");
+        let e = check_lasting_targets(&[json!({"action": "close_window", "window_id": 7})]).unwrap_err().to_string();
+        assert!(e.contains("would act on another window"), "{e}");
+        assert!(check_lasting_targets(&[json!({"action": "close_window", "window_id": 7, "class_contains": "Notepad"})]).is_ok());
+    }
+
+    #[test]
+    fn session_ids_are_stripped() {
+        let mut s = json!({"action": "key", "window_id": 7, "pid": 9, "app": "app-2", "class_contains": "Notepad", "window": {"window_id": 7, "title_contains": "doc"}});
+        assert!(strip_session_ids(&mut s));
+        assert_eq!(s, json!({"action": "key", "class_contains": "Notepad", "window": {"title_contains": "doc"}}));
+        let mut keep = json!({"action": "key", "app": "form", "repeat": null, "window": {"title_contains": "a", "class_contains": null}});
+        assert!(!strip_session_ids(&mut keep));
+        assert_eq!(keep, json!({"action": "key", "app": "form", "window": {"title_contains": "a"}}));
+    }
 }

@@ -132,6 +132,7 @@ pub fn read(id: &str, step: &Value) -> Result<Value> {
         std::thread::sleep(Duration::from_millis(ms.clamp(0, 10_000) as u64));
     }
     let keep = step.get("preserve_trailing_spaces").and_then(|x| x.as_bool()).unwrap_or(false);
+    let attributes = step.get("attributes").and_then(|x| x.as_bool()).unwrap_or(false);
     with_term(id, step, |tid, t| {
         let p = t.screen.lock().unwrap_or_else(|e| e.into_inner());
         let sc = p.screen();
@@ -147,6 +148,7 @@ pub fn read(id: &str, step: &Value) -> Result<Value> {
         }
         let (cr, cc) = sc.cursor_position();
         let code = win::exit_code(t.pty.process);
+        let styled = if attributes { Some((0..last).map(|r| styled_line(sc, r as u16, t.cols, keep)).collect::<Vec<_>>()) } else { None };
         Ok(json!({
             "terminal_id": tid,
             "app_id": t.app_id,
@@ -158,8 +160,67 @@ pub fn read(id: &str, step: &Value) -> Result<Value> {
             "exit_code": code,
             "text": rows[..last].join("\n"),
             "lines": rows[..last].to_vec(),
+            "styled_lines": styled,
         }))
     })
+}
+
+fn color(c: vt100::Color) -> Value {
+    match c {
+        vt100::Color::Default => Value::Null,
+        vt100::Color::Idx(i) => json!(i),
+        vt100::Color::Rgb(r, g, b) => json!(format!("#{r:02x}{g:02x}{b:02x}")),
+    }
+}
+
+/// One screen row as runs of cells that share attributes: text plus fg/bg (palette index,
+/// "#rrggbb", or absent for the default) and bold, dim, italic, underline, inverse when set.
+fn styled_line(sc: &vt100::Screen, row: u16, cols: u16, keep: bool) -> Vec<Value> {
+    let mut runs: Vec<(Value, String)> = vec![];
+    for col in 0..cols {
+        let Some(cell) = sc.cell(row, col) else { continue };
+        if cell.is_wide_continuation() {
+            continue;
+        }
+        let mut a = serde_json::Map::new();
+        for (k, v) in [("fg", color(cell.fgcolor())), ("bg", color(cell.bgcolor()))] {
+            if !v.is_null() {
+                a.insert(k.into(), v);
+            }
+        }
+        for (k, on) in [("bold", cell.bold()), ("dim", cell.dim()), ("italic", cell.italic()), ("underline", cell.underline()), ("inverse", cell.inverse())] {
+            if on {
+                a.insert(k.into(), json!(true));
+            }
+        }
+        let attrs = Value::Object(a);
+        let ch = if cell.has_contents() { cell.contents().to_string() } else { " ".to_string() };
+        match runs.last_mut() {
+            Some((prev, text)) if *prev == attrs => text.push_str(&ch),
+            _ => runs.push((attrs, ch)),
+        }
+    }
+    if !keep {
+        // drop trailing default-styled blanks, as the plain text does
+        while let Some((a, text)) = runs.last_mut() {
+            if a.as_object().map(|o| o.is_empty()).unwrap_or(true) {
+                let trimmed = text.trim_end().to_string();
+                if trimmed.is_empty() {
+                    runs.pop();
+                    continue;
+                }
+                *text = trimmed;
+            }
+            break;
+        }
+    }
+    runs.into_iter()
+        .map(|(a, text)| {
+            let mut o = a.as_object().cloned().unwrap_or_default();
+            o.insert("text".into(), json!(text));
+            Value::Object(o)
+        })
+        .collect()
 }
 
 /// VT bytes for one key in tmux send-keys style: Enter, Escape, Tab, Space, BSpace, Delete,

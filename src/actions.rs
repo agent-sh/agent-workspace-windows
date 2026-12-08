@@ -20,6 +20,113 @@ pub struct Ctx {
     pub browser_target: Option<String>,
     /// Keep typed, pasted and set text in the event log (batches and recipes with recordable=true).
     pub recordable: bool,
+    /// Windows that steps of this batch named by session ids, so a step after the window
+    /// closed (wait_window_gone) is still logged with a lasting target.
+    pub named_windows: Vec<win::WinInfo>,
+}
+
+/// A window class without the parts that change from run to run: WinForms classes carry an
+/// app-domain hash (WindowsForms10.Window.8.app.0.2157fa0_r13_ad1), WPF classes a GUID
+/// (HwndWrapper[App.exe;;guid]), MFC/ATL classes addresses (Afx:00400000:8:...).
+pub fn stable_class(class: &str) -> String {
+    if let Some(rest) = class.strip_prefix("WindowsForms10.") {
+        return format!("WindowsForms10.{}", rest.split('.').next().unwrap_or(""));
+    }
+    if class.starts_with("HwndWrapper[") {
+        return class.split(';').next().unwrap_or(class).to_string();
+    }
+    for p in ["Afx:", "ATL:"] {
+        if class.starts_with(p) {
+            return p.to_string();
+        }
+    }
+    class.to_string()
+}
+
+/// A window title without volatile marks: unsaved stars and dots, "(Not Responding)", "Modified".
+pub fn stable_title(title: &str) -> String {
+    let mut t = title.trim().to_string();
+    loop {
+        let before = t.clone();
+        for p in ["*", "\u{25cf}", "\u{2022}"] {
+            if let Some(r) = t.strip_prefix(p) {
+                t = r.trim_start().to_string();
+            }
+        }
+        for s in ["*", "\u{25cf}", "\u{2022}", "(Not Responding)", "[Modified]", "- Modified", "(Modified)"] {
+            if let Some(r) = t.strip_suffix(s) {
+                t = r.trim_end().to_string();
+            }
+        }
+        if t == before {
+            return t;
+        }
+    }
+}
+
+/// The lasting target for a window: its stable class, plus title_contains (the stable title)
+/// when other windows of the workspace share that class and class + title is unique.
+pub fn lasting_target(w: &win::WinInfo, others: &[win::WinInfo]) -> Vec<(&'static str, String)> {
+    let class = stable_class(&w.class);
+    let lc = class.to_lowercase();
+    let same_class = |x: &win::WinInfo| !lc.is_empty() && x.class.to_lowercase().contains(&lc);
+    let mut all: Vec<&win::WinInfo> = others.iter().filter(|x| x.window_id != w.window_id).collect();
+    all.push(w);
+    let mut out = vec![];
+    if !class.is_empty() {
+        out.push(("class_contains", class.clone()));
+    }
+    if class.is_empty() || all.iter().filter(|x| same_class(x)).count() > 1 {
+        let title = stable_title(&w.title);
+        let lt = title.to_lowercase();
+        let unique = !title.is_empty() && all.iter().filter(|x| (class.is_empty() || same_class(x)) && x.title.to_lowercase().contains(&lt)).count() == 1;
+        if unique {
+            out.push(("title_contains", title));
+        }
+    }
+    out
+}
+
+/// The window a step names only by session ids (window_id, pid, generated app id), found
+/// before the step runs (close_window removes it), with the other windows of the workspace.
+fn session_named_window(id: &str, step: &Value, ctx: &mut Ctx) -> Option<(win::WinInfo, Vec<win::WinInfo>)> {
+    if !crate::recipes::session_only_target(step) {
+        return None;
+    }
+    let mut wm = window_match(step);
+    if wm.pid.is_none() {
+        wm.pid = i(step, "pid").map(|p| p as u32).or_else(|| step.get("window").and_then(|w| i(w, "pid")).map(|p| p as u32));
+    }
+    let (m, d) = ws::open(id).ok()?;
+    let visible = win::list_windows(&d, false);
+    if let Some(w) = ws::find_windows_ext(&m, &d, &wm, true).into_iter().next() {
+        ctx.named_windows.retain(|x| x.window_id != w.window_id);
+        ctx.named_windows.push(w.clone());
+        return Some((w, visible));
+    }
+    ctx.named_windows
+        .iter()
+        .rev()
+        .find(|x| wm.window_id.map(|i| i == x.window_id).unwrap_or(true) && wm.pid.map(|p| p == x.pid).unwrap_or(true))
+        .cloned()
+        .map(|w| (w, visible))
+}
+
+fn add_lasting_target(step: &mut Value, fields: &[(&'static str, String)]) {
+    for (k, v) in fields {
+        match step.get_mut("window").and_then(|w| w.as_object_mut()) {
+            Some(o) => {
+                if o.get(*k).map(|x| x.is_null()).unwrap_or(true) {
+                    o.insert(k.to_string(), json!(v));
+                }
+            }
+            None => {
+                if step.get(*k).map(|x| x.is_null()).unwrap_or(true) {
+                    step[*k] = json!(v);
+                }
+            }
+        }
+    }
 }
 
 /// Step fields that carry text the user may not want stored: left out of the event log unless
@@ -82,7 +189,7 @@ fn selector(step: &Value) -> Selector {
 
 fn modifiers(step: &Value) -> Result<Vec<u16>> {
     let raw: Vec<String> = match step.get("modifiers") {
-        Some(Value::String(s)) => s.split(|c| c == '+' || c == ',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect(),
+        Some(Value::String(s)) => s.split(['+', ',']).map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect(),
         Some(Value::Array(a)) => a.iter().filter_map(|x| x.as_str().map(String::from)).collect(),
         _ => vec![],
     };
@@ -197,6 +304,10 @@ pub fn run(id: &str, step: &Value, ctx: &mut Ctx, perms: &Permissions) -> Result
             };
             let code = win::vk(key).ok_or_else(|| anyhow!("unknown key {key:?}"))?;
             mods.extend(modifiers(step)?);
+            // Copy, cut and paste chords never reach the app: they would use the user's clipboard.
+            if let Some(op) = clipboard_chord(key, &mods) {
+                return clipboard_shortcut(id, step, ctx, op, &_m, &w);
+            }
             let tgt = keyboard_target(&_m, &w, ctx)? as isize;
             let rep = i(step, "repeat").unwrap_or(1) as u32;
             let t = win::on_desktop(&_m.desktop, move || win::post_key(tgt as _, code, &mods, rep).map(|h| h as isize))?? as i64;
@@ -431,6 +542,87 @@ pub fn active_window(id: &str) -> Result<Value> {
     })
 }
 
+/// Which clipboard operation a key chord is: ctrl+c / ctrl+insert copy, ctrl+x / shift+delete
+/// cut, ctrl+v / shift+insert paste. Other chords (with alt, or other keys) are not.
+pub fn clipboard_chord(key: &str, mods: &[u16]) -> Option<&'static str> {
+    let has = |name: &str| win::vk(name).map(|v| mods.contains(&v)).unwrap_or(false);
+    let (ctrl, shift, alt) = (has("ctrl"), has("shift"), has("alt") || has("win"));
+    if alt {
+        return None;
+    }
+    match (ctrl, shift, key.trim().to_ascii_lowercase().as_str()) {
+        (true, false, "c") | (true, false, "insert") | (true, false, "ins") => Some("copy"),
+        (true, false, "x") | (false, true, "delete") | (false, true, "del") => Some("cut"),
+        (true, false, "v") | (false, true, "insert") | (false, true, "ins") => Some("paste"),
+        _ => None,
+    }
+}
+
+/// The selection of the focused control in a workspace window, read without the clipboard:
+/// a workspace browser page through DevTools, an Edit control with EM_GETSEL + WM_GETTEXT, any
+/// other control through UI Automation's TextPattern. With cut, the selection is also deleted.
+/// Returns the text and the route taken.
+fn read_selection(id: &str, ctx: &mut Ctx, m: &ws::Manifest, w: &win::WinInfo, cut: bool) -> Result<(String, &'static str, Option<String>)> {
+    if is_workspace_browser(m, w) {
+        let (t, deleted) = crate::browser::selection(id, cut)?;
+        return Ok((t, if cut && deleted { "browser_selection+delete" } else { "browser_selection" }, None));
+    }
+    let t = win::focus_of(keyboard_target(m, w, ctx)?);
+    let cls = win::class(t);
+    let lc = cls.to_ascii_lowercase();
+    // Plain Edit controls (WinForms TextBox included); RichEdit counts line breaks differently, so it goes through UIA.
+    if lc == "edit" || lc.contains(".edit.") {
+        if let Some((a, b)) = win::edit_selection(t) {
+            let all = win::get_text_utf16(t);
+            let (a, b) = (a.min(all.len()), b.min(all.len()));
+            let text = String::from_utf16_lossy(&all[a..b]);
+            if cut && !text.is_empty() {
+                win::replace_sel(t, "");
+            }
+            return Ok((text, if cut { "edit_em_getsel+em_replacesel" } else { "edit_em_getsel" }, Some(cls)));
+        }
+    }
+    // Rich text controls end lines with a bare \r; keep the usual \n.
+    let text = crate::uia::selection_text(&m.desktop, t as isize as i64)?.replace("\r\n", "\n").replace('\r', "\n");
+    if cut && !text.is_empty() {
+        let raw = t as isize;
+        let del = win::vk("delete").unwrap_or(0x2E);
+        win::on_desktop(&m.desktop, move || win::post_key(raw as _, del, &[], 1).map(|_| ()))??;
+    }
+    Ok((text, if cut { "uia_text_selection+delete_key" } else { "uia_text_selection" }, Some(cls)))
+}
+
+/// Ctrl+C / Ctrl+X / Ctrl+V and their Insert/Delete forms, handled with the workspace's private
+/// clipboard: copy and cut store the selection there, paste inserts it. If the selection cannot
+/// be read, nothing is sent and the step fails.
+fn clipboard_shortcut(id: &str, step: &Value, ctx: &mut Ctx, op: &str, m: &ws::Manifest, w: &win::WinInfo) -> Result<Value> {
+    ctx.last_window = Some(w.window_id);
+    if op == "paste" {
+        let mut p = json!({"action": "paste", "window_id": w.window_id});
+        if let Some(method) = s(step, "method") {
+            p["method"] = json!(method);
+        }
+        let mut r = paste(id, &p, ctx)?;
+        r["shortcut"] = json!("paste");
+        r["route"] = r["method"].clone();
+        r["clipboard"] = json!("workspace (private); the user's clipboard was not used");
+        return Ok(r);
+    }
+    let (text, route, class) = read_selection(id, ctx, m, w, op == "cut").map_err(|e| anyhow!("{op} was not sent: the selection could not be read without the user's clipboard ({e})"))?;
+    if text.is_empty() {
+        bail!("{op} was not sent: nothing is selected in the focused control (the workspace clipboard is unchanged)");
+    }
+    if text.len() > ws::CLIPBOARD_MAX {
+        bail!("{op} was not sent: the selection is larger than the 64 KiB workspace clipboard");
+    }
+    std::fs::write(ws::clipboard_path(id), &text)?;
+    Ok(json!({"shortcut": op, "route": route, "chars": text.chars().count(), "to_class": class, "window": w.title, "clipboard": "workspace (private); the user's clipboard was not used"}))
+}
+
+fn is_workspace_browser(m: &ws::Manifest, w: &win::WinInfo) -> bool {
+    w.class.starts_with("Chrome_WidgetWin") && crate::browser::list(m).iter().any(|b| b.pid == w.pid || win::process_image(w.pid).eq_ignore_ascii_case(&win::process_image(b.pid)))
+}
+
 /// Insert text at the focus of a workspace window without the shared clipboard: a workspace
 /// browser page gets DevTools Input.insertText, Edit/RichEdit controls EM_REPLACESEL, anything
 /// else Unicode WM_CHAR. With no text, the workspace's private clipboard is pasted.
@@ -452,7 +644,7 @@ fn paste(id: &str, step: &Value, ctx: &mut Ctx) -> Result<Value> {
     let (m, _d, w) = target(id, step, ctx)?;
     ctx.last_window = Some(w.window_id);
     let wanted = s(step, "method").unwrap_or("auto");
-    let is_browser = w.class.starts_with("Chrome_WidgetWin") && crate::browser::list(&m).iter().any(|b| b.pid == w.pid || win::process_image(w.pid).eq_ignore_ascii_case(&win::process_image(b.pid)));
+    let is_browser = is_workspace_browser(&m, &w);
     if wanted == "browser" || (wanted == "auto" && is_browser) {
         let r = crate::browser::insert_text(id, &text)?;
         return Ok(json!({"pasted_chars": text.chars().count(), "method": "browser_insert_text", "detail": r, "window": w.title}));
@@ -495,6 +687,9 @@ pub fn run_logged(id: &str, step: &Value, ctx: &mut Ctx, perms: &Permissions) ->
         let exe = step.get("command").and_then(|c| c.as_array()).and_then(|a| a.first()).and_then(|x| x.as_str()).or_else(|| s(step, "terminal_program")).unwrap_or("cmd.exe");
         perms.check_app(exe)?;
     }
+    // A window named only by session ids is resolved before the step runs (close_window and
+    // wait_window_gone remove it), so the logged step carries a lasting target for recipes.
+    let named_before = session_named_window(id, step, ctx);
     let r = if crate::daemon::routed(&action) && std::env::var("AGENT_WORKSPACE_NO_DAEMON").is_err() {
         via_daemon(id, step)
     } else {
@@ -507,6 +702,12 @@ pub fn run_logged(id: &str, step: &Value, ctx: &mut Ctx, perms: &Permissions) ->
         // Typed, pasted and set text stays out of the log unless the batch is recordable;
         // the step keeps only its size, and recipe_save turns it into a {{text_N}} parameter.
         let mut shown = step.clone();
+        if ok {
+            // A window that appears during the step (wait_window) is found after it.
+            if let Some((w, others)) = named_before.or_else(|| session_named_window(id, step, ctx)) {
+                add_lasting_target(&mut shown, &lasting_target(&w, &others));
+            }
+        }
         if !ctx.recordable {
             if let Some(f) = private_field(&action) {
                 if let Some(t) = step.get(f).and_then(|t| t.as_str()) {
@@ -517,4 +718,53 @@ pub fn run_logged(id: &str, step: &Value, ctx: &mut Ctx, perms: &Permissions) ->
         ws::event(id, "step", json!({"ok": ok, "ms": ms, "step": shown, "recordable": ctx.recordable, "error": r.as_ref().err().map(|e| e.to_string())}));
     }
     r
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn w(id: i64, title: &str, class: &str) -> win::WinInfo {
+        win::WinInfo { window_id: id, title: title.into(), class: class.into(), pid: 1, x: 0, y: 0, width: 10, height: 10, visible: true, minimized: false, z: 0 }
+    }
+
+    #[test]
+    fn classes_lose_run_specific_parts() {
+        assert_eq!(stable_class("WindowsForms10.Window.8.app.0.2157fa0_r13_ad1"), "WindowsForms10.Window");
+        assert_eq!(stable_class("HwndWrapper[Revit.exe;;5a1b-guid]"), "HwndWrapper[Revit.exe");
+        assert_eq!(stable_class("Afx:00400000:8:00010003"), "Afx:");
+        assert_eq!(stable_class("Notepad"), "Notepad");
+    }
+
+    #[test]
+    fn titles_lose_unsaved_marks() {
+        assert_eq!(stable_title("*Untitled - Notepad"), "Untitled - Notepad");
+        assert_eq!(stable_title("report.docx * "), "report.docx");
+        assert_eq!(stable_title("\u{25cf} main.rs - Code"), "main.rs - Code");
+        assert_eq!(stable_title("Revit (Not Responding)"), "Revit");
+    }
+
+    #[test]
+    fn title_is_added_only_when_the_class_is_shared() {
+        let a = w(1, "Settings", "WindowsForms10.Window.8.app.0.x_r13_ad1");
+        let b = w(2, "*Main Form", "WindowsForms10.Window.8.app.0.y_r13_ad1");
+        assert_eq!(lasting_target(&a, &[w(3, "Untitled - Notepad", "Notepad")]), vec![("class_contains", "WindowsForms10.Window".to_string())]);
+        assert_eq!(lasting_target(&b, std::slice::from_ref(&a)), vec![("class_contains", "WindowsForms10.Window".to_string()), ("title_contains", "Main Form".to_string())]);
+    }
+
+    #[test]
+    fn clipboard_chords_are_recognised() {
+        let ctrl = win::vk("ctrl").unwrap();
+        let shift = win::vk("shift").unwrap();
+        let alt = win::vk("alt").unwrap();
+        assert_eq!(clipboard_chord("c", &[ctrl]), Some("copy"));
+        assert_eq!(clipboard_chord("insert", &[ctrl]), Some("copy"));
+        assert_eq!(clipboard_chord("x", &[ctrl]), Some("cut"));
+        assert_eq!(clipboard_chord("delete", &[shift]), Some("cut"));
+        assert_eq!(clipboard_chord("v", &[ctrl]), Some("paste"));
+        assert_eq!(clipboard_chord("insert", &[shift]), Some("paste"));
+        assert_eq!(clipboard_chord("c", &[ctrl, alt]), None);
+        assert_eq!(clipboard_chord("s", &[ctrl]), None);
+        assert_eq!(clipboard_chord("v", &[ctrl, shift]), None);
+    }
 }

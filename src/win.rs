@@ -32,6 +32,7 @@ const JOB_OBJECT_ALL_ACCESS: u32 = 0x001F_001F;
 const MK_LBUTTON: u32 = 0x0001;
 const MK_RBUTTON: u32 = 0x0002;
 const MK_MBUTTON: u32 = 0x0010;
+#[allow(clippy::upper_case_acronyms)]
 type BOOL = i32;
 
 /// An owned desktop handle.
@@ -150,8 +151,6 @@ pub fn terminate_job(job: &Job) -> bool {
 
 // ---------------------------------------------------------------- processes
 
-/// Start a program on a desktop, inside a job. The command line goes to CreateProcessW as is.
-
 /// A Unicode environment block: the current environment with overrides, or None for no overrides.
 pub fn env_block(overrides: &[(String, String)]) -> Option<Vec<u16>> {
     if overrides.is_empty() {
@@ -159,7 +158,7 @@ pub fn env_block(overrides: &[(String, String)]) -> Option<Vec<u16>> {
     }
     let mut vars: Vec<(String, String)> = std::env::vars().filter(|(k, _)| !overrides.iter().any(|(o, _)| o.eq_ignore_ascii_case(k))).collect();
     vars.extend(overrides.iter().cloned());
-    vars.sort_by(|a, b| a.0.to_uppercase().cmp(&b.0.to_uppercase()));
+    vars.sort_by_key(|a| a.0.to_uppercase());
     let mut out: Vec<u16> = Vec::new();
     for (k, v) in vars {
         out.extend(format!("{k}={v}").encode_utf16());
@@ -381,7 +380,7 @@ pub fn capture_window(h: HWND) -> Result<(i32, i32, Vec<u8>)> {
         bmi.bmiHeader.biHeight = -hh;
         bmi.bmiHeader.biPlanes = 1;
         bmi.bmiHeader.biBitCount = 32;
-        bmi.bmiHeader.biCompression = BI_RGB as u32;
+        bmi.bmiHeader.biCompression = BI_RGB;
         let mut bits: *mut c_void = null_mut();
         let bmp = CreateDIBSection(screen, &bmi, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
         if bmp.is_null() {
@@ -1088,4 +1087,27 @@ pub fn read_handle(h: HANDLE, buf: &mut [u8]) -> Result<usize> {
 /// Wait for a process handle to be signalled (the process ended).
 pub fn wait_handle(h: HANDLE) {
     unsafe { WaitForSingleObject(h, u32::MAX) };
+}
+
+/// The selection of an Edit control (UTF-16 indexes), read from EM_GETSEL's return value;
+/// None when the control is longer than that value can tell (65535 characters).
+pub fn edit_selection(h: HWND) -> Option<(usize, usize)> {
+    let r = unsafe { SendMessageW(h, 0x00B0, 0, 0) } as usize; // EM_GETSEL
+    let (a, b) = (r & 0xffff, (r >> 16) & 0xffff);
+    let len = unsafe { SendMessageW(h, WM_GETTEXTLENGTH, 0, 0) } as usize;
+    if len >= 0xffff {
+        return None;
+    }
+    Some((a.min(b), a.max(b)))
+}
+
+/// A control's text as UTF-16 units (indexes match EM_GETSEL).
+pub fn get_text_utf16(h: HWND) -> Vec<u16> {
+    unsafe {
+        let n = SendMessageW(h, WM_GETTEXTLENGTH, 0, 0) as usize;
+        let mut buf = vec![0u16; n + 1];
+        let got = SendMessageW(h, WM_GETTEXT, (n + 1) as WPARAM, buf.as_mut_ptr() as LPARAM) as usize;
+        buf.truncate(got.min(n));
+        buf
+    }
 }

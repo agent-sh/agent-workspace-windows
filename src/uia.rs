@@ -6,7 +6,7 @@ use anyhow::{anyhow, bail, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::VecDeque;
-use uiautomation::patterns::{UIExpandCollapsePattern, UIInvokePattern, UISelectionItemPattern, UITogglePattern, UIValuePattern};
+use uiautomation::patterns::{UIExpandCollapsePattern, UIInvokePattern, UISelectionItemPattern, UITextPattern, UITogglePattern, UIValuePattern};
 use uiautomation::types::Handle;
 use uiautomation::{UIAutomation, UIElement, UITreeWalker};
 
@@ -264,3 +264,16 @@ pub fn focus(desktop: &str, hwnd: i64, sel: Selector, max_depth: usize) -> Resul
     })
 }
 
+
+/// The selected text of a control through UI Automation's TextPattern (no clipboard).
+pub fn selection_text(desktop: &str, control: i64) -> Result<String> {
+    on_desktop(desktop, move |auto| {
+        let e = auto.element_from_handle(Handle::from(control as isize)).map_err(|e| anyhow!("control not reachable by UI Automation: {e}"))?;
+        let tp = e.get_pattern::<UITextPattern>().map_err(|_| anyhow!("the focused control has no UI Automation text pattern"))?;
+        let mut out = String::new();
+        for r in tp.get_selection().map_err(|e| anyhow!("{e}"))? {
+            out.push_str(&r.get_text(-1).map_err(|e| anyhow!("{e}"))?);
+        }
+        Ok(out)
+    })
+}

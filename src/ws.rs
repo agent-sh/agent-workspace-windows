@@ -261,6 +261,7 @@ pub fn command_line(command: &str, args: &[String], allow: &crate::Permissions) 
     Ok(line)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn launch(id: &str, command: &str, args: &[String], cwd: Option<&str>, name: Option<String>, software_render: bool, allow: &crate::Permissions, env: &[(String, String)]) -> Result<App> {
     let (mut m, _d) = open(id)?;
     let line = command_line(command, args, allow)?;

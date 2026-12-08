@@ -1,6 +1,6 @@
 [package]
 name = "agent-workspace-windows"
-version = "0.1.0"
+version = "0.3.0"
 edition = "2021"
 license = "MIT"
 description = "Hidden Windows desktop workspaces for AI agents, over MCP."

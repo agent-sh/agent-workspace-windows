@@ -679,6 +679,8 @@ pub struct TerminalReadParams {
     pub preserve_trailing_spaces: Option<bool>,
     /// Wait this long before reading, for output to arrive (ms).
     pub wait_ms: Option<u64>,
+    /// Also return styled_lines: each line as runs of text with colors (palette index or #rrggbb) and bold, dim, italic, underline, inverse. Default false: plain text only.
+    pub attributes: Option<bool>,
 }
 
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
@@ -1312,7 +1314,7 @@ impl Server {
         };
         let id = p.id.clone().or_else(|| p.from_events_since.map(|_| DEFAULT_ID.to_string()));
         match recipes::save(id.as_deref(), &dir, r, p.from_events_since, p.replace.unwrap_or(false)) {
-            Ok((path, r, replaced)) => text(json!({"saved": path, "replaced": replaced, "steps": r.steps.len(), "params": r.params})),
+            Ok((path, r, replaced, stripped)) => text(json!({"saved": path, "replaced": replaced, "steps": r.steps.len(), "params": r.params, "stripped_session_ids": stripped})),
             Err(e) => fail(e),
         }
     }
@@ -1582,8 +1584,7 @@ impl Server {
         if let Some(ms) = p.timeout_ms {
             s["wait_ms"] = json!(ms);
         }
-        let r = self.step(&id_of(&p.id), s);
-        r
+        self.step(&id_of(&p.id), s)
     }
 
     #[tool(name = "workspace_terminal_read", description = "Read the screen of a workspace terminal as exact text (lines, cursor, size, title, whether the program still runs and its exit code), from the VT screen model kept by the workspace daemon. TUI state as text instead of a picture. preserve_trailing_spaces=true pads lines to the console width; wait_ms waits for output first.", annotations(read_only_hint = true, open_world_hint = false))]

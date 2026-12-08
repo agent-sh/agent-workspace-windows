@@ -153,7 +153,7 @@ unsafe extern "system" fn proc_(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                 bmi.bmiHeader.biHeight = -f.h;
                 bmi.bmiHeader.biPlanes = 1;
                 bmi.bmiHeader.biBitCount = 32;
-                bmi.bmiHeader.biCompression = BI_RGB as u32;
+                bmi.bmiHeader.biCompression = BI_RGB;
                 // keep aspect ratio
                 let s = (cw as f64 / f.w as f64).min(ch as f64 / f.h as f64);
                 let (dw, dh) = ((f.w as f64 * s) as i32, (f.h as f64 * s) as i32);

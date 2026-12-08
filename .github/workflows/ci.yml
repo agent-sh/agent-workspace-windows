@@ -34,7 +34,9 @@ jobs:
       - name: Version
         shell: pwsh
         run: |
-          $out = & target/release/agent-workspace-windows.exe version
+          # A windowed (GUI-subsystem) exe: run it to completion with its output in a file.
+          Start-Process -FilePath target/release/agent-workspace-windows.exe -ArgumentList version -Wait -NoNewWindow -RedirectStandardOutput version.txt
+          $out = Get-Content version.txt -Raw
           $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.*)"' | Select-Object -First 1).Matches[0].Groups[1].Value
           "built: $out  Cargo.toml: $version"
           if (-not ($out -like "*$version*")) { throw "the exe does not report version $version" }

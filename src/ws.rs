@@ -228,8 +228,8 @@ fn reg(args: &[&str]) -> bool {
 
 const AVALON: &str = r"HKCU\Software\Microsoft\Avalon.Graphics";
 
-pub fn launch(id: &str, command: &str, args: &[String], cwd: Option<&str>, name: Option<String>, software_render: bool, allow: &crate::Permissions) -> Result<App> {
-    let (mut m, _d) = open(id)?;
+/// Check a program against the allowlist and the Store-app rule, and build its command line.
+pub fn command_line(command: &str, args: &[String], allow: &crate::Permissions) -> Result<String> {
     let exe = command.trim_matches('"');
     allow.check_app(exe)?;
     if exe.to_ascii_lowercase().contains(r"\windowsapps\") {
@@ -244,6 +244,12 @@ pub fn launch(id: &str, command: &str, args: &[String], cwd: Option<&str>, name:
             line.push_str(a);
         }
     }
+    Ok(line)
+}
+
+pub fn launch(id: &str, command: &str, args: &[String], cwd: Option<&str>, name: Option<String>, software_render: bool, allow: &crate::Permissions, env: &[(String, String)]) -> Result<App> {
+    let (mut m, _d) = open(id)?;
+    let line = command_line(command, args, allow)?;
     let job = win::open_job(&m.job).ok_or_else(|| anyhow!("workspace job is gone; restart the workspace"))?;
     // WPF draws nothing on a desktop nobody looks at unless it renders in software.
     // The switch is per user and read when WPF starts, so it is on only around the launch.
@@ -253,7 +259,7 @@ pub fn launch(id: &str, command: &str, args: &[String], cwd: Option<&str>, name:
         reg(&["add", AVALON, "/v", "DisableHWAcceleration", "/t", "REG_DWORD", "/d", "1", "/f"]);
         restore = Some(had);
     }
-    let res = win::launch(&m.desktop, &line, cwd, &job);
+    let res = win::launch(&m.desktop, &line, cwd, &job, env);
     if let Some(had) = restore {
         std::thread::sleep(Duration::from_secs(4));
         if !had {
@@ -294,6 +300,7 @@ pub struct WindowMatch {
     pub class_contains: Option<String>,
     pub pid: Option<u32>,
     /// app_id or name given at launch.
+    #[serde(alias = "app_id")]
     pub app: Option<String>,
 }
 
@@ -304,8 +311,13 @@ impl WindowMatch {
 }
 
 pub fn find_windows(m: &Manifest, d: &Desktop, wm: &WindowMatch) -> Vec<WinInfo> {
+    find_windows_ext(m, d, wm, wm.window_id.is_some())
+}
+
+/// find_windows, optionally with hidden windows (to show them again).
+pub fn find_windows_ext(m: &Manifest, d: &Desktop, wm: &WindowMatch, include_hidden: bool) -> Vec<WinInfo> {
     let app_pid = wm.app.as_ref().and_then(|a| m.apps.iter().find(|x| &x.app_id == a || x.name.as_ref() == Some(a)).map(|x| x.pid));
-    win::list_windows(d, wm.window_id.is_some())
+    win::list_windows(d, include_hidden)
         .into_iter()
         .filter(|w| wm.window_id.map(|id| id == w.window_id).unwrap_or(true))
         .filter(|w| wm.title_contains.as_ref().map(|t| w.title.to_lowercase().contains(&t.to_lowercase())).unwrap_or(true))
@@ -431,4 +443,148 @@ pub fn screenshot(id: &str, only: Option<&WindowMatch>, max_width: Option<u32>, 
     };
     fs::write(&path, &png)?;
     Ok(Shot { width: img.width(), height: img.height(), png, path, scale, origin: (ox, oy), notes })
+}
+
+// ---------------------------------------------------------------- run_app
+
+pub const TAIL_DEFAULT: u64 = 16 * 1024;
+
+fn tail(path: &std::path::Path, max: u64) -> (String, u64, bool) {
+    let bytes = fs::read(path).unwrap_or_default();
+    let n = bytes.len() as u64;
+    let cut = n > max;
+    let start = if cut { (n - max) as usize } else { 0 };
+    (win::decode_console(&bytes[start..]), n, cut)
+}
+
+/// Run a command inside the workspace (its desktop and job), wait for it to end or time out,
+/// and return its exit code and the tail of stdout and stderr.
+#[allow(clippy::too_many_arguments)]
+pub fn run_app(id: &str, command: &str, args: &[String], cwd: Option<&str>, env: &[(String, String)], name: Option<String>, timeout_ms: u64, tail_bytes: u64, kill_on_timeout: bool, allow: &crate::Permissions) -> Result<Value> {
+    let (mut m, _d) = open(id)?;
+    let line = command_line(command, args, allow)?;
+    let job = win::open_job(&m.job).ok_or_else(|| anyhow!("workspace job is gone; restart the workspace"))?;
+    let runs = dir(id).join("runs");
+    fs::create_dir_all(&runs)?;
+    // keep the last 40 runs' output
+    if let Ok(rd) = fs::read_dir(&runs) {
+        let mut v: Vec<_> = rd.flatten().map(|e| e.path()).collect();
+        v.sort();
+        if v.len() > 80 {
+            for p in &v[..v.len() - 80] {
+                let _ = fs::remove_file(p);
+            }
+        }
+    }
+    let app_id = format!("app-{}", m.next_app);
+    let stamp = format!("{}-{}", now(), app_id);
+    let (out, err) = (runs.join(format!("{stamp}.stdout")), runs.join(format!("{stamp}.stderr")));
+    let t0 = Instant::now();
+    let p = win::spawn_captured(&m.desktop, &line, cwd, &job, env, &out, &err)?;
+    let app = App { app_id: app_id.clone(), name, pid: p.pid, command: line.clone(), started: now(), software_render: false };
+    m.next_app += 1;
+    m.apps.push(app.clone());
+    save(&m)?;
+    let code = win::wait_exit(&p, timeout_ms);
+    let mut killed = false;
+    if code.is_none() && kill_on_timeout {
+        killed = win::terminate_job(&p.job);
+        win::wait_exit(&p, 2000);
+    }
+    let ms = t0.elapsed().as_millis() as u64;
+    let (stdout, out_n, out_cut) = tail(&out, tail_bytes);
+    let (stderr, err_n, err_cut) = tail(&err, tail_bytes);
+    event(id, "run_app", json!({"app_id": app_id, "pid": p.pid, "command": line, "exit_code": code, "ms": ms, "killed_on_timeout": killed}));
+    Ok(json!({
+        "app": app,
+        "completed": code.is_some(),
+        "succeeded": code == Some(0),
+        "exit_code": code,
+        "timed_out": code.is_none(),
+        "killed_on_timeout": killed,
+        "still_running": code.is_none() && !killed && win::process_alive(p.pid),
+        "ms": ms,
+        "stdout": stdout,
+        "stderr": stderr,
+        "stdout_bytes": out_n,
+        "stderr_bytes": err_n,
+        "stdout_truncated": out_cut,
+        "stderr_truncated": err_cut,
+        "log_files": [out, err],
+    }))
+}
+
+// ---------------------------------------------------------------- private clipboard
+
+/// The workspace's own clipboard: a file in its state folder. The window-station clipboard is
+/// shared with the user, so the agent never writes or reads it.
+pub const CLIPBOARD_MAX: usize = 64 * 1024;
+
+pub fn clipboard_path(id: &str) -> PathBuf {
+    dir(id).join("clipboard.txt")
+}
+
+pub fn set_clipboard(id: &str, text: &str) -> Result<Value> {
+    load(id)?;
+    if text.len() > CLIPBOARD_MAX {
+        bail!("clipboard text is capped at 64 KiB ({} bytes given)", text.len());
+    }
+    fs::write(clipboard_path(id), text)?;
+    event(id, "set_clipboard", json!({"chars": text.chars().count(), "bytes": text.len()}));
+    Ok(json!({"set": true, "chars": text.chars().count(), "scope": "workspace (private; the user's clipboard is untouched)"}))
+}
+
+pub fn get_clipboard(id: &str) -> Result<String> {
+    load(id)?;
+    Ok(fs::read_to_string(clipboard_path(id)).unwrap_or_default())
+}
+
+// ---------------------------------------------------------------- stale cleanup
+
+/// Workspaces that are stopped, or whose desktop is gone with no app left, can have their
+/// state folder removed. Live ones are skipped. Only folders with a manifest of ours are touched.
+pub fn cleanup_stale(only: Option<&str>, dry_run: bool) -> Result<Value> {
+    let mut candidates = vec![];
+    let mut skipped = vec![];
+    let mut removed = vec![];
+    if let Ok(rd) = fs::read_dir(root()) {
+        for e in rd.flatten() {
+            if !e.path().is_dir() {
+                continue;
+            }
+            let id = e.file_name().to_string_lossy().to_string();
+            if only.map(|o| o != id).unwrap_or(false) {
+                continue;
+            }
+            let Ok(m) = load(&id) else {
+                skipped.push(json!({"id": id, "reason": "no manifest: not a workspace folder, left alone"}));
+                continue;
+            };
+            let desktop_live = win::open_desktop(&m.desktop).is_ok();
+            let running: Vec<u32> = m.apps.iter().filter(|a| win::process_alive(a.pid)).map(|a| a.pid).collect();
+            let job_pids: Vec<u32> = win::open_job(&m.job).map(|j| win::job_pids(&j)).unwrap_or_default();
+            let stale = m.stopped || (!desktop_live && running.is_empty() && job_pids.is_empty());
+            if !stale {
+                skipped.push(json!({"id": id, "reason": "live", "apps_running": running.len()}));
+                continue;
+            }
+            let entry = json!({"id": id, "dir": e.path(), "stopped": m.stopped, "desktop_live": desktop_live, "leftover_processes": job_pids});
+            candidates.push(entry.clone());
+            if dry_run {
+                continue;
+            }
+            if !job_pids.is_empty() {
+                if let Some(j) = win::open_job(&m.job) {
+                    win::terminate_job(&j);
+                    std::thread::sleep(Duration::from_millis(500));
+                }
+            }
+            keep().lock().unwrap().remove(&id);
+            match fs::remove_dir_all(e.path()) {
+                Ok(()) => removed.push(entry),
+                Err(err) => skipped.push(json!({"id": id, "reason": format!("could not remove: {err}")})),
+            }
+        }
+    }
+    Ok(json!({"root": root(), "dry_run": dry_run, "candidates": candidates, "removed": removed, "skipped": skipped}))
 }

@@ -9,7 +9,7 @@ A hidden desktop of your own on the user's PC. Apps you launch there never appea
 
 ## Start of a task
 
-1. `workspace_doctor` once per session; `recipe_list` every task. A recipe whose `use_when` fits turns the job into one `recipe_run`.
+1. `workspace_doctor` once per session; `mcp_agent_context` to see control mode, workspaces, apps, windows and browser pages in one call; `recipe_list` every task. A recipe whose `use_when` fits turns the job into one `recipe_run`. `profile_list`: a saved profile starts everything with one `workspace_open_profile`.
 2. `workspace_start` with `acknowledge_hidden_workspace=true` and a short purpose. Offer the viewer (`open_viewer=true`) when the user wants to watch.
 3. `workspace_launch_app` with the full path of a classic program. WPF apps (Revit and its ribbon) need `software_render=true`, or their windows capture blank.
 
@@ -26,6 +26,21 @@ Pick the fastest route per control:
 
 Never put deleting, overwriting files, or anything the user must approve into a batch.
 
+## Web pages: the workspace browser
+
+- `workspace_open_browser` (Chrome when installed, else Edge) starts a browser inside the workspace on its own fresh profile. Never point `user_data_dir` at the user's own browser profile.
+- Read with `workspace_browser_snapshot` (text, links, and inputs with ready CSS selectors); act with `workspace_browser_navigate`, `workspace_browser_click` (selector, visible text, or viewport point), `workspace_browser_type` (`submit=true` presses Enter). Look with `workspace_browser_screenshot`: its pixels are the page viewport, the same numbers `viewport_x`/`viewport_y` take.
+- In batches: `browser_navigate`, `browser_click`, `browser_type`, `browser_snapshot`, `browser_search_results`, `browser_screenshot`, `browser_open`. They work in recipes like any step.
+
+## Commands, text and the clipboard
+
+- `workspace_run_app` runs a console command inside the workspace and returns its exit code and output; set `timeout_ms` and `kill_on_timeout=true` for anything that may hang.
+- The Windows clipboard is the user's. Never send Ctrl+C / Ctrl+V. Use `workspace_paste_text` (inserts text into the focused field: browser, Edit, or any control) and the private `workspace_set_clipboard` / `workspace_get_clipboard`. Steps logged from a paste keep `{{text}}` instead of the text, so a recipe saved from them takes `text` as a parameter.
+
+## Windows
+
+`workspace_active_window` says where keys go. `workspace_raise_window`, `workspace_minimize_window`, `workspace_show_window` (also finds minimized windows), `workspace_focus_matching_window` and `workspace_close_matching_window` (`dry_run=true` first) wait for a matching window when given `timeout_ms`.
+
 ## Keep the recipe book (your own tool, write it while you work)
 
 - After any job of two or more rounds that worked and that the user may ask for again, call `recipe_save` with `from_events_since` (from the batch result), a `use_when` in the user's words, `before`, `check`, and `{{params}}` for values that change. Prefer keys and names over coordinates; record `window_size` when you use coordinates.
@@ -36,4 +51,5 @@ Never put deleting, overwriting files, or anything the user must approve into a 
 ## Control and teardown
 
 - If `mcp_control_state` is paused or read_only, stop acting and tell the user; resume only when they ask (`confirmed_user_request=true`).
-- `workspace_stop` when the work is done or the user asks; `dry_run=true` shows what would close.
+- `workspace_stop` when the work is done or the user asks; `dry_run=true` shows what would close. `workspace_cleanup_stale` (`dry_run=true` first) removes state folders of stopped workspaces.
+- `mcp_action_catalog` lists every tool with whether it is read-only, destructive, takes `dry_run`, and is blocked while paused.

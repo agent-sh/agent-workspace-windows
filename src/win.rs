@@ -151,12 +151,34 @@ pub fn terminate_job(job: &Job) -> bool {
 // ---------------------------------------------------------------- processes
 
 /// Start a program on a desktop, inside a job. The command line goes to CreateProcessW as is.
-pub fn launch(desktop_name: &str, command_line: &str, cwd: Option<&str>, job: &Job) -> Result<u32> {
-    launch_flags(desktop_name, command_line, cwd, job, 0, true)
+pub fn launch(desktop_name: &str, command_line: &str, cwd: Option<&str>, job: &Job, env: &[(String, String)]) -> Result<u32> {
+    let block = env_block(env);
+    launch_flags_env(desktop_name, command_line, cwd, job, 0, true, block.as_deref())
+}
+
+/// A Unicode environment block: the current environment with overrides, or None for no overrides.
+pub fn env_block(overrides: &[(String, String)]) -> Option<Vec<u16>> {
+    if overrides.is_empty() {
+        return None;
+    }
+    let mut vars: Vec<(String, String)> = std::env::vars().filter(|(k, _)| !overrides.iter().any(|(o, _)| o.eq_ignore_ascii_case(k))).collect();
+    vars.extend(overrides.iter().cloned());
+    vars.sort_by(|a, b| a.0.to_uppercase().cmp(&b.0.to_uppercase()));
+    let mut out: Vec<u16> = Vec::new();
+    for (k, v) in vars {
+        out.extend(format!("{k}={v}").encode_utf16());
+        out.push(0);
+    }
+    out.push(0);
+    Some(out)
 }
 
 /// Same as launch, with extra creation flags (CREATE_NO_WINDOW for helpers) and an optional wait for input idle.
 pub fn launch_flags(desktop_name: &str, command_line: &str, cwd: Option<&str>, job: &Job, extra_flags: u32, wait_idle: bool) -> Result<u32> {
+    launch_flags_env(desktop_name, command_line, cwd, job, extra_flags, wait_idle, None)
+}
+
+pub fn launch_flags_env(desktop_name: &str, command_line: &str, cwd: Option<&str>, job: &Job, extra_flags: u32, wait_idle: bool, env: Option<&[u16]>) -> Result<u32> {
     let mut desk = wide(&format!("WinSta0\\{desktop_name}"));
     let mut cmd = wide(command_line);
     let cwd_w = cwd.map(wide);
@@ -174,7 +196,7 @@ pub fn launch_flags(desktop_name: &str, command_line: &str, cwd: Option<&str>, j
             null(),
             0,
             CREATE_SUSPENDED | CREATE_NEW_PROCESS_GROUP | CREATE_UNICODE_ENVIRONMENT | extra_flags,
-            null(),
+            env.map(|e| e.as_ptr() as *const c_void).unwrap_or(null()),
             cwd_w.as_ref().map(|w| w.as_ptr()).unwrap_or(null()),
             &si,
             &mut pi,
@@ -683,4 +705,191 @@ pub fn get_text(h: HWND) -> String {
         let got = SendMessageW(h, WM_GETTEXT, (n + 1) as WPARAM, buf.as_mut_ptr() as LPARAM) as usize;
         String::from_utf16_lossy(&buf[..got.min(n)])
     }
+}
+
+// ---------------------------------------------------------------- captured runs
+
+/// A job with no name, for one run (nested inside the workspace job).
+pub fn create_anon_job() -> Result<Job> {
+    let h = unsafe { CreateJobObjectW(null(), null()) };
+    if h.is_null() {
+        bail!("CreateJobObjectW failed: error {}", last_error());
+    }
+    Ok(Job(h))
+}
+
+pub struct Proc {
+    pub pid: u32,
+    pub handle: HANDLE,
+    /// The run's own job (nested in the workspace job): ends the whole process tree on timeout.
+    pub job: Job,
+}
+unsafe impl Send for Proc {}
+impl Drop for Proc {
+    fn drop(&mut self) {
+        unsafe { CloseHandle(self.handle) };
+    }
+}
+
+fn inheritable_file(path: &std::path::Path, write: bool) -> Result<HANDLE> {
+    use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
+    use windows_sys::Win32::Storage::FileSystem::*;
+    let sa = SECURITY_ATTRIBUTES { nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32, lpSecurityDescriptor: null_mut(), bInheritHandle: 1 };
+    let w = wide(&path.to_string_lossy());
+    let h = unsafe {
+        if write {
+            CreateFileW(w.as_ptr(), FILE_GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, null_mut())
+        } else {
+            CreateFileW(w.as_ptr(), FILE_GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, null_mut())
+        }
+    };
+    if h == INVALID_HANDLE_VALUE {
+        bail!("cannot open {}: error {}", path.display(), last_error());
+    }
+    Ok(h)
+}
+
+/// Start a console command on a desktop with stdout and stderr going to files. Only these
+/// handles are inherited (PROC_THREAD_ATTRIBUTE_HANDLE_LIST), never the server's own pipes.
+pub fn spawn_captured(desktop_name: &str, command_line: &str, cwd: Option<&str>, job: &Job, env: &[(String, String)], out: &std::path::Path, err: &std::path::Path) -> Result<Proc> {
+    const PROC_THREAD_ATTRIBUTE_HANDLE_LIST: usize = 0x0002_0002;
+    let hout = inheritable_file(out, true)?;
+    let herr = inheritable_file(err, true)?;
+    let hin = inheritable_file(std::path::Path::new("NUL"), false)?;
+    let close_all = || unsafe {
+        CloseHandle(hout);
+        CloseHandle(herr);
+        CloseHandle(hin);
+    };
+    let handles = [hin, hout, herr];
+    let mut size = 0usize;
+    unsafe { InitializeProcThreadAttributeList(null_mut(), 1, 0, &mut size) };
+    let mut attr_buf = vec![0u8; size];
+    let attrs = attr_buf.as_mut_ptr() as LPPROC_THREAD_ATTRIBUTE_LIST;
+    if unsafe { InitializeProcThreadAttributeList(attrs, 1, 0, &mut size) } == 0 {
+        close_all();
+        bail!("InitializeProcThreadAttributeList failed: error {}", last_error());
+    }
+    if unsafe { UpdateProcThreadAttribute(attrs, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, handles.as_ptr() as *const c_void, std::mem::size_of_val(&handles), null_mut(), null()) } == 0 {
+        unsafe { DeleteProcThreadAttributeList(attrs) };
+        close_all();
+        bail!("UpdateProcThreadAttribute failed: error {}", last_error());
+    }
+    let mut desk = wide(&format!("WinSta0\\{desktop_name}"));
+    let mut cmd = wide(command_line);
+    let cwd_w = cwd.map(wide);
+    let block = env_block(env);
+    let mut si: STARTUPINFOEXW = unsafe { std::mem::zeroed() };
+    si.StartupInfo.cb = std::mem::size_of::<STARTUPINFOEXW>() as u32;
+    si.StartupInfo.lpDesktop = desk.as_mut_ptr();
+    si.StartupInfo.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
+    si.StartupInfo.wShowWindow = SW_SHOWNORMAL as u16;
+    si.StartupInfo.hStdInput = hin;
+    si.StartupInfo.hStdOutput = hout;
+    si.StartupInfo.hStdError = herr;
+    si.lpAttributeList = attrs;
+    let mut pi: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let ok = unsafe {
+        CreateProcessW(
+            null(),
+            cmd.as_mut_ptr(),
+            null(),
+            null(),
+            1,
+            CREATE_SUSPENDED | CREATE_NEW_PROCESS_GROUP | CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT,
+            block.as_ref().map(|e| e.as_ptr() as *const c_void).unwrap_or(null()),
+            cwd_w.as_ref().map(|w| w.as_ptr()).unwrap_or(null()),
+            &si as *const STARTUPINFOEXW as *const STARTUPINFOW,
+            &mut pi,
+        )
+    };
+    let e = last_error();
+    unsafe { DeleteProcThreadAttributeList(attrs) };
+    close_all();
+    if ok == 0 {
+        bail!("CreateProcessW failed for {command_line:?}: error {e}");
+    }
+    let run_job = create_anon_job()?;
+    unsafe {
+        if AssignProcessToJobObject(job.0, pi.hProcess) == 0 || AssignProcessToJobObject(run_job.0, pi.hProcess) == 0 {
+            let e = last_error();
+            TerminateProcess(pi.hProcess, 1);
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+            bail!("AssignProcessToJobObject failed: error {e}");
+        }
+        ResumeThread(pi.hThread);
+        CloseHandle(pi.hThread);
+    }
+    Ok(Proc { pid: pi.dwProcessId, handle: pi.hProcess, job: run_job })
+}
+
+/// Wait for a process; Some(exit code) when it ended within ms.
+pub fn wait_exit(p: &Proc, ms: u64) -> Option<u32> {
+    let r = unsafe { WaitForSingleObject(p.handle, ms.min(u32::MAX as u64 - 1) as u32) };
+    if r != WAIT_OBJECT_0 {
+        return None;
+    }
+    let mut code = 0u32;
+    unsafe { GetExitCodeProcess(p.handle, &mut code) };
+    Some(code)
+}
+
+/// Console output as text: UTF-8 when it is, else the OEM code page console programs write.
+pub fn decode_console(bytes: &[u8]) -> String {
+    if let Ok(s) = std::str::from_utf8(bytes) {
+        return s.to_string();
+    }
+    use windows_sys::Win32::Globalization::{MultiByteToWideChar, CP_OEMCP};
+    unsafe {
+        let n = MultiByteToWideChar(CP_OEMCP, 0, bytes.as_ptr(), bytes.len() as i32, null_mut(), 0);
+        if n <= 0 {
+            return String::from_utf8_lossy(bytes).to_string();
+        }
+        let mut buf = vec![0u16; n as usize];
+        MultiByteToWideChar(CP_OEMCP, 0, bytes.as_ptr(), bytes.len() as i32, buf.as_mut_ptr(), n);
+        String::from_utf16_lossy(&buf)
+    }
+}
+
+// ---------------------------------------------------------------- window state
+
+/// Put a window on top of the workspace's stacking order without activating it.
+pub fn raise(h: HWND) -> bool {
+    unsafe { SetWindowPos(h, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW) != 0 }
+}
+
+pub fn minimize(h: HWND) -> bool {
+    unsafe { ShowWindowAsync(h, SW_SHOWMINNOACTIVE) != 0 || IsIconic(h) != 0 }
+}
+
+/// Show a minimized or hidden window again (restored, on top).
+pub fn restore(h: HWND) -> bool {
+    unsafe {
+        let ok = if IsIconic(h) != 0 { ShowWindowAsync(h, SW_RESTORE) } else { ShowWindowAsync(h, SW_SHOWNA) };
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        raise(h);
+        ok != 0 || IsWindowVisible(h) != 0
+    }
+}
+
+/// The window that is active for its thread, and the focused control, for a top-level window.
+pub fn thread_active(h: HWND) -> Option<(HWND, HWND)> {
+    let (_, tid) = window_pid(h);
+    let mut gi: GUITHREADINFO = unsafe { std::mem::zeroed() };
+    gi.cbSize = std::mem::size_of::<GUITHREADINFO>() as u32;
+    if unsafe { GetGUIThreadInfo(tid, &mut gi) } == 0 || gi.hwndActive.is_null() {
+        return None;
+    }
+    Some((gi.hwndActive, gi.hwndFocus))
+}
+
+/// Insert text at the caret of an Edit or RichEdit control (EM_REPLACESEL, undoable).
+pub fn replace_sel(h: HWND, text: &str) -> bool {
+    let w = wide(&text.replace("\r\n", "\n").replace('\n', "\r\n"));
+    unsafe {
+        SendMessageW(h, 0x00C2, 1, w.as_ptr() as LPARAM); // EM_REPLACESEL
+    }
+    true
 }

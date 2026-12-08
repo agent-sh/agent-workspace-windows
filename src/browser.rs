@@ -138,13 +138,38 @@ fn page(id: &str, step: &Value, last: &mut Option<String>) -> Result<(BrowserRef
             })
             .cloned()
             .ok_or_else(|| anyhow!("no browser page matches the title/url filter"))?
+    } else if let Some(t) = last.as_ref().and_then(|l| ts.iter().find(|t| &t["target_id"] == l)) {
+        t.clone()
     } else {
-        last.as_ref().and_then(|l| ts.iter().find(|t| &t["target_id"] == l).cloned()).unwrap_or_else(|| ts[0].clone())
+        default_page(id, &ts)
     };
     let wsurl = t["ws"].as_str().ok_or_else(|| anyhow!("page has no DevTools WebSocket (another DevTools client may hold it)"))?.to_string();
     let w = Ws::open(&wsurl, timeout)?;
     *last = t["target_id"].as_str().map(String::from);
+    if let Some(tid) = last.as_ref() {
+        let _ = std::fs::write(ws::dir(id).join("browser-target"), tid);
+    }
     Ok((b, t, w))
+}
+
+/// With no target given: the page in front (visible tab), preferring the page this workspace
+/// used last when several are in front; else the page used last; else the first page.
+fn default_page(id: &str, ts: &[Value]) -> Value {
+    if ts.len() == 1 {
+        return ts[0].clone();
+    }
+    let stored = std::fs::read_to_string(ws::dir(id).join("browser-target")).ok().map(|s| s.trim().to_string());
+    let visible: Vec<&Value> = ts
+        .iter()
+        .filter(|t| {
+            t["ws"].as_str().and_then(|u| Ws::open(u, Duration::from_millis(2000)).ok()).and_then(|mut w| w.eval("document.visibilityState").ok()).map(|v| v == "visible").unwrap_or(false)
+        })
+        .collect();
+    let is_stored = |t: &Value| stored.as_deref().map(|s| t["target_id"] == s).unwrap_or(false);
+    if let Some(t) = visible.iter().find(|t| is_stored(t)).or(visible.first()) {
+        return (*t).clone();
+    }
+    ts.iter().find(|t| is_stored(t)).cloned().unwrap_or_else(|| ts[0].clone())
 }
 
 fn validate_url(url: &str) -> Result<()> {
@@ -283,10 +308,26 @@ const SNAPSHOT_JS: &str = r##"(() => {
     const by = e.getAttribute("aria-labelledby");
     return by ? clean((document.getElementById(by) || {}).innerText) : "";
   };
+  // A selector that matches this element and only it: its id or name when unique, else a
+  // child path from the nearest ancestor with a unique id (or from the root).
+  const unique = (sel, e) => { try { const m = document.querySelectorAll(sel); return m.length === 1 && m[0] === e; } catch (_) { return false; } };
   const cssOf = (e) => {
-    if (e.id) return "#" + CSS.escape(e.id);
-    if (e.name) return e.tagName.toLowerCase() + "[name=\"" + e.name + "\"]";
-    return e.tagName.toLowerCase() + ":nth-of-type(" + (Array.from(e.parentNode.children).filter(c => c.tagName === e.tagName).indexOf(e) + 1) + ")";
+    if (e.id && unique("#" + CSS.escape(e.id), e)) return "#" + CSS.escape(e.id);
+    const tag = e.tagName.toLowerCase();
+    if (e.name) { const s = tag + "[name=" + JSON.stringify(e.name) + "]"; if (unique(s, e)) return s; }
+    const parts = [];
+    let cur = e;
+    while (cur && cur.nodeType === 1 && cur !== document.documentElement) {
+      if (cur !== e && cur.id && unique("#" + CSS.escape(cur.id), cur)) { parts.unshift("#" + CSS.escape(cur.id)); break; }
+      const p = cur.parentElement;
+      const t = cur.tagName.toLowerCase();
+      const same = p ? Array.from(p.children).filter(c => c.tagName === cur.tagName) : [cur];
+      parts.unshift(same.length > 1 ? t + ":nth-of-type(" + (same.indexOf(cur) + 1) + ")" : t);
+      cur = p;
+    }
+    if (cur === document.documentElement) parts.unshift("html");
+    const sel = parts.join(" > ");
+    return unique(sel, e) ? sel : null;
   };
   return {
     title: String(document.title || ""),
@@ -775,7 +816,17 @@ pub fn screenshot(id: &str, step: &Value, last: &mut Option<String>) -> Result<(
     let (_b, t, mut w) = page(id, step, last)?;
     let t0 = Instant::now();
     let full = flag(step, "full_page").unwrap_or(false);
-    let r = w.call("Page.captureScreenshot", json!({"format": "png", "captureBeyondViewport": full, "fromSurface": true}))?;
+    let mut params = json!({"format": "png", "captureBeyondViewport": full, "fromSurface": true});
+    if full {
+        // The whole layout, not only the viewport: clip to the content size.
+        let m = w.call("Page.getLayoutMetrics", json!({}))?;
+        let size = m.get("cssContentSize").or_else(|| m.get("contentSize")).cloned().unwrap_or(Value::Null);
+        let (cw, ch) = (size["width"].as_f64().unwrap_or(0.0), size["height"].as_f64().unwrap_or(0.0));
+        if cw > 0.0 && ch > 0.0 {
+            params["clip"] = json!({"x": 0, "y": 0, "width": cw.ceil(), "height": ch.min(16384.0).ceil(), "scale": 1});
+        }
+    }
+    let r = w.call("Page.captureScreenshot", params)?;
     let data = r["data"].as_str().ok_or_else(|| anyhow!("no image data from Page.captureScreenshot"))?;
     use base64::Engine;
     let png = base64::engine::general_purpose::STANDARD.decode(data)?;

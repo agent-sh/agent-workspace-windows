@@ -79,7 +79,9 @@ pub fn path() -> PathBuf {
 fn read() -> Result<Store> {
     match std::fs::read_to_string(path()) {
         Ok(s) => Ok(serde_json::from_str(&s).map_err(|e| anyhow!("{} is not valid profile JSON: {e}", path().display()))?),
-        Err(_) => Ok(Store::default()),
+        // Only a missing file is an empty store; any other error must not let a save wipe it.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Store::default()),
+        Err(e) => Err(anyhow!("cannot read {}: {e}", path().display())),
     }
 }
 

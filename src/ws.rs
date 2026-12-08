@@ -449,12 +449,21 @@ pub fn screenshot(id: &str, only: Option<&WindowMatch>, max_width: Option<u32>, 
 
 pub const TAIL_DEFAULT: u64 = 16 * 1024;
 
+/// The end of an output file as text. The whole output is decoded first (UTF-8 or the console
+/// code page), then cut on a character boundary, so a cut never turns UTF-8 into OEM text.
 fn tail(path: &std::path::Path, max: u64) -> (String, u64, bool) {
     let bytes = fs::read(path).unwrap_or_default();
     let n = bytes.len() as u64;
-    let cut = n > max;
-    let start = if cut { (n - max) as usize } else { 0 };
-    (win::decode_console(&bytes[start..]), n, cut)
+    let text = win::decode_console(&bytes);
+    let max = max as usize;
+    if text.len() <= max {
+        return (text, n, false);
+    }
+    let mut start = text.len() - max;
+    while !text.is_char_boundary(start) {
+        start += 1;
+    }
+    (text[start..].to_string(), n, true)
 }
 
 /// Run a command inside the workspace (its desktop and job), wait for it to end or time out,

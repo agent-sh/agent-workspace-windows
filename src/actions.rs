@@ -16,6 +16,8 @@ pub struct Ctx {
     /// Last control clicked, used as the keyboard target when nothing inside the window has focus.
     pub last_control: Option<i64>,
     pub shots: Vec<Shot>,
+    /// Browser page (DevTools target id) used last, for browser steps without a target.
+    pub browser_target: Option<String>,
 }
 
 fn s<'a>(v: &'a Value, k: &str) -> Option<&'a str> {
@@ -239,8 +241,70 @@ pub fn run(id: &str, step: &Value, ctx: &mut Ctx, perms: &Permissions) -> Result
         "launch" => {
             let cmd = s(step, "command").ok_or_else(|| anyhow!("launch needs \"command\""))?;
             let args: Vec<String> = step.get("args").and_then(|a| a.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
-            let app = ws::launch(id, cmd, &args, s(step, "cwd"), s(step, "name").map(String::from), b(step, "software_render").unwrap_or(false), perms)?;
+            let app = ws::launch(id, cmd, &args, s(step, "cwd"), s(step, "name").map(String::from), b(step, "software_render").unwrap_or(false), perms, &env_of(step))?;
             json!({"app": app})
+        }
+        "run_app" => {
+            let cmd = s(step, "command").ok_or_else(|| anyhow!("run_app needs \"command\""))?;
+            let args: Vec<String> = step.get("args").and_then(|a| a.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
+            ws::run_app(
+                id,
+                cmd,
+                &args,
+                s(step, "cwd"),
+                &env_of(step),
+                s(step, "name").map(String::from),
+                i(step, "timeout_ms").unwrap_or(30_000).clamp(0, 3_600_000) as u64,
+                i(step, "tail_bytes").unwrap_or(ws::TAIL_DEFAULT as i64).clamp(256, 1 << 20) as u64,
+                b(step, "kill_on_timeout").unwrap_or(false),
+                perms,
+            )?
+        }
+        "raise_window" | "minimize_window" | "show_window" => {
+            let (m, d) = ws::open(id)?;
+            let mut wm = window_match(step);
+            if wm.is_empty() {
+                wm.window_id = ctx.last_window;
+            }
+            let include_hidden = action == "show_window";
+            let t0 = Instant::now();
+            let timeout = i(step, "timeout_ms").unwrap_or(0).max(0) as u64;
+            let w = loop {
+                if let Some(w) = ws::find_windows_ext(&m, &d, &wm, include_hidden).into_iter().next() {
+                    break w;
+                }
+                if t0.elapsed() >= Duration::from_millis(timeout) {
+                    bail!("no window in the workspace matches {}", serde_json::to_string(&wm).unwrap_or_default());
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            };
+            let h = win::hwnd(w.window_id);
+            let ok = match action.as_str() {
+                "raise_window" => win::raise(h),
+                "minimize_window" => win::minimize(h),
+                _ => win::restore(h),
+            };
+            std::thread::sleep(Duration::from_millis(80));
+            ctx.last_window = Some(w.window_id);
+            json!({"ok": ok, "window": win::info(h, 0)})
+        }
+        "active_window" => active_window(id)?,
+        "set_clipboard" => {
+            let text = s(step, "text").ok_or_else(|| anyhow!("set_clipboard needs \"text\""))?;
+            ws::set_clipboard(id, text)?
+        }
+        "paste" | "paste_text" => paste(id, step, ctx)?,
+        "browser_open" => crate::browser::open(id, step, perms, &mut ctx.browser_target)?,
+        "browser_targets" => crate::browser::targets_report(id, step)?,
+        "browser_snapshot" => crate::browser::snapshot(id, step, &mut ctx.browser_target)?,
+        "browser_navigate" => crate::browser::navigate(id, step, &mut ctx.browser_target)?,
+        "browser_click" => crate::browser::click(id, step, &mut ctx.browser_target)?,
+        "browser_type" => crate::browser::type_text(id, step, &mut ctx.browser_target)?,
+        "browser_search_results" => crate::browser::search_results(id, step, &mut ctx.browser_target)?,
+        "browser_screenshot" => {
+            let (d, shot) = crate::browser::screenshot(id, step, &mut ctx.browser_target)?;
+            ctx.shots.push(shot);
+            d
         }
         "ui_invoke" | "ui_set_value" | "ui_read" | "ui_focus" | "ui_find" => {
             let _t_ui = Instant::now();
@@ -282,8 +346,87 @@ pub fn run(id: &str, step: &Value, ctx: &mut Ctx, perms: &Permissions) -> Result
     Ok(out)
 }
 
+/// Environment overrides from a step: [{"name","value"}] or {"NAME": "value"}.
+fn env_of(step: &Value) -> Vec<(String, String)> {
+    match step.get("env") {
+        Some(Value::Array(a)) => a.iter().filter_map(|e| Some((e.get("name")?.as_str()?.to_string(), e.get("value")?.as_str()?.to_string()))).collect(),
+        Some(Value::Object(o)) => o.iter().filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string()))).collect(),
+        _ => vec![],
+    }
+}
+
+/// The window that has activation inside the workspace (each thread keeps its own on a
+/// desktop nobody looks at), its focused control, and the top of the stack.
+pub fn active_window(id: &str) -> Result<Value> {
+    let (_m, d) = ws::open(id)?;
+    let wins = win::list_windows(&d, false);
+    let top = wins.first().cloned();
+    let mut active = None;
+    for w in &wins {
+        if let Some((a, f)) = win::thread_active(win::hwnd(w.window_id)) {
+            if let Some(aw) = wins.iter().find(|x| x.window_id == a as isize as i64) {
+                active = Some((aw.clone(), f));
+                break;
+            }
+        }
+    }
+    Ok(match active {
+        Some((w, f)) => json!({"active_window": w, "focus": if f.is_null() { Value::Null } else { json!({"control_id": f as isize as i64, "class": win::class(f)}) }, "top_window": top}),
+        None => {
+            let f = top.as_ref().map(|t| win::focus_of(win::hwnd(t.window_id)));
+            let focus = match (f, &top) {
+                (Some(f), Some(t)) if f as isize as i64 != t.window_id => json!({"control_id": f as isize as i64, "class": win::class(f)}),
+                _ => Value::Null,
+            };
+            json!({"active_window": top, "focus": focus, "top_window": top, "note": "no window holds activation on this desktop; keys go to the top window"})
+        }
+    })
+}
+
+/// Insert text at the focus of a workspace window without the shared clipboard: a workspace
+/// browser page gets DevTools Input.insertText, Edit/RichEdit controls EM_REPLACESEL, anything
+/// else Unicode WM_CHAR. With no text, the workspace's private clipboard is pasted.
+fn paste(id: &str, step: &Value, ctx: &mut Ctx) -> Result<Value> {
+    let given = s(step, "text");
+    let text = match given {
+        Some(t) => t.to_string(),
+        None => ws::get_clipboard(id)?,
+    };
+    if text.len() > ws::CLIPBOARD_MAX {
+        bail!("paste text is capped at 64 KiB");
+    }
+    if text.is_empty() {
+        bail!("nothing to paste: give text or set the workspace clipboard first");
+    }
+    if given.is_some() {
+        std::fs::write(ws::clipboard_path(id), &text)?;
+    }
+    let (m, _d, w) = target(id, step, ctx)?;
+    ctx.last_window = Some(w.window_id);
+    let wanted = s(step, "method").unwrap_or("auto");
+    let is_browser = w.class.starts_with("Chrome_WidgetWin") && crate::browser::list(&m).iter().any(|b| b.pid == w.pid || win::process_image(w.pid).eq_ignore_ascii_case(&win::process_image(b.pid)));
+    if wanted == "browser" || (wanted == "auto" && is_browser) {
+        let r = crate::browser::insert_text(id, &text)?;
+        return Ok(json!({"pasted_chars": text.chars().count(), "method": "browser_insert_text", "detail": r, "window": w.title}));
+    }
+    let t = win::focus_of(keyboard_target(&m, &w, ctx)?);
+    let cls = win::class(t).to_ascii_lowercase();
+    // Edit, RichEdit and their superclasses (WinForms TextBox is WindowsForms10.EDIT.*).
+    let edit_like = cls == "edit" || cls.starts_with("richedit") || cls.contains(".edit.") || cls.contains(".richedit");
+    let method = if (wanted == "auto" || wanted == "replace_sel") && edit_like {
+        win::replace_sel(t, &text);
+        "em_replacesel"
+    } else if wanted == "auto" || wanted == "chars" {
+        win::post_chars(t, &text);
+        "wm_char"
+    } else {
+        bail!("method must be auto, browser, replace_sel or chars");
+    };
+    Ok(json!({"pasted_chars": text.chars().count(), "method": method, "to_class": win::class(t), "window": w.title}))
+}
+
 /// Run a step in the workspace's own daemon (inside the hidden desktop).
-fn via_daemon(id: &str, step: &Value) -> Result<Value> {
+pub fn via_daemon(id: &str, step: &Value) -> Result<Value> {
     let (m, _d) = ws::open(id)?;
     crate::daemon::ensure(&m)?;
     let r = crate::daemon::call(id, &json!({"step": step}), Duration::from_secs(2))?;
@@ -306,9 +449,17 @@ pub fn run_logged(id: &str, step: &Value, ctx: &mut Ctx, perms: &Permissions) ->
     };
     let ms = t0.elapsed().as_millis() as u64;
     let ok = r.is_ok();
-    let logged = if step.get("action").and_then(|a| a.as_str()) == Some("screenshot") { false } else { true };
+    let logged = !matches!(action.as_str(), "screenshot" | "browser_screenshot" | "browser_snapshot" | "browser_targets" | "browser_search_results" | "active_window");
     if logged {
-        ws::event(id, "step", json!({"ok": ok, "ms": ms, "step": step, "error": r.as_ref().err().map(|e| e.to_string())}));
+        // Clipboard text stays out of the log: the step keeps a {{text}} placeholder instead.
+        let mut shown = step.clone();
+        if matches!(action.as_str(), "paste" | "paste_text" | "set_clipboard") {
+            if let Some(t) = step.get("text").and_then(|t| t.as_str()) {
+                shown["text"] = json!("{{text}}");
+                shown["text_chars"] = json!(t.chars().count());
+            }
+        }
+        ws::event(id, "step", json!({"ok": ok, "ms": ms, "step": shown, "error": r.as_ref().err().map(|e| e.to_string())}));
     }
     r
 }

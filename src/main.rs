@@ -6,11 +6,17 @@
 #[cfg(windows)]
 mod actions;
 #[cfg(windows)]
+mod browser;
+#[cfg(windows)]
+mod cdp;
+#[cfg(windows)]
 mod daemon;
 #[cfg(windows)]
 mod guides;
 #[cfg(windows)]
 mod installer;
+#[cfg(windows)]
+mod profile;
 #[cfg(windows)]
 mod recipes;
 #[cfg(windows)]

@@ -22,12 +22,15 @@ pub fn pipe_name(id: &str) -> String {
 pub fn routed(action: &str) -> bool {
     matches!(
         action,
-        "click" | "double_click" | "right_click" | "move" | "drag" | "scroll" | "key" | "keys" | "type" | "type_text" | "set_text" | "focus_window" | "ui_invoke" | "ui_set_value" | "ui_read" | "ui_focus" | "ui_find" | "ui_wait"
+        "click" | "double_click" | "right_click" | "move" | "drag" | "scroll" | "key" | "keys" | "type" | "type_text" | "set_text" | "paste" | "paste_text" | "focus_window" | "active_window" | "raise_window" | "minimize_window" | "show_window" | "ui_invoke" | "ui_set_value" | "ui_read" | "ui_focus" | "ui_find" | "ui_wait"
     )
 }
 
 pub fn serve(id: &str) -> Result<()> {
-    ws::load(id)?;
+    let m = ws::load(id)?;
+    // Hold the workspace job open: a job with no open handle can no longer be found by name,
+    // so a restarted MCP server could not end the workspace's processes.
+    let _job = win::open_job(&m.job);
     let name = win::wide(&pipe_name(id));
     let perms = Permissions::default();
     let mut ctx = Ctx::default();

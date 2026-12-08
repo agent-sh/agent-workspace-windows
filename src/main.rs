@@ -1,0 +1,92 @@
+//! agent-workspace-windows: a hidden Windows desktop that an AI agent controls over MCP.
+
+#[cfg(windows)]
+mod actions;
+#[cfg(windows)]
+mod daemon;
+#[cfg(windows)]
+mod recipes;
+#[cfg(windows)]
+mod server;
+#[cfg(windows)]
+mod uia;
+#[cfg(windows)]
+mod viewer;
+#[cfg(windows)]
+mod win;
+#[cfg(windows)]
+mod ws;
+
+use anyhow::{bail, Result};
+use serde::{Deserialize, Serialize};
+
+/// Spawn-time ceiling: when a permissions file lists apps, only those programs may be launched.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct Permissions {
+    pub configured: bool,
+    pub path: Option<String>,
+    /// Lower-case program file names (for example "revit.exe"). Empty means no app limit.
+    pub apps: Vec<String>,
+    pub restricted: bool,
+}
+
+impl Permissions {
+    pub fn load(path: Option<String>) -> Result<Self> {
+        let path = path.or_else(|| std::env::var("AGENT_WORKSPACE_PERMISSIONS").ok());
+        let Some(p) = path else { return Ok(Self::default()) };
+        #[derive(Deserialize)]
+        struct File {
+            #[serde(default)]
+            apps: Vec<String>,
+        }
+        let f: File = serde_json::from_str(&std::fs::read_to_string(&p)?)?;
+        let apps: Vec<String> = f.apps.iter().map(|a| a.to_lowercase()).collect();
+        Ok(Self { configured: true, path: Some(p), restricted: !apps.is_empty(), apps })
+    }
+
+    pub fn check_app(&self, exe: &str) -> Result<()> {
+        if !self.restricted {
+            return Ok(());
+        }
+        let base = exe.rsplit(['\\', '/']).next().unwrap_or(exe).to_lowercase();
+        if self.apps.iter().any(|a| a == &base || a == &exe.to_lowercase()) {
+            Ok(())
+        } else {
+            bail!("{base} is not in the app allowlist ({:?}) this server was started with", self.apps)
+        }
+    }
+}
+
+#[cfg(windows)]
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> Result<()> {
+    let args: Vec<String> = std::env::args().collect();
+    let mut perms_path = None;
+    let mut it = args.iter().skip(2);
+    while let Some(a) = it.next() {
+        if a == "--permissions" {
+            perms_path = it.next().cloned();
+        }
+    }
+    match args.get(1).map(String::as_str) {
+        Some("mcp") | None => server::serve(Permissions::load(perms_path)?).await,
+        Some("doctor") => {
+            println!("{}", serde_json::to_string_pretty(&server::doctor())?);
+            Ok(())
+        }
+        Some("daemon") => daemon::serve(args.get(2).map(String::as_str).unwrap_or(ws::DEFAULT_ID)),
+        Some("viewer") => viewer::run(args.get(2).map(String::as_str).unwrap_or(ws::DEFAULT_ID)),
+        Some("version") | Some("--version") => {
+            println!("agent-workspace-windows {}", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
+        Some(other) => bail!("unknown command {other:?}; use: mcp [--permissions FILE] | doctor | viewer [ID] | version"),
+    }
+}
+
+#[cfg(not(windows))]
+fn main() {
+    let _ = Permissions::default();
+    eprintln!("agent-workspace-windows runs on Windows only.");
+    std::process::exit(1);
+}

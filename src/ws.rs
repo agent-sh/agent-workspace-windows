@@ -1,0 +1,434 @@
+//! Workspaces: a named hidden desktop plus a job object holding every app launched into it.
+//! State lives in %LOCALAPPDATA%\agent-workspace-windows\<id>\ so a restarted MCP server
+//! finds running workspaces again.
+
+use crate::win::{self, Desktop, Job, WinInfo};
+use anyhow::{anyhow, bail, Context, Result};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::fs;
+use std::io::Write;
+use std::path::PathBuf;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+pub const DEFAULT_ID: &str = "default";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct App {
+    pub app_id: String,
+    pub name: Option<String>,
+    pub pid: u32,
+    pub command: String,
+    pub started: u64,
+    pub software_render: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Manifest {
+    pub id: String,
+    pub desktop: String,
+    pub job: String,
+    pub purpose: Option<String>,
+    pub created: u64,
+    pub width: i32,
+    pub height: i32,
+    pub stopped: bool,
+    pub apps: Vec<App>,
+    pub next_app: u32,
+    pub event_seq: u64,
+}
+
+pub fn now() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+pub fn root() -> PathBuf {
+    let base = std::env::var("LOCALAPPDATA").unwrap_or_else(|_| ".".into());
+    PathBuf::from(base).join("agent-workspace-windows")
+}
+
+pub fn dir(id: &str) -> PathBuf {
+    root().join(id)
+}
+
+pub fn valid_id(id: &str) -> Result<()> {
+    if id.is_empty() || id.len() > 40 || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+        bail!("workspace id must be 1-40 letters, digits, '-' or '_'");
+    }
+    Ok(())
+}
+
+pub fn load(id: &str) -> Result<Manifest> {
+    let p = dir(id).join("manifest.json");
+    let s = fs::read_to_string(&p).with_context(|| format!("no workspace named {id:?} (start it with workspace_start)"))?;
+    Ok(serde_json::from_str(&s)?)
+}
+
+pub fn save(m: &Manifest) -> Result<()> {
+    let d = dir(&m.id);
+    fs::create_dir_all(&d)?;
+    let tmp = d.join("manifest.json.tmp");
+    fs::write(&tmp, serde_json::to_vec_pretty(m)?)?;
+    fs::rename(tmp, d.join("manifest.json"))?;
+    Ok(())
+}
+
+// Handles kept by this process so an empty workspace stays alive while the server runs.
+fn keep() -> &'static Mutex<HashMap<String, (Desktop, Job)>> {
+    static K: OnceLock<Mutex<HashMap<String, (Desktop, Job)>>> = OnceLock::new();
+    K.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+// ---------------------------------------------------------------- events
+
+pub fn event(id: &str, kind: &str, detail: Value) {
+    let Ok(mut m) = load(id) else { return };
+    m.event_seq += 1;
+    let seq = m.event_seq;
+    let _ = save(&m);
+    let line = json!({"sequence": seq, "time": now(), "kind": kind, "detail": detail});
+    if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(dir(id).join("events.jsonl")) {
+        let _ = writeln!(f, "{line}");
+    }
+}
+
+pub fn events(id: &str, since: u64, limit: usize) -> Result<Vec<Value>> {
+    let s = fs::read_to_string(dir(id).join("events.jsonl")).unwrap_or_default();
+    let mut out: Vec<Value> = s
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .filter(|v| v["sequence"].as_u64().unwrap_or(0) > since)
+        .collect();
+    if out.len() > limit {
+        out = out.split_off(out.len() - limit);
+    }
+    Ok(out)
+}
+
+// ---------------------------------------------------------------- lifecycle
+
+pub fn start(id: &str, purpose: Option<String>, width: Option<i32>, height: Option<i32>) -> Result<(Manifest, bool)> {
+    valid_id(id)?;
+    let desk_name = format!("agentws-{id}");
+    let job_name = format!("Local\\agentws-{id}");
+    let existing = load(id).ok();
+    let reused = existing.as_ref().map(|m| !m.stopped).unwrap_or(false) && win::open_desktop(&desk_name).is_ok();
+    let desktop = win::create_desktop(&desk_name)?;
+    let job = win::create_job(&job_name)?;
+    let (sw, sh) = win::screen_size();
+    let mut m = match existing {
+        Some(m) if reused => m,
+        _ => Manifest {
+            id: id.to_string(),
+            desktop: desk_name,
+            job: job_name,
+            purpose: None,
+            created: now(),
+            width: width.unwrap_or(sw),
+            height: height.unwrap_or(sh),
+            stopped: false,
+            apps: vec![],
+            next_app: 1,
+            event_seq: 0,
+        },
+    };
+    if purpose.is_some() {
+        m.purpose = purpose;
+    }
+    m.stopped = false;
+    save(&m)?;
+    keep().lock().unwrap().insert(id.to_string(), (desktop, job));
+    event(id, "workspace_start", json!({"reused": reused, "purpose": m.purpose}));
+    Ok((m, reused))
+}
+
+pub fn open(id: &str) -> Result<(Manifest, Desktop)> {
+    let m = load(id)?;
+    if m.stopped {
+        bail!("workspace {id:?} is stopped; start it again with workspace_start");
+    }
+    // Windows deletes a desktop when nothing holds it (no app left and a restarted server):
+    // a workspace that was not stopped comes back empty.
+    let d = match win::open_desktop(&m.desktop) {
+        Ok(d) => d,
+        Err(_) => {
+            let keepd = win::create_desktop(&m.desktop)?;
+            let job = win::create_job(&m.job)?;
+            keep().lock().unwrap().insert(id.to_string(), (keepd, job));
+            event(id, "workspace_recreated", json!({"reason": "desktop was gone"}));
+            win::open_desktop(&m.desktop)?
+        }
+    };
+    if !keep().lock().unwrap().contains_key(id) {
+        if let (Ok(kd), Ok(job)) = (win::open_desktop(&m.desktop), win::create_job(&m.job)) {
+            keep().lock().unwrap().insert(id.to_string(), (kd, job));
+        }
+    }
+    Ok((m, d))
+}
+
+pub fn stop(id: &str, dry_run: bool) -> Result<Value> {
+    let mut m = load(id)?;
+    let alive: Vec<&App> = m.apps.iter().filter(|a| win::process_alive(a.pid)).collect();
+    let pids: Vec<u32> = win::open_job(&m.job).map(|j| win::job_pids(&j)).unwrap_or_default();
+    let summary = json!({"apps_running": alive.iter().map(|a| json!({"app_id": a.app_id, "name": a.name, "pid": a.pid})).collect::<Vec<_>>(), "job_processes": pids});
+    if dry_run {
+        return Ok(json!({"dry_run": true, "would_stop": summary}));
+    }
+    if let Some(j) = win::open_job(&m.job) {
+        win::terminate_job(&j);
+    }
+    for a in &m.apps {
+        if win::process_alive(a.pid) {
+            win::kill_pid(a.pid);
+        }
+    }
+    keep().lock().unwrap().remove(id);
+    m.stopped = true;
+    save(&m)?;
+    event(id, "workspace_stop", summary.clone());
+    Ok(json!({"stopped": true, "terminated": summary}))
+}
+
+pub fn list() -> Vec<Value> {
+    let mut out = vec![];
+    if let Ok(rd) = fs::read_dir(root()) {
+        for e in rd.flatten() {
+            let id = e.file_name().to_string_lossy().to_string();
+            if let Ok(m) = load(&id) {
+                let live = !m.stopped && win::open_desktop(&m.desktop).is_ok();
+                let running = m.apps.iter().filter(|a| win::process_alive(a.pid)).count();
+                out.push(json!({"id": id, "live": live, "stopped": m.stopped, "purpose": m.purpose, "apps_running": running, "created": m.created}));
+            }
+        }
+    }
+    out
+}
+
+pub fn status(id: &str) -> Result<Value> {
+    let m = load(id)?;
+    let live = !m.stopped && win::open_desktop(&m.desktop).is_ok();
+    let apps: Vec<Value> = m
+        .apps
+        .iter()
+        .map(|a| json!({"app_id": a.app_id, "name": a.name, "pid": a.pid, "command": a.command, "running": win::process_alive(a.pid), "software_render": a.software_render}))
+        .collect();
+    let windows = if live { win::list_windows(&win::open_desktop(&m.desktop)?, false) } else { vec![] };
+    Ok(json!({"id": m.id, "live": live, "purpose": m.purpose, "desktop": m.desktop, "size": [m.width, m.height], "apps": apps, "windows": windows, "user_desktop": win::input_desktop_name(), "event_sequence": m.event_seq}))
+}
+
+// ---------------------------------------------------------------- apps
+
+fn reg(args: &[&str]) -> bool {
+    use std::os::windows::process::CommandExt;
+    std::process::Command::new("reg.exe").args(args).creation_flags(0x0800_0000).output().map(|o| o.status.success()).unwrap_or(false)
+}
+
+const AVALON: &str = r"HKCU\Software\Microsoft\Avalon.Graphics";
+
+pub fn launch(id: &str, command: &str, args: &[String], cwd: Option<&str>, name: Option<String>, software_render: bool, allow: &crate::Permissions) -> Result<App> {
+    let (mut m, _d) = open(id)?;
+    let exe = command.trim_matches('"');
+    allow.check_app(exe)?;
+    if exe.to_ascii_lowercase().contains(r"\windowsapps\") {
+        bail!("{exe} is a Microsoft Store app alias; Store apps open on the user's own desktop, not in the workspace. Use the classic program instead.");
+    }
+    let mut line = if exe.contains(' ') { format!("\"{exe}\"") } else { exe.to_string() };
+    for a in args {
+        if a.contains(' ') || a.is_empty() {
+            line.push_str(&format!(" \"{a}\""));
+        } else {
+            line.push(' ');
+            line.push_str(a);
+        }
+    }
+    let job = win::open_job(&m.job).ok_or_else(|| anyhow!("workspace job is gone; restart the workspace"))?;
+    // WPF draws nothing on a desktop nobody looks at unless it renders in software.
+    // The switch is per user and read when WPF starts, so it is on only around the launch.
+    let mut restore: Option<bool> = None;
+    if software_render {
+        let had = reg(&["query", AVALON, "/v", "DisableHWAcceleration"]);
+        reg(&["add", AVALON, "/v", "DisableHWAcceleration", "/t", "REG_DWORD", "/d", "1", "/f"]);
+        restore = Some(had);
+    }
+    let res = win::launch(&m.desktop, &line, cwd, &job);
+    if let Some(had) = restore {
+        std::thread::sleep(Duration::from_secs(4));
+        if !had {
+            reg(&["delete", AVALON, "/v", "DisableHWAcceleration", "/f"]);
+        }
+    }
+    let pid = res?;
+    let app = App { app_id: format!("app-{}", m.next_app), name, pid, command: line.clone(), started: now(), software_render };
+    m.next_app += 1;
+    m.apps.push(app.clone());
+    save(&m)?;
+    event(id, "launch", json!({"app_id": app.app_id, "pid": pid, "command": line}));
+    Ok(app)
+}
+
+pub fn kill_app(id: &str, target: &str, dry_run: bool) -> Result<Value> {
+    let m = load(id)?;
+    let app = m
+        .apps
+        .iter()
+        .find(|a| a.app_id == target || a.name.as_deref() == Some(target) || a.pid.to_string() == target)
+        .ok_or_else(|| anyhow!("no app {target:?} in workspace {id}"))?;
+    if dry_run {
+        return Ok(json!({"dry_run": true, "would_kill": app}));
+    }
+    let ok = win::kill_pid(app.pid);
+    event(id, "kill_app", json!({"app_id": app.app_id, "pid": app.pid, "ok": ok}));
+    Ok(json!({"killed": ok, "app": app}))
+}
+
+// ---------------------------------------------------------------- window targeting
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize, schemars::JsonSchema)]
+pub struct WindowMatch {
+    /// Window handle from workspace_list_windows.
+    pub window_id: Option<i64>,
+    pub title_contains: Option<String>,
+    pub class_contains: Option<String>,
+    pub pid: Option<u32>,
+    /// app_id or name given at launch.
+    pub app: Option<String>,
+}
+
+impl WindowMatch {
+    pub fn is_empty(&self) -> bool {
+        self.window_id.is_none() && self.title_contains.is_none() && self.class_contains.is_none() && self.pid.is_none() && self.app.is_none()
+    }
+}
+
+pub fn find_windows(m: &Manifest, d: &Desktop, wm: &WindowMatch) -> Vec<WinInfo> {
+    let app_pid = wm.app.as_ref().and_then(|a| m.apps.iter().find(|x| &x.app_id == a || x.name.as_ref() == Some(a)).map(|x| x.pid));
+    win::list_windows(d, wm.window_id.is_some())
+        .into_iter()
+        .filter(|w| wm.window_id.map(|id| id == w.window_id).unwrap_or(true))
+        .filter(|w| wm.title_contains.as_ref().map(|t| w.title.to_lowercase().contains(&t.to_lowercase())).unwrap_or(true))
+        .filter(|w| wm.class_contains.as_ref().map(|t| w.class.to_lowercase().contains(&t.to_lowercase())).unwrap_or(true))
+        .filter(|w| wm.pid.map(|p| p == w.pid).unwrap_or(true))
+        .filter(|w| app_pid.map(|p| p == w.pid).unwrap_or(true))
+        .collect()
+}
+
+/// One window: the match, or the topmost window when the match is empty.
+pub fn resolve(m: &Manifest, d: &Desktop, wm: &WindowMatch) -> Result<WinInfo> {
+    let found = find_windows(m, d, wm);
+    found.into_iter().next().ok_or_else(|| {
+        if wm.is_empty() { anyhow!("the workspace has no visible window") } else { anyhow!("no window in the workspace matches {}", serde_json::to_string(wm).unwrap_or_default()) }
+    })
+}
+
+pub fn wait_window(id: &str, wm: &WindowMatch, timeout_ms: u64) -> Result<WinInfo> {
+    let t0 = Instant::now();
+    loop {
+        let (m, d) = open(id)?;
+        if let Some(w) = find_windows(&m, &d, wm).into_iter().next() {
+            return Ok(w);
+        }
+        if t0.elapsed() > Duration::from_millis(timeout_ms) {
+            bail!("no matching window after {timeout_ms} ms");
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+// ---------------------------------------------------------------- screenshots
+
+pub struct Shot {
+    pub png: Vec<u8>,
+    pub path: PathBuf,
+    pub width: u32,
+    pub height: u32,
+    /// Image pixels per workspace pixel (1.0 unless max_width shrank it).
+    pub scale: f64,
+    pub origin: (i32, i32),
+    pub notes: Vec<String>,
+}
+
+/// Composite every visible window bottom-up, the way a screen would show them.
+pub fn composite(id: &str, only: Option<&WindowMatch>) -> Result<(image::RgbaImage, (i32, i32), Vec<String>)> {
+    let (m, d) = open(id)?;
+    let mut notes = vec![];
+    let (ox, oy, cw, ch, wins) = match only {
+        Some(wm) if !wm.is_empty() => {
+            let w = resolve(&m, &d, wm)?;
+            (w.x, w.y, w.width, w.height, vec![w])
+        }
+        _ => (0, 0, m.width, m.height, win::list_windows(&d, false)),
+    };
+    let mut canvas = image::RgbaImage::from_pixel(cw.max(1) as u32, ch.max(1) as u32, image::Rgba([32, 36, 44, 255]));
+    for w in wins.iter().rev() {
+        if w.minimized {
+            continue;
+        }
+        let h = win::hwnd(w.window_id);
+        match win::capture_window(h) {
+            Ok((ww, wh, bgra)) => {
+                let mut blank = true;
+                for yy in 0..wh {
+                    let cy = w.y - oy + yy;
+                    if cy < 0 || cy >= ch {
+                        continue;
+                    }
+                    for xx in 0..ww {
+                        let cx = w.x - ox + xx;
+                        if cx < 0 || cx >= cw {
+                            continue;
+                        }
+                        let i = ((yy * ww + xx) * 4) as usize;
+                        let (b, g, r) = (bgra[i], bgra[i + 1], bgra[i + 2]);
+                        if blank && !(r == 255 && g == 255 && b == 255) && !(r == 0 && g == 0 && b == 0) {
+                            blank = false;
+                        }
+                        canvas.put_pixel(cx as u32, cy as u32, image::Rgba([r, g, b, 255]));
+                    }
+                }
+                if blank {
+                    notes.push(format!("window {:?} captured blank: if it is a WPF app, relaunch it with software_render=true", w.title));
+                }
+            }
+            Err(e) => notes.push(format!("window {:?}: {e}", w.title)),
+        }
+    }
+    Ok((canvas, (ox, oy), notes))
+}
+
+pub fn screenshot(id: &str, only: Option<&WindowMatch>, max_width: Option<u32>, output_path: Option<String>) -> Result<Shot> {
+    let (canvas, (ox, oy), notes) = composite(id, only)?;
+    let mut img = image::DynamicImage::ImageRgba8(canvas);
+    let mut scale = 1.0;
+    if let Some(mw) = max_width {
+        if img.width() > mw && mw >= 200 {
+            scale = mw as f64 / img.width() as f64;
+            let nh = (img.height() as f64 * scale).round() as u32;
+            img = img.resize_exact(mw, nh.max(1), image::imageops::FilterType::Triangle);
+        }
+    }
+    let mut png = Vec::new();
+    img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)?;
+    let path = match output_path {
+        Some(p) => PathBuf::from(p),
+        None => {
+            let sd = dir(id).join("screenshots");
+            fs::create_dir_all(&sd)?;
+            // keep the last 50
+            if let Ok(rd) = fs::read_dir(&sd) {
+                let mut v: Vec<_> = rd.flatten().map(|e| e.path()).collect();
+                v.sort();
+                if v.len() > 50 {
+                    for p in &v[..v.len() - 50] {
+                        let _ = fs::remove_file(p);
+                    }
+                }
+            }
+            sd.join(format!("{}-{}.png", now(), std::process::id()))
+        }
+    };
+    fs::write(&path, &png)?;
+    Ok(Shot { width: img.width(), height: img.height(), png, path, scale, origin: (ox, oy), notes })
+}

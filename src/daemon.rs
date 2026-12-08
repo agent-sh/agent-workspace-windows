@@ -1,0 +1,112 @@
+//! Per-workspace daemon. It runs inside the hidden desktop (and inside the workspace's job), so
+//! input and UI Automation happen from a process that belongs to that desktop, the way the
+//! Linux version runs a daemon inside its display. The MCP server talks to it over a named pipe:
+//! one JSON request per line, one JSON answer per line.
+
+use crate::actions::{self, Ctx};
+use crate::{win, ws, Permissions};
+use anyhow::{anyhow, bail, Result};
+use serde_json::{json, Value};
+use std::io::{BufRead, BufReader, Write};
+use std::os::windows::io::FromRawHandle;
+use std::time::{Duration, Instant};
+use windows_sys::Win32::Foundation::*;
+use windows_sys::Win32::Storage::FileSystem::PIPE_ACCESS_DUPLEX;
+use windows_sys::Win32::System::Pipes::*;
+
+pub fn pipe_name(id: &str) -> String {
+    format!(r"\\.\pipe\agentws-{id}")
+}
+
+/// Steps the daemon runs; everything else stays in the server.
+pub fn routed(action: &str) -> bool {
+    matches!(
+        action,
+        "click" | "double_click" | "right_click" | "move" | "drag" | "scroll" | "key" | "keys" | "type" | "type_text" | "set_text" | "focus_window" | "ui_invoke" | "ui_set_value" | "ui_read" | "ui_focus" | "ui_find" | "ui_wait"
+    )
+}
+
+pub fn serve(id: &str) -> Result<()> {
+    ws::load(id)?;
+    let name = win::wide(&pipe_name(id));
+    let perms = Permissions::default();
+    let mut ctx = Ctx::default();
+    loop {
+        if ws::load(id).map(|m| m.stopped).unwrap_or(true) {
+            return Ok(());
+        }
+        let h = unsafe {
+            CreateNamedPipeW(name.as_ptr(), PIPE_ACCESS_DUPLEX, PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT, PIPE_UNLIMITED_INSTANCES, 1 << 20, 1 << 16, 0, std::ptr::null())
+        };
+        if h == INVALID_HANDLE_VALUE {
+            bail!("CreateNamedPipeW failed: {}", unsafe { GetLastError() });
+        }
+        let ok = unsafe { ConnectNamedPipe(h, std::ptr::null_mut()) } != 0 || unsafe { GetLastError() } == ERROR_PIPE_CONNECTED;
+        if !ok {
+            unsafe { CloseHandle(h) };
+            continue;
+        }
+        let f = unsafe { std::fs::File::from_raw_handle(h as _) };
+        let mut reader = BufReader::new(f.try_clone()?);
+        let mut writer = f;
+        let mut line = String::new();
+        while reader.read_line(&mut line).map(|n| n > 0).unwrap_or(false) {
+            let reply = match serde_json::from_str::<Value>(line.trim()) {
+                Ok(req) if req.get("ping").is_some() => json!({"ok": true, "pid": std::process::id(), "desktop": win::input_desktop_name()}),
+                Ok(req) => match actions::run(id, &req["step"], &mut ctx, &perms) {
+                    Ok(v) => json!({"ok": true, "detail": v}),
+                    Err(e) => json!({"ok": false, "error": e.to_string()}),
+                },
+                Err(e) => json!({"ok": false, "error": format!("bad request: {e}")}),
+            };
+            if writeln!(writer, "{reply}").is_err() {
+                break;
+            }
+            let _ = writer.flush();
+            line.clear();
+        }
+        // dropping the File closes the pipe instance; loop for the next client
+    }
+}
+
+fn connect(id: &str, wait: Duration) -> Result<std::fs::File> {
+    let t0 = Instant::now();
+    loop {
+        match std::fs::OpenOptions::new().read(true).write(true).open(pipe_name(id)) {
+            Ok(f) => return Ok(f),
+            Err(e) => {
+                if t0.elapsed() > wait {
+                    return Err(anyhow!("workspace daemon not reachable: {e}"));
+                }
+                std::thread::sleep(Duration::from_millis(40));
+            }
+        }
+    }
+}
+
+/// Send one request to the daemon and read its answer.
+pub fn call(id: &str, req: &Value, wait: Duration) -> Result<Value> {
+    let f = connect(id, wait)?;
+    let mut w = f.try_clone()?;
+    writeln!(w, "{req}")?;
+    w.flush()?;
+    let mut r = BufReader::new(f);
+    let mut line = String::new();
+    r.read_line(&mut line)?;
+    Ok(serde_json::from_str(line.trim())?)
+}
+
+/// Make sure the workspace has a running daemon; start one inside the workspace if not.
+pub fn ensure(m: &ws::Manifest) -> Result<()> {
+    if call(&m.id, &json!({"ping": 1}), Duration::from_millis(0)).is_ok() {
+        return Ok(());
+    }
+    let job = win::open_job(&m.job).ok_or_else(|| anyhow!("workspace job is gone"))?;
+    let exe = std::env::current_exe()?;
+    let line = format!("\"{}\" daemon {}", exe.display(), m.id);
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let pid = win::launch_flags(&m.desktop, &line, None, &job, CREATE_NO_WINDOW, false)?;
+    call(&m.id, &json!({"ping": 1}), Duration::from_secs(5)).map_err(|e| anyhow!("daemon (pid {pid}) did not answer: {e}"))?;
+    ws::event(&m.id, "daemon_start", json!({"pid": pid}));
+    Ok(())
+}

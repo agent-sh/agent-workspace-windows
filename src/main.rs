@@ -22,7 +22,11 @@ mod recipes;
 #[cfg(windows)]
 mod server;
 #[cfg(windows)]
+mod term;
+#[cfg(windows)]
 mod uia;
+#[cfg(windows)]
+mod ux;
 #[cfg(windows)]
 mod viewer;
 #[cfg(windows)]

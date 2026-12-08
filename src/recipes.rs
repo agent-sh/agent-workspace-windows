@@ -20,18 +20,26 @@ pub struct BatchOut {
     pub ok: bool,
 }
 
-pub fn batch(id: &str, steps: &[Value], stop_on_error: bool, screenshot_at_end: bool, max_width: Option<u32>, perms: &Permissions) -> Result<BatchOut> {
+#[allow(clippy::too_many_arguments)]
+pub fn batch(id: &str, steps: &[Value], stop_on_error: bool, screenshot_at_end: bool, max_width: Option<u32>, perms: &Permissions, recordable: bool) -> Result<BatchOut> {
     if steps.is_empty() {
         bail!("steps is empty");
     }
     if steps.len() > 200 {
         bail!("at most 200 steps per batch");
     }
-    let mut ctx = Ctx::default();
+    let mut ctx = Ctx { recordable, ..Default::default() };
     let mut results = vec![];
     let mut all_ok = true;
     let t0 = Instant::now();
     for (n, step) in steps.iter().enumerate() {
+        // Live control is checked again before every step: a pause stops the batch here.
+        let mode = crate::server::control_mode();
+        if mode != "active" {
+            all_ok = false;
+            results.push(json!({"index": n, "ok": false, "error": format!("stopped before this step: the user set live control to {mode}")}));
+            break;
+        }
         let ts = Instant::now();
         let r = actions::run_logged(id, step, &mut ctx, perms);
         let ms = ts.elapsed().as_millis() as u64;
@@ -56,7 +64,7 @@ pub fn batch(id: &str, steps: &[Value], stop_on_error: bool, screenshot_at_end: 
     let ran = results.iter().filter(|r| r.get("index").is_some()).count();
     Ok(BatchOut {
         ok: all_ok,
-        report: json!({"ok": all_ok, "steps_total": steps.len(), "steps_run": ran, "ms": t0.elapsed().as_millis() as u64, "results": results}),
+        report: json!({"ok": all_ok, "steps_total": steps.len(), "steps_run": ran, "ms": t0.elapsed().as_millis() as u64, "text_recorded": recordable, "results": results}),
         shots: ctx.shots,
     })
 }
@@ -157,14 +165,28 @@ pub fn delete(dir: &PathBuf, name: &str) -> Result<bool> {
     Ok(fs::remove_file(p).is_ok())
 }
 
-/// Steps that ran successfully in a workspace since an event sequence number.
-pub fn steps_from_events(id: &str, since: u64) -> Result<Vec<Value>> {
+/// Steps that ran successfully in a workspace since an event sequence number. Text the log
+/// left out (not recordable) becomes a required parameter {{text_1}}, {{text_2}}, ...
+pub fn steps_from_events(id: &str, since: u64) -> Result<(Vec<Value>, Vec<String>)> {
     let ev = ws::events(id, since, 100_000)?;
-    Ok(ev
+    let mut params = vec![];
+    let steps = ev
         .into_iter()
         .filter(|e| e["kind"] == "step" && e["detail"]["ok"] == true)
-        .map(|e| e["detail"]["step"].clone())
-        .collect())
+        .map(|e| {
+            let mut st = e["detail"]["step"].clone();
+            let action = st["action"].as_str().unwrap_or("").to_ascii_lowercase();
+            if let Some(f) = actions::private_field(&action) {
+                if st[f].get("redacted") == Some(&Value::Bool(true)) {
+                    let name = format!("text_{}", params.len() + 1);
+                    st[f] = json!(format!("{{{{{name}}}}}"));
+                    params.push(name);
+                }
+            }
+            st
+        })
+        .collect();
+    Ok((steps, params))
 }
 
 fn fill(v: &Value, params: &Map<String, Value>) -> Value {
@@ -192,7 +214,7 @@ fn fill(v: &Value, params: &Map<String, Value>) -> Value {
     }
 }
 
-pub fn run(id: &str, dir: &PathBuf, name: &str, args: Map<String, Value>, max_width: Option<u32>, perms: &Permissions) -> Result<BatchOut> {
+pub fn run(id: &str, dir: &PathBuf, name: &str, args: Map<String, Value>, max_width: Option<u32>, perms: &Permissions, recordable: bool) -> Result<BatchOut> {
     let mut r = get(dir, name)?;
     let mut params = r.params.clone();
     for (k, v) in args {
@@ -208,7 +230,7 @@ pub fn run(id: &str, dir: &PathBuf, name: &str, args: Map<String, Value>, max_wi
         let end = leftover[pos..].find("}}").map(|e| pos + e + 2).unwrap_or(pos + 10).min(leftover.len());
         bail!("recipe {name:?} has a placeholder with no value: {}", &leftover[pos..end]);
     }
-    let mut out = batch(id, &steps, true, true, max_width, perms)?;
+    let mut out = batch(id, &steps, true, true, max_width, perms, recordable)?;
     let now = ws::now();
     if out.ok {
         r.runs += 1;
@@ -236,9 +258,13 @@ pub fn save(id: Option<&str>, dir: &PathBuf, mut r: Recipe, from_events_since: O
     if r.steps.is_empty() {
         let since = from_events_since.ok_or_else(|| anyhow!("give steps, or from_events_since with a workspace id"))?;
         let id = id.ok_or_else(|| anyhow!("from_events_since needs the workspace id"))?;
-        r.steps = steps_from_events(id, since)?;
+        let (steps, text_params) = steps_from_events(id, since)?;
+        r.steps = steps;
         if r.steps.is_empty() {
             bail!("no successful steps in workspace {id} after event {since}");
+        }
+        for p in text_params {
+            r.params.entry(p).or_insert(Value::Null);
         }
     }
     let existing = get(dir, &r.name).ok();

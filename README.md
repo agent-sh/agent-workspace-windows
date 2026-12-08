@@ -13,6 +13,9 @@ A hidden Windows desktop that an AI agent controls over MCP. Apps run there, nev
 - **Browser** = `workspace_open_browser` starts Chrome (or Edge, which every Windows 11 PC has) inside the workspace with its own `--user-data-dir` in the workspace state folder and DevTools on `127.0.0.1` with a random port. `workspace_browser_*` tools talk to it over the Chrome DevTools Protocol (a small built-in WebSocket client, no extra dependency): snapshot (title, url, text, headings, links, inputs with selectors), navigate, click (CSS selector, visible text or viewport point; trusted DevTools mouse events, DOM events as a fallback), type (`Input.insertText`, optional Enter), search results, screenshot (`Page.captureScreenshot`). None of it needs the window to paint. The user's own browser and profiles are never touched.
 - **Commands** = `workspace_run_app` runs a console command on the hidden desktop, inside the workspace job and a job of its own (so `kill_on_timeout` ends the whole tree), with stdout and stderr in files; only those handles are inherited.
 - **Clipboard** = the Windows clipboard belongs to the window station, which the workspace shares with the user, so the agent never uses it. `workspace_set_clipboard` / `workspace_get_clipboard` keep a private, per-workspace clipboard (a file in the state folder, at most 64 KiB, its text never in the event log), and `workspace_paste_text` inserts text directly: DevTools `insertText` in a workspace browser page, `EM_REPLACESEL` in Edit and RichEdit controls (WinForms TextBox included), Unicode `WM_CHAR` anywhere else. Copy and paste that apps do themselves (Ctrl+C, Ctrl+V) still go through the shared clipboard: do not send those keys.
+- **Terminals** = `workspace_run_in_terminal` starts a program in a Windows pseudo console (ConPTY) owned by the workspace daemon, on the workspace desktop and inside its job. There is no window: input goes straight into the console's input pipe (`workspace_terminal_input`, tmux key names), and the output feeds a VT screen model (the `vt100` crate), so `workspace_terminal_read` returns the screen as exact text, cursor and exit code included.
+- **App logs** = every app started in the workspace (launch, run_app, terminals, profile apps) writes stdout and stderr to files in the state folder (a terminal keeps its raw console output); `workspace_read_app_log` reads them, also after the app ended or the workspace stopped, and `workspace_wait_app` waits for an exit (`kill_on_timeout`). Apps also get `AGENT_WORKSPACE_ID`, `_SESSION_ID`, `_RUNTIME_DIR`, `_DESKTOP` and `_PIPE` (`workspace_env`).
+- **Privacy of typed text** = steps that type, paste or set text log only its size unless the batch or recipe run has `recordable=true`; `recipe_save` turns text it did not log into `{{text_1}}`, `{{text_2}}` parameters. Live control is checked again before every batch step.
 - **Profiles** = saved setups in `%LOCALAPPDATA%\agent-workspace-windows\profiles.json` (size, cwd, env, setup commands, startup apps), shaped like the Linux version's; `{workspace_dir}` in a command stands for the workspace state folder. `workspace_open_profile` starts the workspace, runs the setup commands and launches the apps in one call.
 
 ## Measured (Windows 11 26100, VM without GPU)
@@ -27,6 +30,10 @@ A hidden Windows desktop that an AI agent controls over MCP. Apps run there, nev
 | Browser screenshot 1256x708 (DevTools) | 31-45 ms |
 | `workspace_run_app` `cmd /c echo` | 24-60 ms |
 | `workspace_open_profile` (setup command + Edge) | ~0.35 s |
+| `workspace_run_in_terminal` (cmd.exe, first screen) | ~0.37 s |
+| `workspace_terminal_input` / `workspace_terminal_read` | 2-45 ms (+ wait_ms) |
+| Per-window click, drag, scroll, key, type, paste | 43-110 ms |
+| `workspace_read_app_log`, manifest, artifacts, env, ipc_info | 0-16 ms |
 | UI Automation reads (tree, find, read) | 20-60 ms |
 | UI Automation actions (Invoke, SetValue, SetFocus) on WPF | ~2000 ms |
 | Full workspace screenshot 1280x800 | ~40 ms |
@@ -43,6 +50,10 @@ The 2 s on UI Automation actions is Windows' own behaviour on a desktop that is 
 - The clipboard is shared with the user (window station wide), so the agent has a private workspace clipboard instead and pastes by inserting text; apps' own Ctrl+C / Ctrl+V still use the shared one.
 - The workspace has no foreground window: Windows keeps activation per thread on a desktop nobody looks at, so `workspace_active_window` reports the window that holds it (or the top one) and its focused control.
 - Browser tools reach only browsers the workspace started (found from the app's `--user-data-dir` and its `DevToolsActivePort` file). A `browser-session` profile opens an existing profile folder with its logins: use a copy, since a browser opens one profile in one process.
+- Terminals live in the workspace daemon: a daemon that ends (`workspace_stop`) takes its terminals' screen models with it; the logs stay. The console has no window, so there is nothing to screenshot; read it as text.
+- The workspace pointer is virtual: posted input carries coordinates and `workspace_pointer` reports where the last pointer input went. The real cursor is the user's and never moves.
+- `workspace_wait_app` reports the exit code of terminals and of apps it saw exit; for an app that had already exited before the call, Windows no longer has its code.
+- `workspace_paste_window` accepts Linux's `key` (paste chord) and ignores it: nothing is pasted through the clipboard.
 - Not a sandbox: apps run as the user with the user's files and network.
 
 
@@ -52,16 +63,19 @@ The 2 s on UI Automation actions is Windows' own behaviour on a desktop that is 
 |---|---|---|
 | Isolation | Own display server per workspace (6 backends: X11, i3, KWin, GNOME, Hyprland, COSMIC); private input, focus, clipboard | Own Win32 desktop in the user's session; private input and focus; clipboard shared with the user |
 | Daemon + IPC | Per-workspace daemon, Unix socket | Per-workspace daemon inside the hidden desktop, named pipe |
-| Apps | launch, run_app (stdout), terminal/TUI tools, app logs, wait_app, profiles with setup and startup apps | launch (job object), run_app (exit code, stdout/stderr tails, kill_on_timeout ends the tree), list, kill; software_render for WPF; profiles with setup commands and startup apps (list, get, put, delete, template, workspace_open_profile). No terminal/TUI tools, app logs or wait_app |
+| Apps | launch, run_app (stdout), terminal/TUI tools, app logs, wait_app, profiles with setup and startup apps | launch (job object, dry_run), run_app (exit code, stdout/stderr tails, kill_on_timeout ends the tree), list, kill, read_app_log, wait_app; software_render for WPF |
+| Terminals | xterm + tmux: run_in_terminal, terminal_read, terminal_input | ConPTY in the workspace daemon + VT screen model: run_in_terminal (dry_run), terminal_read, terminal_input (tmux key names); no window needed |
+| Profiles | path, list, get, check, validate, template, put, import, export, delete, open_profile, run_profile_setup, launch_profile_apps | the same tools; JSON with `{workspace_dir}` placeholders |
 | Browser | Workspace-owned Chrome over CDP: open, targets, snapshot, navigate, search results, click | Workspace-owned Chrome or Edge over CDP: open, targets, snapshot (with inputs), navigate, search results, click, plus type and screenshot; browser steps in batches and recipes |
-| Windows | list, active, wait, focus/raise/minimize/show/move/resize/close, per-window screenshot | list, active, wait, focus, focus/close_matching, raise, minimize, show, move/resize, close, per-window screenshot |
-| Input | click, move, drag, scroll, key, type, paste, clipboard get/set, pointer; *_window variants | click, drag, scroll, key, type, paste (text inserted, no clipboard), private clipboard get/set (window filter instead of *_window tools) |
+| Windows | list, active, wait, focus/raise/minimize/show/move/resize/close, per-window screenshot | the same, plus focus/close_matching |
+| Input | click, move, drag, scroll, key, type, paste, clipboard get/set, pointer; *_window variants | the same tools and *_window variants (window-relative coordinates); paste inserts text instead of sending a chord; the clipboard tools use a private workspace clipboard; the pointer is virtual (the real cursor is the user's) |
 | Accessibility | not exposed as tools | ui_tree, ui_find, ui_invoke, ui_set_value, ui_read (UI Automation) |
 | Speed features | none | workspace_batch (many steps, one screenshot), recipe book (recipe_save from the event log, recipe_run) |
-| Agent UX | agent_context, session_brief, task_plan, action_catalog, guardrails, manifest, artifacts, env, ipc_info, cleanup_stale | doctor, status, events, agent_context, action_catalog (from the tool annotations, with how live control treats each tool), cleanup_stale |
-| Viewer | GPUI monitor, list/close viewers | Win32 mirror window with pause/resume/stop |
+| Agent UX | agent_context, session_brief, task_plan, action_catalog, guardrails, manifest, artifacts, env, ipc_info, cleanup_stale | the same tools, plus doctor, status, events, guides; env lists the AGENT_WORKSPACE_* variables and the desktop name (Windows has no DISPLAY) |
+| Viewer | GPUI monitor, list/close viewers | Win32 mirror window with pause/resume/stop; list/close viewers from its own registry |
+| Recorded text | typed text logged only with recordable=true | the same |
 | Setup | install.sh, npm, Codex page | double-click self-installer (optional build-time profile and bundled skills/guides) |
-| Control and permissions | live control, app allowlist ceiling | same model: mutating tools are blocked while paused or read_only (dry runs allowed; stop, kill, recipe book edits and the viewer stay available), and the allowlist covers launch, run_app, the browser and profile apps |
+| Control and permissions | live control, app allowlist ceiling | same model: mutating tools are blocked while paused or read_only (dry runs allowed; stop, kill, closing viewers and the viewer itself stay available), batches stop before the next step when control changes, and the allowlist covers launch, run_app, terminals, the browser and profile apps |
 
 ## Build
 

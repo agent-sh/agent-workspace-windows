@@ -18,6 +18,31 @@ pub struct Ctx {
     pub shots: Vec<Shot>,
     /// Browser page (DevTools target id) used last, for browser steps without a target.
     pub browser_target: Option<String>,
+    /// Keep typed, pasted and set text in the event log (batches and recipes with recordable=true).
+    pub recordable: bool,
+}
+
+/// Step fields that carry text the user may not want stored: left out of the event log unless
+/// the batch is recordable, and turned into {{text_N}} parameters by recipe_save.
+pub fn private_field(action: &str) -> Option<&'static str> {
+    match action {
+        "type" | "type_text" | "set_text" | "paste" | "paste_text" | "set_clipboard" | "browser_type" | "terminal_input" => Some("text"),
+        "keys" => Some("keys"),
+        "ui_set_value" => Some("value"),
+        _ => None,
+    }
+}
+
+/// Origin of the step's window (for window-relative coordinates), waiting up to timeout_ms
+/// for it; (0, 0) when the step names no window.
+fn window_origin(id: &str, step: &Value, ctx: &mut Ctx) -> Result<(i32, i32)> {
+    let wm = window_match(step);
+    if wm.is_empty() {
+        return Ok((0, 0));
+    }
+    let w = ws::wait_window(id, &wm, i(step, "timeout_ms").unwrap_or(0).max(0) as u64)?;
+    ctx.last_window = Some(w.window_id);
+    Ok((w.x, w.y))
 }
 
 fn s<'a>(v: &'a Value, k: &str) -> Option<&'a str> {
@@ -103,23 +128,22 @@ pub fn run(id: &str, step: &Value, ctx: &mut Ctx, perms: &Permissions) -> Result
         "click" | "double_click" | "right_click" | "move" => {
             let (m, d) = ws::open(id)?;
             let (mut x, mut y) = (i(step, "x").ok_or_else(|| anyhow!("click needs x"))? as i32, i(step, "y").ok_or_else(|| anyhow!("click needs y"))? as i32);
-            let wm = window_match(step);
-            if !wm.is_empty() {
-                let w = ws::resolve(&m, &d, &wm)?;
-                x += w.x;
-                y += w.y;
-                ctx.last_window = Some(w.window_id);
-            }
+            let (ox, oy) = window_origin(id, step, ctx)?;
+            x += ox;
+            y += oy;
+            ws::set_pointer(id, x, y);
             if action == "move" {
-                win::post_move(&d, x, y)?;
-                json!({"moved": [x, y]})
+                // The agent's pointer can rest anywhere; a window under it gets WM_MOUSEMOVE.
+                let hit = win::post_move(&d, x, y).is_ok();
+                json!({"moved": [x, y], "over_window": hit})
             } else {
-                let button = match (action.as_str(), s(step, "button")) {
-                    ("right_click", _) | (_, Some("right")) => win::Button::Right,
-                    (_, Some("middle")) => win::Button::Middle,
+                // "left"/"middle"/"right", or X11 numbers 1/2/3 as on Linux
+                let button = match (action.as_str(), s(step, "button"), i(step, "button")) {
+                    ("right_click", _, _) | (_, Some("right"), _) | (_, _, Some(3)) => win::Button::Right,
+                    (_, Some("middle"), _) | (_, _, Some(2)) => win::Button::Middle,
                     _ => win::Button::Left,
                 };
-                let count = if action == "double_click" || b(step, "double").unwrap_or(false) { 2 } else { 1 };
+                let count = if action == "double_click" || b(step, "double").unwrap_or(false) { 2 } else { i(step, "count").unwrap_or(1).clamp(1, 3) as u32 };
                 let t = win::post_click(&d, x, y, button, count)?;
                 if let Some(top) = win::top_window_at(&d, x, y) {
                     ctx.last_window = Some(top as isize as i64);
@@ -135,20 +159,44 @@ pub fn run(id: &str, step: &Value, ctx: &mut Ctx, perms: &Permissions) -> Result
         }
         "drag" => {
             let (_m, d) = ws::open(id)?;
-            let g = |k: &str| i(step, k).map(|v| v as i32).ok_or_else(|| anyhow!("drag needs {k}"));
-            win::post_drag(&d, (g("x")?, g("y")?), (g("to_x")?, g("to_y")?), i(step, "steps").unwrap_or(12) as u32)?;
-            json!({"dragged": true})
+            let g = |k: &str, alt: &str| i(step, k).or_else(|| i(step, alt)).map(|v| v as i32).ok_or_else(|| anyhow!("drag needs {k}"));
+            let (ox, oy) = window_origin(id, step, ctx)?;
+            let (from, to) = ((g("x", "from_x")? + ox, g("y", "from_y")? + oy), (g("to_x", "to_x")? + ox, g("to_y", "to_y")? + oy));
+            win::post_drag(&d, from, to, i(step, "steps").unwrap_or(12) as u32)?;
+            ws::set_pointer(id, to.0, to.1);
+            json!({"dragged": [from, to]})
         }
         "scroll" => {
             let (_m, d) = ws::open(id)?;
-            win::post_scroll(&d, i(step, "x").unwrap_or(0) as i32, i(step, "y").unwrap_or(0) as i32, i(step, "clicks").unwrap_or(-3) as i32)?;
-            json!({"scrolled": true})
+            let (ox, oy) = window_origin(id, step, ctx)?;
+            let (x, y) = (i(step, "x").unwrap_or(0) as i32 + ox, i(step, "y").unwrap_or(0) as i32 + oy);
+            // clicks (negative = down), or direction up/down/left/right with amount (as on Linux)
+            let amount = i(step, "amount").unwrap_or(3).clamp(1, 50) as i32;
+            let (clicks, horizontal) = match s(step, "direction") {
+                Some("up") => (amount, false),
+                Some("down") => (-amount, false),
+                Some("left") => (-amount, true),
+                Some("right") => (amount, true),
+                Some(other) => bail!("direction must be up, down, left or right, not {other:?}"),
+                None => (i(step, "clicks").unwrap_or(-3) as i32, false),
+            };
+            win::post_scroll(&d, x, y, clicks, horizontal)?;
+            ws::set_pointer(id, x, y);
+            json!({"scrolled": clicks, "horizontal": horizontal, "at": [x, y]})
         }
+        "run_in_terminal" | "terminal_run" => crate::term::run(id, step)?,
+        "terminal_read" => crate::term::read(id, step)?,
+        "terminal_input" => crate::term::input(id, step)?,
         "key" => {
             let (_m, _d, w) = target(id, step, ctx)?;
-            let key = s(step, "key").ok_or_else(|| anyhow!("key needs \"key\""))?;
+            let raw = s(step, "key").ok_or_else(|| anyhow!("key needs \"key\""))?;
+            // A chord such as "ctrl+shift+s" (as on Linux) or a key with separate modifiers.
+            let (key, mut mods) = match raw.rsplit_once('+') {
+                Some((m, k)) if !k.is_empty() && raw.len() > 1 => (k, m.split('+').map(|x| win::vk(x).ok_or_else(|| anyhow!("unknown modifier {x:?}"))).collect::<Result<Vec<u16>>>()?),
+                _ => (raw, vec![]),
+            };
             let code = win::vk(key).ok_or_else(|| anyhow!("unknown key {key:?}"))?;
-            let mods = modifiers(step)?;
+            mods.extend(modifiers(step)?);
             let tgt = keyboard_target(&_m, &w, ctx)? as isize;
             let rep = i(step, "repeat").unwrap_or(1) as u32;
             let t = win::on_desktop(&_m.desktop, move || win::post_key(tgt as _, code, &mods, rep).map(|h| h as isize))?? as i64;
@@ -227,7 +275,7 @@ pub fn run(id: &str, step: &Value, ctx: &mut Ctx, perms: &Permissions) -> Result
                 i(step, "width").unwrap_or(w.width as i64) as i32,
                 i(step, "height").unwrap_or(w.height as i64) as i32,
             );
-            json!({"moved": ok})
+            json!({"moved": ok, "window": win::info(win::hwnd(w.window_id), 0)})
         }
         "maximize_window" => {
             let (m, _d, w) = target(id, step, ctx)?;
@@ -442,6 +490,11 @@ pub fn via_daemon(id: &str, step: &Value) -> Result<Value> {
 pub fn run_logged(id: &str, step: &Value, ctx: &mut Ctx, perms: &Permissions) -> Result<Value> {
     let t0 = Instant::now();
     let action = s(step, "action").unwrap_or("").to_ascii_lowercase();
+    // The daemon runs with no allowlist of its own: check terminal programs here.
+    if matches!(action.as_str(), "run_in_terminal" | "terminal_run") {
+        let exe = step.get("command").and_then(|c| c.as_array()).and_then(|a| a.first()).and_then(|x| x.as_str()).or_else(|| s(step, "terminal_program")).unwrap_or("cmd.exe");
+        perms.check_app(exe)?;
+    }
     let r = if crate::daemon::routed(&action) && std::env::var("AGENT_WORKSPACE_NO_DAEMON").is_err() {
         via_daemon(id, step)
     } else {
@@ -449,17 +502,19 @@ pub fn run_logged(id: &str, step: &Value, ctx: &mut Ctx, perms: &Permissions) ->
     };
     let ms = t0.elapsed().as_millis() as u64;
     let ok = r.is_ok();
-    let logged = !matches!(action.as_str(), "screenshot" | "browser_screenshot" | "browser_snapshot" | "browser_targets" | "browser_search_results" | "active_window");
+    let logged = !matches!(action.as_str(), "screenshot" | "browser_screenshot" | "browser_snapshot" | "browser_targets" | "browser_search_results" | "active_window" | "terminal_read");
     if logged {
-        // Clipboard text stays out of the log: the step keeps a {{text}} placeholder instead.
+        // Typed, pasted and set text stays out of the log unless the batch is recordable;
+        // the step keeps only its size, and recipe_save turns it into a {{text_N}} parameter.
         let mut shown = step.clone();
-        if matches!(action.as_str(), "paste" | "paste_text" | "set_clipboard") {
-            if let Some(t) = step.get("text").and_then(|t| t.as_str()) {
-                shown["text"] = json!("{{text}}");
-                shown["text_chars"] = json!(t.chars().count());
+        if !ctx.recordable {
+            if let Some(f) = private_field(&action) {
+                if let Some(t) = step.get(f).and_then(|t| t.as_str()) {
+                    shown[f] = json!({"redacted": true, "chars": t.chars().count()});
+                }
             }
         }
-        ws::event(id, "step", json!({"ok": ok, "ms": ms, "step": shown, "error": r.as_ref().err().map(|e| e.to_string())}));
+        ws::event(id, "step", json!({"ok": ok, "ms": ms, "step": shown, "recordable": ctx.recordable, "error": r.as_ref().err().map(|e| e.to_string())}));
     }
     r
 }

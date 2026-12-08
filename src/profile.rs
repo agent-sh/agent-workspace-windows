@@ -78,7 +78,7 @@ pub fn path() -> PathBuf {
 
 fn read() -> Result<Store> {
     match std::fs::read_to_string(path()) {
-        Ok(s) => Ok(serde_json::from_str(&s).map_err(|e| anyhow!("{} is not valid profile JSON: {e}", path().display()))?),
+        Ok(s) => Ok(serde_json::from_str(s.trim_start_matches('\u{feff}')).map_err(|e| anyhow!("{} is not valid profile JSON: {e}", path().display()))?),
         // Only a missing file is an empty store; any other error must not let a save wipe it.
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Store::default()),
         Err(e) => Err(anyhow!("cannot read {}: {e}", path().display())),
@@ -261,4 +261,121 @@ pub fn env_pairs(global: &[EnvVar], own: &[EnvVar], id: &str) -> Vec<(String, St
         out.push((e.name.clone(), expand(&e.value, id)));
     }
     out
+}
+
+fn find_program(exe: &str) -> Option<PathBuf> {
+    let p = PathBuf::from(exe);
+    if p.is_absolute() || exe.contains('\\') || exe.contains('/') {
+        return p.is_file().then_some(p);
+    }
+    let exts: Vec<String> = std::env::var("PATHEXT").unwrap_or_else(|_| ".EXE;.CMD;.BAT;.COM".into()).split(';').map(|s| s.to_ascii_lowercase()).collect();
+    for dir in std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()) {
+        let c = dir.join(exe);
+        if c.is_file() {
+            return Some(c);
+        }
+        for e in &exts {
+            let c = dir.join(format!("{exe}{e}"));
+            if c.is_file() {
+                return Some(c);
+            }
+        }
+    }
+    None
+}
+
+/// Preflight a profile against this machine: programs found, allowed, not Store apps, browser
+/// profile folders, session readiness and what must be acknowledged.
+pub fn check(p: &WorkspaceProfile, perms: &Permissions) -> Value {
+    let mut warnings: Vec<String> = vec![];
+    let shape = match validate(p, perms) {
+        Ok(w) => {
+            warnings.extend(w);
+            Ok(())
+        }
+        Err(e) => Err(e.to_string()),
+    };
+    let entry = |kind: &str, i: usize, name: &Option<String>, cmd: &[String], warnings: &mut Vec<String>| -> Value {
+        let exe = cmd.first().cloned().unwrap_or_default();
+        let found = find_program(&exe.replace("{workspace_dir}", "C:\\"));
+        let allowed = perms.check_app(&exe).is_ok();
+        let store = exe.to_ascii_lowercase().contains(r"\windowsapps\");
+        let browser = cmd.iter().any(|a| a.starts_with("--remote-debugging-port"));
+        let udd = cmd.iter().find_map(|a| a.strip_prefix("--user-data-dir=")).map(String::from);
+        if found.is_none() {
+            warnings.push(format!("{kind}[{i}] {exe:?} was not found on this PC"));
+        }
+        if let Some(u) = &udd {
+            if browser && !u.contains("{workspace_dir}") {
+                warnings.push(format!("{kind}[{i}] opens the browser profile folder {u}: a browser opens one profile in one process, so close the browser that uses it (or use a copy)"));
+            }
+        }
+        let state = if !allowed || store { "blocked" } else if found.is_none() { "missing" } else { "ready" };
+        json!({"kind": kind, "index": i, "name": name, "program": exe, "resolved": found, "allowed": allowed, "store_app": store, "browser": browser, "user_data_dir": udd, "state": state})
+    };
+    let mut caps = vec![];
+    for (i, c) in p.setup_commands.iter().enumerate() {
+        caps.push(entry("setup_commands", i, &c.name, &c.command, &mut warnings));
+    }
+    for (i, a) in p.startup_apps.iter().enumerate() {
+        caps.push(entry("startup_apps", i, &a.name, &a.command, &mut warnings));
+    }
+    if let Some(c) = &p.cwd {
+        if !c.contains("{workspace_dir}") && !std::path::Path::new(c).is_dir() {
+            warnings.push(format!("cwd {c:?} does not exist"));
+        }
+    }
+    let session = crate::win::session_id();
+    let ok = shape.is_ok() && caps.iter().all(|c| c["state"] == "ready") && session != 0;
+    json!({
+        "id": p.id,
+        "ok": ok,
+        "shape": shape.err().map(|e| json!({"error": e})).unwrap_or(json!("valid")),
+        "session": {"interactive": session != 0, "user_desktop": crate::win::input_desktop_name()},
+        "policy": {"allowlist_configured": perms.restricted, "apps": perms.apps},
+        "capabilities": caps,
+        "warnings": warnings,
+        "requires": {"acknowledge_hidden_workspace": true, "live_control": "active", "dry_run_available": true},
+        "next": "workspace_open_profile with dry_run=true, then acknowledge_hidden_workspace=true"
+    })
+}
+
+pub fn read_file(json_path: &str) -> Result<WorkspaceProfile> {
+    let s = std::fs::read_to_string(json_path).map_err(|e| anyhow!("cannot read {json_path}: {e}"))?;
+    // Windows PowerShell 5 writes UTF-8 with a byte order mark.
+    serde_json::from_str(s.trim_start_matches('\u{feff}')).map_err(|e| anyhow!("{json_path} is not a valid profile: {e}"))
+}
+
+/// Validate a profile JSON file without saving it.
+pub fn validate_file(json_path: &str, perms: &Permissions) -> Result<Value> {
+    let p = read_file(json_path)?;
+    let check = check(&p, perms);
+    Ok(json!({"valid": check["shape"] == "valid", "path": json_path, "profile": p, "check": check}))
+}
+
+pub fn import(json_path: &str, replace: bool, dry_run: bool, perms: &Permissions) -> Result<Value> {
+    let p = read_file(json_path)?;
+    let mut v = put(p, replace, dry_run, perms)?;
+    v["imported_from"] = json!(json_path);
+    Ok(v)
+}
+
+/// Return a profile; with output_path, also write it as JSON there (a folder gets <id>.json).
+pub fn export(id: &str, output_path: Option<&str>, replace: bool) -> Result<Value> {
+    let p = get(id)?;
+    let Some(out) = output_path else {
+        return Ok(json!({"id": id, "wrote": false, "profile": p}));
+    };
+    let mut path = PathBuf::from(out);
+    if path.is_dir() {
+        path = path.join(format!("{id}.json"));
+    }
+    if path.exists() && !replace {
+        bail!("{} exists; pass replace=true to overwrite it", path.display());
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(&path, format!("{}\n", serde_json::to_string_pretty(&p)?))?;
+    Ok(json!({"id": id, "wrote": true, "output_path": path, "profile": p}))
 }

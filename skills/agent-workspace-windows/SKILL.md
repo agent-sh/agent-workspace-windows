@@ -32,6 +32,11 @@ Never put deleting, overwriting files, or anything the user must approve into a 
 - Read with `workspace_browser_snapshot` (text, links, and inputs with ready CSS selectors); act with `workspace_browser_navigate`, `workspace_browser_click` (selector, visible text, or viewport point), `workspace_browser_type` (`submit=true` presses Enter). Look with `workspace_browser_screenshot`: its pixels are the page viewport, the same numbers `viewport_x`/`viewport_y` take.
 - In batches: `browser_navigate`, `browser_click`, `browser_type`, `browser_snapshot`, `browser_search_results`, `browser_screenshot`, `browser_open`. They work in recipes like any step.
 
+## Terminals and command-line programs
+
+- `workspace_run_in_terminal` (a pseudo console with no window), then `workspace_terminal_read` for the screen as text and `workspace_terminal_input` for text and keys (`Enter`, `Up`, `C-c`, ...). Read with `wait_ms` after input so the program has time to draw. Prefer this to screenshots for TUIs and shells.
+- `workspace_read_app_log` gives any app's stdout/stderr, also after it ended; `workspace_wait_app` waits for an exit (`kill_on_timeout=true` for things that may hang).
+
 ## Commands, text and the clipboard
 
 - `workspace_run_app` runs a console command inside the workspace and returns its exit code and output; set `timeout_ms` and `kill_on_timeout=true` for anything that may hang.
@@ -39,7 +44,7 @@ Never put deleting, overwriting files, or anything the user must approve into a 
 
 ## Windows
 
-`workspace_active_window` says where keys go. `workspace_raise_window`, `workspace_minimize_window`, `workspace_show_window` (also finds minimized windows), `workspace_focus_matching_window` and `workspace_close_matching_window` (`dry_run=true` first) wait for a matching window when given `timeout_ms`.
+`workspace_active_window` says where keys go. `workspace_click_window`, `_drag_window`, `_scroll_window` (direction + amount), `_key_window` (chords such as `ctrl+s`), `_type_window`, `_paste_window` and `_move_pointer_window` take coordinates relative to the window's top-left corner. `workspace_raise_window`, `workspace_minimize_window`, `workspace_show_window` (also finds minimized windows), `workspace_focus_matching_window` and `workspace_close_matching_window` (`dry_run=true` first) wait for a matching window when given `timeout_ms`.
 
 ## Keep the recipe book (your own tool, write it while you work)
 
@@ -52,4 +57,6 @@ Never put deleting, overwriting files, or anything the user must approve into a 
 
 - If `mcp_control_state` is paused or read_only, stop acting and tell the user; resume only when they ask (`confirmed_user_request=true`).
 - `workspace_stop` when the work is done or the user asks; `dry_run=true` shows what would close. `workspace_cleanup_stale` (`dry_run=true` first) removes state folders of stopped workspaces.
+- Typed, pasted and set text is logged only as its size. Pass `recordable=true` to `workspace_batch` / `recipe_run` only when the text may be stored; a recipe saved from unrecorded steps asks for `text_1`, `text_2` ... as parameters.
+- `workspace_guardrails` has the rules in machine-readable form; `mcp_session_brief` and `mcp_task_plan` suggest the next tools and where to stop for approval.
 - `mcp_action_catalog` lists every tool with whether it is read-only, destructive, takes `dry_run`, and is blocked while paused.

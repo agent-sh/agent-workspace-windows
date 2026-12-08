@@ -71,11 +71,11 @@ pub fn run(id: &str, step: &Value) -> Result<Value> {
     let pty = Arc::new(win::spawn_pty(&m.desktop, &line, s(step, "cwd"), &job, &env, cols as i16, rows as i16)?);
     let screen = Arc::new(Mutex::new(vt100::Parser::new(std::num::NonZeroU16::new(rows).unwrap_or(std::num::NonZeroU16::MIN), std::num::NonZeroU16::new(cols).unwrap_or(std::num::NonZeroU16::MIN), 2000)));
     {
-        let (pty, screen, path) = (pty.clone(), screen.clone(), out_log.clone());
+        let (rpty, screen, path) = (pty.clone(), screen.clone(), out_log.clone());
         std::thread::spawn(move || {
             let mut log = std::fs::OpenOptions::new().create(true).append(true).open(&path).ok();
             let mut buf = vec![0u8; 16384];
-            while let Ok(k) = win::read_handle(pty.output, &mut buf) {
+            while let Ok(k) = win::read_handle(rpty.output, &mut buf) {
                 if k == 0 {
                     break;
                 }
@@ -87,6 +87,15 @@ pub fn run(id: &str, step: &Value) -> Result<Value> {
                     let _ = f.write_all(&buf[..k]);
                 }
             }
+        });
+        // When the program ends, let its last output arrive, then close the pseudo console:
+        // conhost exits and the reader above sees EOF. Handles are freed when the terminal
+        // entry is dropped (its terminal_id is reused, or the daemon ends).
+        let pty = pty.clone();
+        std::thread::spawn(move || {
+            win::wait_handle(pty.process);
+            std::thread::sleep(Duration::from_millis(300));
+            pty.close_console();
         });
     }
     let app = ws::register_app(
@@ -226,7 +235,7 @@ pub fn input(id: &str, step: &Value) -> Result<Value> {
     let delay = n(step, "delay_ms").unwrap_or(0).clamp(0, 2000) as u64;
     let seqs: Vec<Vec<u8>> = keys.iter().map(|k| key_bytes(k)).collect::<Result<_>>()?;
     let (tid, app_id, pty) = with_term(id, step, |tid, t| Ok((tid.to_string(), t.app_id.clone(), t.pty.clone())))?;
-    if win::exit_code(pty.process).is_some() {
+    if win::exit_code(pty.process).is_some() || pty.is_closed() {
         bail!("terminal {tid:?} has exited");
     }
     if !text.is_empty() {
@@ -239,19 +248,4 @@ pub fn input(id: &str, step: &Value) -> Result<Value> {
         win::write_handle(pty.input, b)?;
     }
     Ok(json!({"terminal_id": tid, "app_id": app_id, "text_chars": text.chars().count(), "keys": keys.len()}))
-}
-
-/// Close a terminal's console when its workspace stops (the job ends the processes).
-#[allow(dead_code)]
-pub fn close_all(id: &str) {
-    let mut map = terms().lock().unwrap();
-    let prefix = format!("{id}/");
-    map.retain(|k, t| {
-        if k.starts_with(&prefix) {
-            win::close_pty(&t.pty);
-            false
-        } else {
-            true
-        }
-    });
 }

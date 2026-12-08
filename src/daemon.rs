@@ -22,12 +22,19 @@ pub fn pipe_name(id: &str) -> String {
 pub fn routed(action: &str) -> bool {
     matches!(
         action,
-        "click" | "double_click" | "right_click" | "move" | "drag" | "scroll" | "key" | "keys" | "type" | "type_text" | "set_text" | "paste" | "paste_text" | "focus_window" | "active_window" | "raise_window" | "minimize_window" | "show_window" | "ui_invoke" | "ui_set_value" | "ui_read" | "ui_focus" | "ui_find" | "ui_wait"
+        "click" | "double_click" | "right_click" | "move" | "drag" | "scroll" | "key" | "keys" | "type" | "type_text" | "set_text" | "paste" | "paste_text" | "focus_window" | "active_window" | "run_in_terminal" | "terminal_run" | "terminal_read" | "terminal_input" | "raise_window" | "minimize_window" | "show_window" | "ui_invoke" | "ui_set_value" | "ui_read" | "ui_focus" | "ui_find" | "ui_wait"
     )
 }
 
 pub fn serve(id: &str) -> Result<()> {
     let m = ws::load(id)?;
+    // One daemon per workspace: a second one (started while the first was between pipe
+    // clients) would split terminals and state between two processes.
+    let mutex_name = win::wide(&format!("Local\\agentws-daemon-{id}"));
+    let _single = unsafe { windows_sys::Win32::System::Threading::CreateMutexW(std::ptr::null(), 1, mutex_name.as_ptr()) };
+    if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+        return Ok(());
+    }
     // Hold the workspace job open: a job with no open handle can no longer be found by name,
     // so a restarted MCP server could not end the workspace's processes.
     let _job = win::open_job(&m.job);
@@ -56,9 +63,11 @@ pub fn serve(id: &str) -> Result<()> {
         while reader.read_line(&mut line).map(|n| n > 0).unwrap_or(false) {
             let reply = match serde_json::from_str::<Value>(line.trim()) {
                 Ok(req) if req.get("ping").is_some() => json!({"ok": true, "pid": std::process::id(), "desktop": win::input_desktop_name()}),
-                Ok(req) => match actions::run(id, &req["step"], &mut ctx, &perms) {
-                    Ok(v) => json!({"ok": true, "detail": v}),
-                    Err(e) => json!({"ok": false, "error": e.to_string()}),
+                // A panic in one step must not end the daemon (it owns the workspace's terminals).
+                Ok(req) => match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| actions::run(id, &req["step"], &mut ctx, &perms))) {
+                    Ok(Ok(v)) => json!({"ok": true, "detail": v}),
+                    Ok(Err(e)) => json!({"ok": false, "error": e.to_string()}),
+                    Err(_) => json!({"ok": false, "error": "the step failed inside the workspace daemon (panic); the daemon keeps running"}),
                 },
                 Err(e) => json!({"ok": false, "error": format!("bad request: {e}")}),
             };
@@ -101,7 +110,9 @@ pub fn call(id: &str, req: &Value, wait: Duration) -> Result<Value> {
 
 /// Make sure the workspace has a running daemon; start one inside the workspace if not.
 pub fn ensure(m: &ws::Manifest) -> Result<()> {
-    if call(&m.id, &json!({"ping": 1}), Duration::from_millis(0)).is_ok() {
+    // The daemon has no pipe instance listening for a moment between clients: wait a little
+    // before deciding it is not there.
+    if call(&m.id, &json!({"ping": 1}), Duration::from_millis(400)).is_ok() {
         return Ok(());
     }
     let job = win::open_job(&m.job).ok_or_else(|| anyhow!("workspace job is gone"))?;

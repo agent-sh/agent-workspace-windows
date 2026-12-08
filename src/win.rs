@@ -151,10 +151,6 @@ pub fn terminate_job(job: &Job) -> bool {
 // ---------------------------------------------------------------- processes
 
 /// Start a program on a desktop, inside a job. The command line goes to CreateProcessW as is.
-pub fn launch(desktop_name: &str, command_line: &str, cwd: Option<&str>, job: &Job, env: &[(String, String)]) -> Result<u32> {
-    let block = env_block(env);
-    launch_flags_env(desktop_name, command_line, cwd, job, 0, true, block.as_deref())
-}
 
 /// A Unicode environment block: the current environment with overrides, or None for no overrides.
 pub fn env_block(overrides: &[(String, String)]) -> Option<Vec<u16>> {
@@ -503,11 +499,13 @@ pub fn post_drag(d: &Desktop, from: (i32, i32), to: (i32, i32), steps: u32) -> R
     Ok(())
 }
 
-pub fn post_scroll(d: &Desktop, sx: i32, sy: i32, clicks: i32) -> Result<()> {
+/// Wheel clicks at a point; positive scrolls up (or right when horizontal).
+pub fn post_scroll(d: &Desktop, sx: i32, sy: i32, clicks: i32, horizontal: bool) -> Result<()> {
     let top = top_window_at(d, sx, sy).ok_or_else(|| anyhow!("no window at {sx},{sy}"))?;
     let target = deepest_child_at(top, sx, sy);
     let delta = (clicks * 120) as i16 as u16 as usize;
-    unsafe { PostMessageW(target, WM_MOUSEWHEEL, delta << 16, make_lparam(sx, sy)) };
+    let msg = if horizontal { WM_MOUSEHWHEEL } else { WM_MOUSEWHEEL };
+    unsafe { PostMessageW(target, msg, delta << 16, make_lparam(sx, sy)) };
     Ok(())
 }
 
@@ -742,6 +740,19 @@ fn inheritable_file(path: &std::path::Path, write: bool) -> Result<HANDLE> {
 /// Start a console command on a desktop with stdout and stderr going to files. Only these
 /// handles are inherited (PROC_THREAD_ATTRIBUTE_HANDLE_LIST), never the server's own pipes.
 pub fn spawn_captured(desktop_name: &str, command_line: &str, cwd: Option<&str>, job: &Job, env: &[(String, String)], out: &std::path::Path, err: &std::path::Path) -> Result<Proc> {
+    spawn_logged(desktop_name, command_line, cwd, job, env, out, err, true)
+}
+
+/// Start a program (GUI or console) on a desktop with stdout and stderr going to log files, and
+/// wait until it is ready for input (as launch does). Its console, if any, stays on that desktop.
+pub fn launch_logged(desktop_name: &str, command_line: &str, cwd: Option<&str>, job: &Job, env: &[(String, String)], out: &std::path::Path, err: &std::path::Path) -> Result<Proc> {
+    let p = spawn_logged(desktop_name, command_line, cwd, job, env, out, err, false)?;
+    unsafe { WaitForInputIdle(p.handle, 5000) };
+    Ok(p)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_logged(desktop_name: &str, command_line: &str, cwd: Option<&str>, job: &Job, env: &[(String, String)], out: &std::path::Path, err: &std::path::Path, no_window: bool) -> Result<Proc> {
     const PROC_THREAD_ATTRIBUTE_HANDLE_LIST: usize = 0x0002_0002;
     let hout = inheritable_file(out, true)?;
     let herr = inheritable_file(err, true)?;
@@ -787,7 +798,7 @@ pub fn spawn_captured(desktop_name: &str, command_line: &str, cwd: Option<&str>,
             null(),
             null(),
             1,
-            CREATE_SUSPENDED | CREATE_NEW_PROCESS_GROUP | CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT,
+            CREATE_SUSPENDED | CREATE_NEW_PROCESS_GROUP | CREATE_UNICODE_ENVIRONMENT | if no_window { CREATE_NO_WINDOW } else { 0 } | EXTENDED_STARTUPINFO_PRESENT,
             block.as_ref().map(|e| e.as_ptr() as *const c_void).unwrap_or(null()),
             cwd_w.as_ref().map(|w| w.as_ptr()).unwrap_or(null()),
             &si as *const STARTUPINFOEXW as *const STARTUPINFOW,
@@ -892,4 +903,163 @@ pub fn replace_sel(h: HWND, text: &str) -> bool {
         SendMessageW(h, 0x00C2, 1, w.as_ptr() as LPARAM); // EM_REPLACESEL
     }
     true
+}
+
+/// Wait for a process by pid. Ok(Some(code)) when it ended within ms, Ok(None) on timeout.
+pub fn wait_pid(pid: u32, ms: u64) -> Result<Option<u32>> {
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    unsafe {
+        let h = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if h.is_null() {
+            bail!("process {pid} is gone or not accessible");
+        }
+        let r = WaitForSingleObject(h, ms.min(u32::MAX as u64 - 1) as u32);
+        let mut code = 0u32;
+        let done = r == WAIT_OBJECT_0 && GetExitCodeProcess(h, &mut code) != 0;
+        CloseHandle(h);
+        Ok(if done { Some(code) } else { None })
+    }
+}
+
+// ---------------------------------------------------------------- pseudo consoles
+
+/// A program running in a Windows pseudo console (ConPTY): no window, input and output are pipes.
+pub struct Pty {
+    pub pid: u32,
+    pub process: HANDLE,
+    pub hpc: windows_sys::Win32::System::Console::HPCON,
+    /// Write end: bytes typed into the console.
+    pub input: HANDLE,
+    /// Read end: the console's output as VT sequences.
+    pub output: HANDLE,
+}
+unsafe impl Send for Pty {}
+unsafe impl Sync for Pty {}
+
+/// Start a command in a new pseudo console of cols x rows on a desktop, inside a job.
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_pty(desktop_name: &str, command_line: &str, cwd: Option<&str>, job: &Job, env: &[(String, String)], cols: i16, rows: i16) -> Result<Pty> {
+    use windows_sys::Win32::System::Console::{CreatePseudoConsole, ClosePseudoConsole, COORD, HPCON};
+    use windows_sys::Win32::System::Pipes::CreatePipe;
+    const PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE: usize = 0x0002_0016;
+    let (mut in_r, mut in_w, mut out_r, mut out_w): (HANDLE, HANDLE, HANDLE, HANDLE) = (null_mut(), null_mut(), null_mut(), null_mut());
+    unsafe {
+        if CreatePipe(&mut in_r, &mut in_w, null(), 0) == 0 || CreatePipe(&mut out_r, &mut out_w, null(), 0) == 0 {
+            bail!("CreatePipe failed: error {}", last_error());
+        }
+    }
+    let mut hpc: HPCON = 0;
+    let hr = unsafe { CreatePseudoConsole(COORD { X: cols, Y: rows }, in_r, out_w, 0, &mut hpc) };
+    unsafe {
+        CloseHandle(in_r);
+        CloseHandle(out_w);
+    }
+    if hr < 0 {
+        unsafe {
+            CloseHandle(in_w);
+            CloseHandle(out_r);
+        }
+        bail!("CreatePseudoConsole failed: HRESULT {hr:#x}");
+    }
+    let fail = |msg: String| -> anyhow::Error {
+        unsafe {
+            ClosePseudoConsole(hpc);
+            CloseHandle(in_w);
+            CloseHandle(out_r);
+        }
+        anyhow!(msg)
+    };
+    let mut size = 0usize;
+    unsafe { InitializeProcThreadAttributeList(null_mut(), 1, 0, &mut size) };
+    let mut attr_buf = vec![0u8; size];
+    let attrs = attr_buf.as_mut_ptr() as LPPROC_THREAD_ATTRIBUTE_LIST;
+    if unsafe { InitializeProcThreadAttributeList(attrs, 1, 0, &mut size) } == 0 {
+        return Err(fail(format!("InitializeProcThreadAttributeList failed: error {}", last_error())));
+    }
+    if unsafe { UpdateProcThreadAttribute(attrs, 0, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, hpc as *const c_void, std::mem::size_of::<HPCON>(), null_mut(), null()) } == 0 {
+        unsafe { DeleteProcThreadAttributeList(attrs) };
+        return Err(fail(format!("UpdateProcThreadAttribute failed: error {}", last_error())));
+    }
+    let mut desk = wide(&format!("WinSta0\\{desktop_name}"));
+    let mut cmd = wide(command_line);
+    let cwd_w = cwd.map(wide);
+    let block = env_block(env);
+    let mut si: STARTUPINFOEXW = unsafe { std::mem::zeroed() };
+    si.StartupInfo.cb = std::mem::size_of::<STARTUPINFOEXW>() as u32;
+    si.StartupInfo.lpDesktop = desk.as_mut_ptr();
+    // Null std handles: the child must use the pseudo console, never this process's handles.
+    si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    si.lpAttributeList = attrs;
+    let mut pi: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
+    let ok = unsafe {
+        CreateProcessW(
+            null(),
+            cmd.as_mut_ptr(),
+            null(),
+            null(),
+            0,
+            CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT,
+            block.as_ref().map(|e| e.as_ptr() as *const c_void).unwrap_or(null()),
+            cwd_w.as_ref().map(|w| w.as_ptr()).unwrap_or(null()),
+            &si as *const STARTUPINFOEXW as *const STARTUPINFOW,
+            &mut pi,
+        )
+    };
+    let e = last_error();
+    unsafe { DeleteProcThreadAttributeList(attrs) };
+    if ok == 0 {
+        return Err(fail(format!("CreateProcessW failed for {command_line:?}: error {e}")));
+    }
+    unsafe {
+        if AssignProcessToJobObject(job.0, pi.hProcess) == 0 {
+            let e = last_error();
+            TerminateProcess(pi.hProcess, 1);
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+            return Err(fail(format!("AssignProcessToJobObject failed: error {e}")));
+        }
+        ResumeThread(pi.hThread);
+        CloseHandle(pi.hThread);
+    }
+    Ok(Pty { pid: pi.dwProcessId, process: pi.hProcess, hpc, input: in_w, output: out_r })
+}
+
+/// Exit code of a process handle, None while it runs.
+pub fn exit_code(h: HANDLE) -> Option<u32> {
+    let mut code = 0u32;
+    if unsafe { GetExitCodeProcess(h, &mut code) } != 0 && code != STILL_ACTIVE as u32 {
+        Some(code)
+    } else {
+        None
+    }
+}
+
+pub fn write_handle(h: HANDLE, bytes: &[u8]) -> Result<()> {
+    use windows_sys::Win32::Storage::FileSystem::WriteFile;
+    let mut done = 0usize;
+    while done < bytes.len() {
+        let mut n = 0u32;
+        if unsafe { WriteFile(h, bytes[done..].as_ptr(), (bytes.len() - done) as u32, &mut n, null_mut()) } == 0 {
+            bail!("write to the terminal failed: error {}", last_error());
+        }
+        done += n as usize;
+    }
+    Ok(())
+}
+
+/// Blocking read; Ok(0) or Err when the pipe closed.
+pub fn read_handle(h: HANDLE, buf: &mut [u8]) -> Result<usize> {
+    use windows_sys::Win32::Storage::FileSystem::ReadFile;
+    let mut n = 0u32;
+    if unsafe { ReadFile(h, buf.as_mut_ptr(), buf.len() as u32, &mut n, null_mut()) } == 0 {
+        bail!("read failed: error {}", last_error());
+    }
+    Ok(n as usize)
+}
+
+pub fn close_pty(p: &Pty) {
+    unsafe {
+        windows_sys::Win32::System::Console::ClosePseudoConsole(p.hpc);
+        CloseHandle(p.input);
+    }
 }

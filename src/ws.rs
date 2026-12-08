@@ -15,7 +15,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const DEFAULT_ID: &str = "default";
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct App {
     pub app_id: String,
     pub name: Option<String>,
@@ -23,6 +23,14 @@ pub struct App {
     pub command: String,
     pub started: u64,
     pub software_render: bool,
+    /// app, run, terminal (empty for apps saved by older versions).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub kind: String,
+    /// Files the app's stdout and stderr go to (a terminal's whole console output goes to stdout_log).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stdout_log: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stderr_log: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -38,6 +46,9 @@ pub struct Manifest {
     pub apps: Vec<App>,
     pub next_app: u32,
     pub event_seq: u64,
+    /// Changes every time the workspace is started fresh.
+    #[serde(default)]
+    pub session_id: String,
 }
 
 pub fn now() -> u64 {
@@ -132,6 +143,7 @@ pub fn start(id: &str, purpose: Option<String>, width: Option<i32>, height: Opti
             apps: vec![],
             next_app: 1,
             event_seq: 0,
+            session_id: format!("{id}-{}-{}", now(), std::process::id()),
         },
     };
     if purpose.is_some() {
@@ -259,15 +271,18 @@ pub fn launch(id: &str, command: &str, args: &[String], cwd: Option<&str>, name:
         reg(&["add", AVALON, "/v", "DisableHWAcceleration", "/t", "REG_DWORD", "/d", "1", "/f"]);
         restore = Some(had);
     }
-    let res = win::launch(&m.desktop, &line, cwd, &job, env);
+    let app_id = format!("app-{}", m.next_app);
+    let (out, err) = log_paths(id, &app_id)?;
+    let env = with_attach_env(&m, env);
+    let res = win::launch_logged(&m.desktop, &line, cwd, &job, &env, &out, &err);
     if let Some(had) = restore {
         std::thread::sleep(Duration::from_secs(4));
         if !had {
             reg(&["delete", AVALON, "/v", "DisableHWAcceleration", "/f"]);
         }
     }
-    let pid = res?;
-    let app = App { app_id: format!("app-{}", m.next_app), name, pid, command: line.clone(), started: now(), software_render };
+    let pid = res?.pid;
+    let app = App { app_id, name, pid, command: line.clone(), started: now(), software_render, kind: "app".into(), stdout_log: Some(out), stderr_log: Some(err) };
     m.next_app += 1;
     m.apps.push(app.clone());
     save(&m)?;
@@ -489,8 +504,9 @@ pub fn run_app(id: &str, command: &str, args: &[String], cwd: Option<&str>, env:
     let stamp = format!("{}-{}", now(), app_id);
     let (out, err) = (runs.join(format!("{stamp}.stdout")), runs.join(format!("{stamp}.stderr")));
     let t0 = Instant::now();
-    let p = win::spawn_captured(&m.desktop, &line, cwd, &job, env, &out, &err)?;
-    let app = App { app_id: app_id.clone(), name, pid: p.pid, command: line.clone(), started: now(), software_render: false };
+    let env = with_attach_env(&m, env);
+    let p = win::spawn_captured(&m.desktop, &line, cwd, &job, &env, &out, &err)?;
+    let app = App { app_id: app_id.clone(), name, pid: p.pid, command: line.clone(), started: now(), kind: "run".into(), stdout_log: Some(out.clone()), stderr_log: Some(err.clone()), ..Default::default() };
     m.next_app += 1;
     m.apps.push(app.clone());
     save(&m)?;
@@ -596,4 +612,130 @@ pub fn cleanup_stale(only: Option<&str>, dry_run: bool) -> Result<Value> {
         }
     }
     Ok(json!({"root": root(), "dry_run": dry_run, "candidates": candidates, "removed": removed, "skipped": skipped}))
+}
+
+// ---------------------------------------------------------------- attach info, logs, pointer
+
+/// Variables every program started in the workspace gets, so tools it runs can find the
+/// workspace (the same names as on Linux where they apply).
+pub fn attach_env(m: &Manifest) -> Vec<(String, String)> {
+    vec![
+        ("AGENT_WORKSPACE_ID".into(), m.id.clone()),
+        ("AGENT_WORKSPACE_SESSION_ID".into(), m.session_id.clone()),
+        ("AGENT_WORKSPACE_RUNTIME_DIR".into(), dir(&m.id).display().to_string()),
+        ("AGENT_WORKSPACE_DESKTOP".into(), format!("WinSta0\\{}", m.desktop)),
+        ("AGENT_WORKSPACE_PIPE".into(), crate::daemon::pipe_name(&m.id)),
+    ]
+}
+
+/// attach_env, then the caller's own variables (which win).
+pub fn with_attach_env(m: &Manifest, env: &[(String, String)]) -> Vec<(String, String)> {
+    let mut out = attach_env(m);
+    for (k, v) in env {
+        out.retain(|(o, _)| !o.eq_ignore_ascii_case(k));
+        out.push((k.clone(), v.clone()));
+    }
+    out
+}
+
+pub fn log_paths(id: &str, app_id: &str) -> Result<(PathBuf, PathBuf)> {
+    let d = dir(id).join("logs");
+    fs::create_dir_all(&d)?;
+    Ok((d.join(format!("{app_id}.stdout.log")), d.join(format!("{app_id}.stderr.log"))))
+}
+
+/// Add an app started outside launch (a terminal) to the manifest.
+pub fn register_app(id: &str, mut app: App) -> Result<App> {
+    let mut m = load(id)?;
+    if app.app_id.is_empty() {
+        app.app_id = format!("app-{}", m.next_app);
+    }
+    m.next_app += 1;
+    m.apps.push(app.clone());
+    save(&m)?;
+    event(id, "launch", json!({"app_id": app.app_id, "pid": app.pid, "command": app.command, "kind": app.kind}));
+    Ok(app)
+}
+
+pub fn next_app_id(id: &str) -> Result<String> {
+    Ok(format!("app-{}", load(id)?.next_app))
+}
+
+pub fn find_app(m: &Manifest, target: &str) -> Result<App> {
+    m.apps
+        .iter()
+        .rev()
+        .find(|a| a.app_id == target || a.name.as_deref() == Some(target) || a.pid.to_string() == target)
+        .cloned()
+        .ok_or_else(|| anyhow!("no app {target:?} in workspace {}", m.id))
+}
+
+/// The end of an app's stdout or stderr log; works after the workspace stopped while its state folder exists.
+pub fn read_app_log(id: &str, app: &str, stream: &str, tail_bytes: u64) -> Result<Value> {
+    let m = load(id)?;
+    let a = find_app(&m, app)?;
+    let one = |p: &Option<PathBuf>| -> Value {
+        match p {
+            Some(p) if p.exists() => {
+                let (text, bytes, cut) = tail(p, tail_bytes);
+                json!({"path": p, "text": text, "bytes": bytes, "truncated": cut})
+            }
+            Some(p) => json!({"path": p, "text": "", "bytes": 0, "missing": true}),
+            None => json!({"text": "", "note": "this app was started by an older version, without a log"}),
+        }
+    };
+    let mut out = json!({"app_id": a.app_id, "name": a.name, "kind": a.kind, "running": win::process_alive(a.pid), "workspace_stopped": m.stopped});
+    match stream {
+        "stdout" => out["stdout"] = one(&a.stdout_log),
+        "stderr" => out["stderr"] = one(&a.stderr_log),
+        "both" | "" => {
+            out["stdout"] = one(&a.stdout_log);
+            out["stderr"] = one(&a.stderr_log);
+        }
+        other => bail!("stream must be stdout, stderr or both, not {other:?}"),
+    }
+    if a.kind == "terminal" {
+        out["note"] = json!("a terminal's stdout log is its raw console output with VT sequences; workspace_terminal_read gives the screen as text");
+    }
+    Ok(out)
+}
+
+/// The agent's pointer: where the last posted pointer input went. A hidden desktop has no
+/// cursor of its own and the real cursor is the user's, so this is kept per workspace.
+pub fn set_pointer(id: &str, x: i32, y: i32) {
+    let _ = fs::write(dir(id).join("pointer.json"), json!({"x": x, "y": y, "time": now()}).to_string());
+}
+
+pub fn pointer(id: &str) -> Value {
+    fs::read_to_string(dir(id).join("pointer.json")).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or(json!({"x": null, "y": null, "note": "no pointer input yet"}))
+}
+
+/// Files a workspace left in its state folder.
+pub fn artifacts(id: &str, existing_only: bool) -> Result<Value> {
+    valid_id(id)?;
+    let d = dir(id);
+    let mut items = vec![];
+    let mut add = |kind: &str, p: PathBuf| {
+        let exists = p.exists();
+        if existing_only && !exists {
+            return;
+        }
+        let bytes = fs::metadata(&p).ok().filter(|m| m.is_file()).map(|m| m.len());
+        items.push(json!({"kind": kind, "path": p, "exists": exists, "bytes": bytes}));
+    };
+    add("manifest", d.join("manifest.json"));
+    add("event_log", d.join("events.jsonl"));
+    add("clipboard", d.join("clipboard.txt"));
+    add("pointer", d.join("pointer.json"));
+    add("browser_profile", d.join("browser-profile"));
+    for (kind, sub) in [("app_log", "logs"), ("run_output", "runs"), ("screenshot", "screenshots")] {
+        if let Ok(rd) = fs::read_dir(d.join(sub)) {
+            let mut v: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+            v.sort();
+            for p in v {
+                add(kind, p);
+            }
+        }
+    }
+    Ok(json!({"id": id, "dir": d, "artifacts": items}))
 }

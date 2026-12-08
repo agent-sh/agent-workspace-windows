@@ -35,6 +35,11 @@ fn control_path() -> std::path::PathBuf {
     ws::root().join("control.json")
 }
 
+/// The live control mode: active, read_only or paused.
+pub fn control_mode() -> String {
+    control().mode
+}
+
 fn control() -> ControlState {
     std::fs::read_to_string(control_path())
         .ok()
@@ -140,6 +145,10 @@ pub struct LaunchParams {
     pub software_render: Option<bool>,
     /// Wait for the app's first window (ms, default 20000; 0 = do not wait).
     pub wait_window_ms: Option<u64>,
+    /// Extra environment variables (the workspace's AGENT_WORKSPACE_* variables are always set).
+    pub env: Option<Vec<crate::profile::EnvVar>>,
+    /// Check the program against the allowlist and show the command line, without starting it.
+    pub dry_run: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -275,7 +284,11 @@ pub struct BatchParams {
     /// {"action":"ui_invoke","name":"OK","control_type":"Button"}, {"action":"ui_set_value","automation_id":"...","value":"..."},
     /// {"action":"wait","ms":300}, {"action":"screenshot"}. Actions: click, double_click, right_click, move, drag, scroll,
     /// key, keys, type, set_text, wait, wait_window, wait_window_gone, focus_window, move_window, maximize_window,
-    /// close_window, launch, ui_invoke, ui_set_value, ui_read, ui_focus, ui_find, ui_wait, screenshot.
+    /// close_window, launch, ui_invoke, ui_set_value, ui_read, ui_focus, ui_find, ui_wait, screenshot, paste, set_clipboard,
+    /// raise_window, minimize_window, show_window, resize_window, run_app, run_in_terminal, terminal_input, terminal_read,
+    /// browser_open, browser_navigate, browser_click, browser_type, browser_snapshot, browser_search_results,
+    /// browser_screenshot. Pointer steps with a window use window-relative coordinates; scroll takes clicks or
+    /// direction (up/down/left/right) with amount; key takes a chord such as "ctrl+s".
     /// Steps that target a window accept "window": {"title_contains": "..."} or "window_id"; without one they use the
     /// window of the previous step, else the top window.
     pub steps: Vec<Value>,
@@ -284,6 +297,9 @@ pub struct BatchParams {
     /// Take one screenshot after the last step (default true).
     pub screenshot: Option<bool>,
     pub max_width: Option<u32>,
+    /// Keep typed, pasted and set text in the event log (default false: only its size is logged,
+    /// and recipe_save turns it into {{text_1}}, {{text_2}}, ... parameters).
+    pub recordable: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -321,6 +337,8 @@ pub struct RecipeRunParams {
     pub params: Option<Map<String, Value>>,
     pub dir: Option<String>,
     pub max_width: Option<u32>,
+    /// Keep typed, pasted and set text in the event log (default false).
+    pub recordable: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -616,6 +634,269 @@ pub struct CleanupParams {
     pub dry_run: Option<bool>,
 }
 
+
+// ---------------------------------------------------------------- parameters: round 2 (terminals, logs, per-window input, profiles, UX)
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+pub struct RunInTerminalParams {
+    #[serde(skip_serializing)]
+    pub id: Option<String>,
+    /// A name for the terminal (default term-N); later calls use it.
+    pub terminal_id: Option<String>,
+    /// Shown in the result only (the console has no window).
+    pub title: Option<String>,
+    /// The shell when command is empty (default cmd.exe), for example powershell.exe.
+    pub terminal_program: Option<String>,
+    /// Program and arguments; empty starts the shell.
+    pub command: Option<Vec<String>>,
+    pub cwd: Option<String>,
+    pub env: Option<Vec<crate::profile::EnvVar>>,
+    /// Console size (default 120 x 30).
+    pub cols: Option<u16>,
+    pub rows: Option<u16>,
+    /// Accepted for Linux compatibility: a pseudo console has no window to wait for.
+    #[serde(skip_serializing)]
+    #[allow(dead_code)]
+    pub wait_window: Option<bool>,
+    #[serde(skip_serializing)]
+    #[allow(dead_code)]
+    pub window_timeout_ms: Option<u64>,
+    /// Wait this long for the first output before returning the screen (ms, default 300).
+    #[serde(skip_serializing)]
+    pub timeout_ms: Option<u64>,
+    /// Check the program and show the command line, without starting it.
+    #[serde(skip_serializing)]
+    pub dry_run: Option<bool>,
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+pub struct TerminalReadParams {
+    #[serde(skip_serializing)]
+    pub id: Option<String>,
+    /// Default: the newest terminal of the workspace.
+    pub terminal_id: Option<String>,
+    /// Pad every line to the console width (for fixed-width layouts).
+    pub preserve_trailing_spaces: Option<bool>,
+    /// Wait this long before reading, for output to arrive (ms).
+    pub wait_ms: Option<u64>,
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+pub struct TerminalInputParams {
+    #[serde(skip_serializing)]
+    pub id: Option<String>,
+    pub terminal_id: Option<String>,
+    /// Keys in tmux send-keys names: Enter, Escape, Tab, Space, BSpace, Delete, Up/Down/Left/Right, Home, End, PageUp, PageDown, F1-F12, C-c (or ctrl+c), M-x (or alt+x).
+    pub keys: Option<Vec<String>>,
+    /// Literal text, sent before the keys.
+    pub text: Option<String>,
+    /// Pause between keys (ms, at most 2000).
+    pub delay_ms: Option<u64>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ReadAppLogParams {
+    pub id: Option<String>,
+    /// app_id, name or pid from workspace_launch_app, workspace_run_app or workspace_run_in_terminal.
+    pub app_id: String,
+    /// stdout, stderr or both (default both).
+    pub stream: Option<String>,
+    /// Keep this many bytes of the end (default 16384).
+    pub tail_bytes: Option<u64>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct WaitAppParams {
+    pub id: Option<String>,
+    pub app_id: String,
+    /// Default 30000.
+    pub timeout_ms: Option<u64>,
+    /// End the app when the time is up.
+    pub kill_on_timeout: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ProfileValidateParams {
+    /// A profile JSON file.
+    pub json_path: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ProfileImportParams {
+    pub json_path: String,
+    pub replace: Option<bool>,
+    pub dry_run: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ProfileExportParams {
+    pub id: String,
+    /// Write the profile here as JSON (a folder gets <id>.json). Without it the profile is only returned.
+    pub output_path: Option<String>,
+    pub replace: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ArtifactsParams {
+    pub id: Option<String>,
+    /// Only paths that exist now.
+    pub existing_only: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ClickWindowParams {
+    pub id: Option<String>,
+    #[serde(flatten)]
+    pub window: WindowMatch,
+    /// Pixels from the window's top-left corner.
+    pub x: i32,
+    pub y: i32,
+    /// 1 left (default), 2 middle, 3 right, as on Linux.
+    pub button: Option<u8>,
+    /// 1 (default), 2 for a double click.
+    pub count: Option<u8>,
+    /// Wait up to this long for the window (default 0).
+    pub timeout_ms: Option<u64>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct DragWindowParams {
+    pub id: Option<String>,
+    #[serde(flatten)]
+    pub window: WindowMatch,
+    pub from_x: i32,
+    pub from_y: i32,
+    pub to_x: i32,
+    pub to_y: i32,
+    /// Accepted for Linux compatibility; drags use the left button.
+    #[allow(dead_code)]
+    pub button: Option<u8>,
+    pub timeout_ms: Option<u64>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ScrollWindowParams {
+    pub id: Option<String>,
+    #[serde(flatten)]
+    pub window: WindowMatch,
+    pub x: i32,
+    pub y: i32,
+    /// up, down, left or right.
+    pub direction: String,
+    /// Wheel ticks (default 3).
+    pub amount: Option<u8>,
+    pub timeout_ms: Option<u64>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct KeyWindowParams {
+    pub id: Option<String>,
+    #[serde(flatten)]
+    pub window: WindowMatch,
+    /// A key or chord, for example "enter", "ctrl+s", "alt+f4".
+    pub key: String,
+    pub timeout_ms: Option<u64>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct TypeWindowParams {
+    pub id: Option<String>,
+    #[serde(flatten)]
+    pub window: WindowMatch,
+    pub text: String,
+    pub timeout_ms: Option<u64>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct PasteWindowParams {
+    pub id: Option<String>,
+    #[serde(flatten)]
+    pub window: WindowMatch,
+    pub text: String,
+    /// Accepted for Linux compatibility and ignored: no paste keys are sent (the Windows clipboard is the user's).
+    #[allow(dead_code)]
+    pub key: Option<String>,
+    /// auto (default), browser, replace_sel or chars, as for workspace_paste_text.
+    pub method: Option<String>,
+    pub timeout_ms: Option<u64>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct PointerParams {
+    pub id: Option<String>,
+    pub x: i32,
+    pub y: i32,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct PointerWindowParams {
+    pub id: Option<String>,
+    #[serde(flatten)]
+    pub window: WindowMatch,
+    pub x: i32,
+    pub y: i32,
+    pub timeout_ms: Option<u64>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ResizeWindowParams {
+    pub id: Option<String>,
+    #[serde(flatten)]
+    pub window: WindowMatch,
+    pub width: u32,
+    pub height: u32,
+    pub timeout_ms: Option<u64>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ScreenshotWindowParams {
+    pub id: Option<String>,
+    #[serde(flatten)]
+    pub window: WindowMatch,
+    pub output_path: Option<String>,
+    pub max_width: Option<u32>,
+    pub timeout_ms: Option<u64>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ViewerParams {
+    /// Workspace id (all viewers when absent for list_viewers).
+    pub id: Option<String>,
+    /// close_viewer: every registered viewer.
+    pub all: Option<bool>,
+    pub dry_run: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ProfileSetupParams {
+    pub id: Option<String>,
+    pub profile: String,
+    pub dry_run: Option<bool>,
+    /// Wait for each command in turn and report success (default true).
+    pub wait: Option<bool>,
+    /// Per command (default 60000).
+    pub timeout_ms: Option<u64>,
+    pub kill_on_timeout: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ProfileLaunchParams {
+    pub id: Option<String>,
+    pub profile: String,
+    pub dry_run: Option<bool>,
+    /// Wait for each app's first window (default true).
+    pub wait_window: Option<bool>,
+    pub window_timeout_ms: Option<u64>,
+    /// Also capture each app's first window.
+    pub screenshot_window: Option<bool>,
+}
+
+/// Tools allowed in every live control mode with one exception spelled out.
+const PARTIAL: &[(&str, &str)] = &[
+    ("workspace_wait_app", "allowed; kill_on_timeout=true is blocked while paused or read_only"),
+    ("profile_export", "allowed; writing output_path is blocked while paused or read_only"),
+];
+
 /// A step object from a parameter struct, without null fields.
 fn step_of(action: &str, p: &impl Serialize) -> Value {
     let mut v = serde_json::to_value(p).unwrap_or(json!({}));
@@ -629,7 +910,7 @@ fn step_of(action: &str, p: &impl Serialize) -> Value {
 /// Tools that run whatever the live control mode (stopping things, the control switch itself,
 /// the recipe book and the viewer). All other tools that are not read-only are blocked while
 /// paused or read_only; tools with dry_run are allowed with dry_run=true.
-const UNGUARDED: &[&str] = &["workspace_stop", "workspace_kill_app", "mcp_control_update", "recipe_save", "recipe_delete", "workspace_open_viewer"];
+const UNGUARDED: &[&str] = &["workspace_stop", "workspace_kill_app", "mcp_control_update", "workspace_open_viewer"];
 
 impl Server {
     fn guard_unless(&self, dry_run: Option<bool>) -> Option<CallToolResult> {
@@ -765,11 +1046,18 @@ impl Server {
 
     #[tool(name = "workspace_launch_app", description = "Start a classic Windows program inside the workspace (never on the user's screen) and wait for its first window. Use software_render=true for WPF apps such as Revit so their windows show in screenshots. Store apps are refused because they would open on the user's desktop.", annotations(destructive_hint = false, open_world_hint = false))]
     fn workspace_launch_app(&self, Parameters(p): Parameters<LaunchParams>) -> CallToolResult {
-        if let Some(b) = self.guard() {
+        if let Some(b) = self.guard_unless(p.dry_run) {
             return b;
         }
         let id = id_of(&p.id);
-        let app = match ws::launch(&id, &p.command, &p.args.unwrap_or_default(), p.cwd.as_deref(), p.name, p.software_render.unwrap_or(false), &self.perms, &[]) {
+        let env: Vec<(String, String)> = p.env.unwrap_or_default().into_iter().map(|e| (e.name, e.value)).collect();
+        if p.dry_run.unwrap_or(false) {
+            return match ws::command_line(&p.command, &p.args.unwrap_or_default(), &self.perms) {
+                Ok(line) => text(json!({"dry_run": true, "would_launch": line, "cwd": p.cwd, "env": env.iter().map(|(k, v)| json!({"name": k, "value": v})).collect::<Vec<_>>(), "software_render": p.software_render.unwrap_or(false), "workspace_running": ws::open(&id).is_ok()})),
+                Err(e) => fail(e),
+            };
+        }
+        let app = match ws::launch(&id, &p.command, &p.args.unwrap_or_default(), p.cwd.as_deref(), p.name, p.software_render.unwrap_or(false), &self.perms, &env) {
             Ok(a) => a,
             Err(e) => return fail(e),
         };
@@ -951,7 +1239,7 @@ impl Server {
         }
         let id = id_of(&p.id);
         let seq_before = ws::load(&id).map(|m| m.event_seq).unwrap_or(0);
-        match recipes::batch(&id, &p.steps, p.stop_on_error.unwrap_or(true), p.screenshot.unwrap_or(true), p.max_width, &self.perms) {
+        match recipes::batch(&id, &p.steps, p.stop_on_error.unwrap_or(true), p.screenshot.unwrap_or(true), p.max_width, &self.perms, p.recordable.unwrap_or(false)) {
             Ok(mut out) => {
                 if let Value::Object(o) = &mut out.report {
                     o.insert("events_since".into(), json!(seq_before));
@@ -994,7 +1282,7 @@ impl Server {
             return b;
         }
         let dir = recipes::book_dir(p.dir.as_deref());
-        match recipes::run(&id_of(&p.id), &dir, &p.name, p.params.unwrap_or_default(), p.max_width, &self.perms) {
+        match recipes::run(&id_of(&p.id), &dir, &p.name, p.params.unwrap_or_default(), p.max_width, &self.perms, p.recordable.unwrap_or(false)) {
             Ok(out) => with_images(out.report, &out.shots, out.ok),
             Err(e) => fail(e),
         }
@@ -1002,6 +1290,9 @@ impl Server {
 
     #[tool(name = "recipe_save", description = "Save (or repair) a recipe: a job that worked, so next time it is one call. Give steps, or from_events_since to take every successful step logged since that event number. Put {{name}} in steps where a value changes and list it in params. Save after any job of two or more rounds that the user may ask for again.", annotations(destructive_hint = false, open_world_hint = false))]
     fn recipe_save(&self, Parameters(p): Parameters<RecipeSaveParams>) -> CallToolResult {
+        if let Some(b) = self.guard() {
+            return b;
+        }
         let dir = recipes::book_dir(p.dir.as_deref());
         let r = Recipe {
             name: p.name,
@@ -1028,6 +1319,9 @@ impl Server {
 
     #[tool(name = "recipe_delete", description = "Delete a recipe that is wrong for good (confirm=true).", annotations(destructive_hint = true, open_world_hint = false))]
     fn recipe_delete(&self, Parameters(p): Parameters<RecipeDeleteParams>) -> CallToolResult {
+        if let Some(b) = self.guard() {
+            return b;
+        }
         if !p.confirm {
             return fail("set confirm=true to delete");
         }
@@ -1267,6 +1561,411 @@ impl Server {
             Err(e) => fail(e),
         }
     }
+
+    // ------------------------------------------------------------ terminals
+
+    #[tool(name = "workspace_run_in_terminal", description = "Start a program (or a shell) in a terminal inside the workspace: a Windows pseudo console (ConPTY) owned by the workspace daemon, with no window, so focus never matters. Returns terminal_id and app_id plus the first screen as text; then use workspace_terminal_read (exact screen text) and workspace_terminal_input (text and keys) instead of screenshots. The app allowlist applies; dry_run=true only checks and shows the command line. Output is also kept as the app's log (workspace_read_app_log).", annotations(destructive_hint = false, open_world_hint = false))]
+    fn workspace_run_in_terminal(&self, Parameters(p): Parameters<RunInTerminalParams>) -> CallToolResult {
+        if let Some(b) = self.guard_unless(p.dry_run) {
+            return b;
+        }
+        let argv = p.command.clone().unwrap_or_default();
+        let shell = p.terminal_program.clone().unwrap_or_else(|| "cmd.exe".into());
+        let (exe, args) = if argv.is_empty() { (shell, vec![]) } else { (argv[0].clone(), argv[1..].to_vec()) };
+        if p.dry_run.unwrap_or(false) {
+            return match ws::command_line(&exe, &args, &self.perms) {
+                Ok(line) => text(json!({"dry_run": true, "would_run": line, "terminal_id": p.terminal_id, "cwd": p.cwd, "size": [p.cols.unwrap_or(120), p.rows.unwrap_or(30)], "backend": "ConPTY in the workspace daemon"})),
+                Err(e) => fail(e),
+            };
+        }
+        let mut s = step_of("run_in_terminal", &p);
+        if let Some(ms) = p.timeout_ms {
+            s["wait_ms"] = json!(ms);
+        }
+        let r = self.step(&id_of(&p.id), s);
+        r
+    }
+
+    #[tool(name = "workspace_terminal_read", description = "Read the screen of a workspace terminal as exact text (lines, cursor, size, title, whether the program still runs and its exit code), from the VT screen model kept by the workspace daemon. TUI state as text instead of a picture. preserve_trailing_spaces=true pads lines to the console width; wait_ms waits for output first.", annotations(read_only_hint = true, open_world_hint = false))]
+    fn workspace_terminal_read(&self, Parameters(p): Parameters<TerminalReadParams>) -> CallToolResult {
+        let id = id_of(&p.id);
+        match ws::open(&id).and_then(|(m, _)| crate::daemon::ensure(&m)).and_then(|_| actions::via_daemon(&id, &step_of("terminal_read", &p))) {
+            Ok(v) => text(v),
+            Err(e) => fail(e),
+        }
+    }
+
+    #[tool(name = "workspace_terminal_input", description = "Send literal text and/or a batch of keys to a workspace terminal, straight into its console input (no window focus involved). Keys use tmux send-keys names: Enter, Escape, Tab, Space, BSpace, Delete, Up/Down/Left/Right, Home, End, PageUp, PageDown, F1-F12, C-c (or ctrl+c), M-x. delay_ms pauses between keys. Then workspace_terminal_read (with wait_ms) shows the result.", annotations(destructive_hint = false, open_world_hint = false))]
+    fn workspace_terminal_input(&self, Parameters(p): Parameters<TerminalInputParams>) -> CallToolResult {
+        self.step(&id_of(&p.id), step_of("terminal_input", &p))
+    }
+
+    // ------------------------------------------------------------ app logs
+
+    #[tool(name = "workspace_read_app_log", description = "Read the end of stdout and/or stderr of an app started in the workspace (workspace_launch_app, workspace_run_app, a terminal's console output, profile apps). Logs stay in the workspace state folder, so this works after the app ended and after workspace_stop, until workspace_cleanup_stale removes the folder.", annotations(read_only_hint = true, open_world_hint = false))]
+    fn workspace_read_app_log(&self, Parameters(p): Parameters<ReadAppLogParams>) -> CallToolResult {
+        match ws::read_app_log(&id_of(&p.id), &p.app_id, p.stream.as_deref().unwrap_or("both"), p.tail_bytes.unwrap_or(ws::TAIL_DEFAULT)) {
+            Ok(v) => text(v),
+            Err(e) => fail(e),
+        }
+    }
+
+    #[tool(name = "workspace_wait_app", description = "Wait until an app of the workspace exits, or until timeout_ms (default 30000). Returns its exit code. kill_on_timeout=true ends it when the time is up (blocked while paused or read_only).", annotations(destructive_hint = false, open_world_hint = false))]
+    fn workspace_wait_app(&self, Parameters(p): Parameters<WaitAppParams>) -> CallToolResult {
+        let kill = p.kill_on_timeout.unwrap_or(false);
+        if kill {
+            if let Some(b) = self.guard() {
+                return b;
+            }
+        }
+        let id = id_of(&p.id);
+        let r = (|| -> anyhow::Result<Value> {
+            let m = ws::load(&id)?;
+            let a = ws::find_app(&m, &p.app_id)?;
+            let t0 = std::time::Instant::now();
+            let timeout = p.timeout_ms.unwrap_or(30_000);
+            let mut code = if win::process_alive(a.pid) { win::wait_pid(a.pid, timeout).unwrap_or(None) } else { None };
+            let ended = !win::process_alive(a.pid);
+            if ended && code.is_none() && a.kind == "terminal" {
+                // the daemon still holds the terminal's process handle
+                code = actions::via_daemon(&id, &json!({"action": "terminal_read", "terminal_id": a.name})).ok().and_then(|v| v["exit_code"].as_u64()).map(|c| c as u32);
+            }
+            let mut killed = false;
+            if !ended && kill {
+                killed = win::kill_pid(a.pid);
+                ws::event(&id, "kill_app", json!({"app_id": a.app_id, "pid": a.pid, "reason": "wait_app timeout"}));
+            }
+            Ok(json!({"app_id": a.app_id, "name": a.name, "pid": a.pid, "exited": ended, "exit_code": code, "timed_out": !ended, "killed_on_timeout": killed, "ms": t0.elapsed().as_millis() as u64}))
+        })();
+        match r {
+            Ok(v) => text(v),
+            Err(e) => fail(e),
+        }
+    }
+
+    // ------------------------------------------------------------ orientation
+
+    #[tool(name = "mcp_session_brief", description = "A short read-only brief for this session: permission ceiling, live control mode, whether this machine is ready, how many workspaces, profiles and recipes exist, and the next tools to call with approval and open-world hints.", annotations(read_only_hint = true, open_world_hint = false))]
+    fn mcp_session_brief(&self, Parameters(_p): Parameters<AgentContextParams>) -> CallToolResult {
+        let profiles = crate::profile::list().ok().and_then(|v| v["profiles"].as_array().map(|a| a.len())).unwrap_or(0);
+        text(crate::ux::session_brief(&self.perms, &control_mode(), &doctor(), &ws::list(), profiles, recipes::list(&recipes::book_dir(None)).len()))
+    }
+
+    #[tool(name = "mcp_task_plan", description = "A read-only plan for a kind of task (app QA, a website or shopping job, a terminal/TUI job, looking at something, cleanup): which tools in which order, which previews to run first, where to stop for the user's approval (cart changes, checkout, payments), and what evidence to keep. Nothing runs.", annotations(read_only_hint = true, open_world_hint = false))]
+    fn mcp_task_plan(&self, Parameters(p): Parameters<crate::ux::TaskPlanParams>) -> CallToolResult {
+        text(crate::ux::task_plan(&p, &control_mode()))
+    }
+
+    #[tool(name = "workspace_guardrails", description = "Machine-readable rules for every action: what is allowed, what is blocked, what needs the user's acknowledgement and the exact parameter for it; which tools take dry_run; how live control (active, read_only, paused) and the app allowlist apply; when typed text is recorded; timeouts.", annotations(read_only_hint = true, open_world_hint = false))]
+    fn workspace_guardrails(&self, Parameters(_p): Parameters<AgentContextParams>) -> CallToolResult {
+        text(crate::ux::guardrails(&action_catalog()))
+    }
+
+    // ------------------------------------------------------------ profiles (round 2)
+
+    #[tool(name = "profile_path", description = "The JSON file saved workspace profiles live in.", annotations(read_only_hint = true, open_world_hint = false))]
+    fn profile_path(&self) -> CallToolResult {
+        let p = crate::profile::path();
+        text(json!({"path": p, "exists": p.exists()}))
+    }
+
+    #[tool(name = "profile_check", description = "Preflight a saved profile against this machine before starting it: each setup command and startup app found, allowed by the app allowlist, not a Store app; browser profile folders; session readiness; warnings; and what must be acknowledged.", annotations(read_only_hint = true, open_world_hint = false))]
+    fn profile_check(&self, Parameters(p): Parameters<ProfileIdParams>) -> CallToolResult {
+        match crate::profile::get(&p.id) {
+            Ok(prof) => text(crate::profile::check(&prof, &self.perms)),
+            Err(e) => fail(e),
+        }
+    }
+
+    #[tool(name = "profile_validate", description = "Validate a profile JSON file without saving it: the parsed profile plus the same preflight as profile_check.", annotations(read_only_hint = true, open_world_hint = false))]
+    fn profile_validate(&self, Parameters(p): Parameters<ProfileValidateParams>) -> CallToolResult {
+        match crate::profile::validate_file(&p.json_path, &self.perms) {
+            Ok(v) => text(v),
+            Err(e) => fail(e),
+        }
+    }
+
+    #[tool(name = "profile_import", description = "Save a profile from a JSON file. An existing id is refused unless replace=true. dry_run=true checks it and shows what would be saved.", annotations(destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
+    fn profile_import(&self, Parameters(p): Parameters<ProfileImportParams>) -> CallToolResult {
+        if let Some(b) = self.guard_unless(p.dry_run) {
+            return b;
+        }
+        match crate::profile::import(&p.json_path, p.replace.unwrap_or(false), p.dry_run.unwrap_or(false), &self.perms) {
+            Ok(v) => text(v),
+            Err(e) => fail(e),
+        }
+    }
+
+    #[tool(name = "profile_export", description = "Return one saved profile; with output_path also write it as pretty JSON (a folder gets <id>.json; missing folders are created; an existing file needs replace=true).", annotations(destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
+    fn profile_export(&self, Parameters(p): Parameters<ProfileExportParams>) -> CallToolResult {
+        if p.output_path.is_some() {
+            if let Some(b) = self.guard() {
+                return b;
+            }
+        }
+        match crate::profile::export(&p.id, p.output_path.as_deref(), p.replace.unwrap_or(false)) {
+            Ok(v) => text(v),
+            Err(e) => fail(e),
+        }
+    }
+
+    #[tool(name = "workspace_run_profile_setup", description = "Run the setup commands of a saved profile in an already running workspace, in order (wait=true, the default, waits for each and stops at the first that fails). dry_run=true shows the command lines without running them.", annotations(destructive_hint = false, open_world_hint = false))]
+    fn workspace_run_profile_setup(&self, Parameters(p): Parameters<ProfileSetupParams>) -> CallToolResult {
+        if let Some(b) = self.guard_unless(p.dry_run) {
+            return b;
+        }
+        match self.profile_setup(&id_of(&p.id), &p) {
+            Ok((v, true)) => text(v),
+            Ok((v, false)) => CallToolResult::error(vec![ContentBlock::text(serde_json::to_string_pretty(&v).unwrap_or_default())]),
+            Err(e) => fail(e),
+        }
+    }
+
+    #[tool(name = "workspace_launch_profile_apps", description = "Launch the startup apps of a saved profile in an already running workspace, waiting for each app's first window (wait_window, default true) and optionally capturing it (screenshot_window). dry_run=true shows the command lines without starting anything.", annotations(destructive_hint = false, open_world_hint = true))]
+    fn workspace_launch_profile_apps(&self, Parameters(p): Parameters<ProfileLaunchParams>) -> CallToolResult {
+        if let Some(b) = self.guard_unless(p.dry_run) {
+            return b;
+        }
+        match self.profile_apps(&id_of(&p.id), &p) {
+            Ok((v, shots, ok)) => with_images(v, &shots, ok),
+            Err(e) => fail(e),
+        }
+    }
+
+    // ------------------------------------------------------------ inspection
+
+    #[tool(name = "workspace_manifest", description = "The saved workspace manifest from disk (id, session_id, desktop, job, size, apps with their log files, event sequence), for live or stopped workspaces, without contacting the daemon.", annotations(read_only_hint = true, open_world_hint = false))]
+    fn workspace_manifest(&self, Parameters(p): Parameters<IdOnly>) -> CallToolResult {
+        let id = id_of(&p.id);
+        match ws::load(&id) {
+            Ok(m) => text(json!({"path": ws::dir(&id).join("manifest.json"), "manifest": m})),
+            Err(e) => fail(e),
+        }
+    }
+
+    #[tool(name = "workspace_artifacts", description = "Files a workspace left in its state folder: manifest, event log, private clipboard, pointer, app logs, run outputs, screenshots and the browser profile. existing_only=true lists only what exists now.", annotations(read_only_hint = true, open_world_hint = false))]
+    fn workspace_artifacts(&self, Parameters(p): Parameters<ArtifactsParams>) -> CallToolResult {
+        match ws::artifacts(&id_of(&p.id), p.existing_only.unwrap_or(false)) {
+            Ok(v) => text(v),
+            Err(e) => fail(e),
+        }
+    }
+
+    #[tool(name = "workspace_env", description = "The environment that ties a program to the workspace (every app started in it gets these): AGENT_WORKSPACE_ID, _SESSION_ID, _RUNTIME_DIR, _DESKTOP (pass it as STARTUPINFO.lpDesktop to start a program there yourself) and _PIPE (the daemon's named pipe). Windows has no DISPLAY.", annotations(read_only_hint = true, open_world_hint = false))]
+    fn workspace_env(&self, Parameters(p): Parameters<IdOnly>) -> CallToolResult {
+        match ws::load(&id_of(&p.id)) {
+            Ok(m) => {
+                let env: Map<String, Value> = ws::attach_env(&m).into_iter().map(|(k, v)| (k, json!(v))).collect();
+                text(json!({"id": m.id, "env": env, "job": m.job, "live": !m.stopped && win::open_desktop(&m.desktop).is_ok()}))
+            }
+            Err(e) => fail(e),
+        }
+    }
+
+    #[tool(name = "workspace_ipc_info", description = "How the workspace daemon is reached: named pipe, protocol (one JSON request per line, one JSON answer per line, UTF-8), request shapes, session_id, and whether the daemon answers now.", annotations(read_only_hint = true, open_world_hint = false))]
+    fn workspace_ipc_info(&self, Parameters(p): Parameters<IdOnly>) -> CallToolResult {
+        let id = id_of(&p.id);
+        match ws::load(&id) {
+            Ok(m) => {
+                let ping = crate::daemon::call(&id, &json!({"ping": 1}), std::time::Duration::from_millis(300)).ok();
+                text(json!({
+                    "id": id,
+                    "session_id": m.session_id,
+                    "transport": "Windows named pipe",
+                    "pipe": crate::daemon::pipe_name(&id),
+                    "framing": "newline-delimited JSON, one request and one answer per line",
+                    "encoding": "UTF-8",
+                    "protocol_version": 1,
+                    "requests": [{"ping": 1}, {"step": {"action": "<a workspace_batch step>"}}],
+                    "answers": [{"ok": true, "pid": "<daemon pid>"}, {"ok": true, "detail": "<step result>"}, {"ok": false, "error": "<message>"}],
+                    "daemon": ping.map(|v| json!({"answering": true, "pid": v["pid"]})).unwrap_or(json!({"answering": false})),
+                    "note": "the daemon runs on the workspace desktop and inside its job; the pipe is reachable by this user only"
+                }))
+            }
+            Err(e) => fail(e),
+        }
+    }
+
+    // ------------------------------------------------------------ per-window input and pointer
+
+    #[tool(name = "workspace_click_window", description = "Click at a point relative to a workspace window's top-left corner (window_id, or title/class/pid/app filters; timeout_ms waits for it). button 1 left, 2 middle, 3 right; count 2 double-clicks. WPF controls ignore posted clicks: use workspace_ui_invoke there.", annotations(destructive_hint = false, open_world_hint = false))]
+    fn workspace_click_window(&self, Parameters(p): Parameters<ClickWindowParams>) -> CallToolResult {
+        self.step(&id_of(&p.id), json!({"action": "click", "x": p.x, "y": p.y, "button": p.button.unwrap_or(1), "count": p.count.unwrap_or(1), "window": wm_json(&p.window), "timeout_ms": p.timeout_ms}))
+    }
+
+    #[tool(name = "workspace_drag_window", description = "Drag with the left button between two points relative to a workspace window's top-left corner.", annotations(destructive_hint = false, open_world_hint = false))]
+    fn workspace_drag_window(&self, Parameters(p): Parameters<DragWindowParams>) -> CallToolResult {
+        self.step(&id_of(&p.id), json!({"action": "drag", "from_x": p.from_x, "from_y": p.from_y, "to_x": p.to_x, "to_y": p.to_y, "window": wm_json(&p.window), "timeout_ms": p.timeout_ms}))
+    }
+
+    #[tool(name = "workspace_scroll_window", description = "Scroll the wheel at a point relative to a workspace window: direction up, down, left or right; amount in wheel ticks (default 3).", annotations(destructive_hint = false, open_world_hint = false))]
+    fn workspace_scroll_window(&self, Parameters(p): Parameters<ScrollWindowParams>) -> CallToolResult {
+        self.step(&id_of(&p.id), json!({"action": "scroll", "x": p.x, "y": p.y, "direction": p.direction, "amount": p.amount.unwrap_or(3), "window": wm_json(&p.window), "timeout_ms": p.timeout_ms}))
+    }
+
+    #[tool(name = "workspace_key_window", description = "Press a key or chord (\"enter\", \"ctrl+s\", \"alt+f4\") in a given workspace window (its focused control). Prefer app (the app_id from launch) because titles change.", annotations(destructive_hint = false, open_world_hint = false))]
+    fn workspace_key_window(&self, Parameters(p): Parameters<KeyWindowParams>) -> CallToolResult {
+        let id = id_of(&p.id);
+        match ws::wait_window(&id, &p.window, p.timeout_ms.unwrap_or(0)) {
+            Ok(w) => self.step(&id, json!({"action": "key", "key": p.key, "window_id": w.window_id})),
+            Err(e) => fail(e),
+        }
+    }
+
+    #[tool(name = "workspace_type_window", description = "Type Unicode text into the focused control of a given workspace window.", annotations(destructive_hint = false, open_world_hint = false))]
+    fn workspace_type_window(&self, Parameters(p): Parameters<TypeWindowParams>) -> CallToolResult {
+        let id = id_of(&p.id);
+        match ws::wait_window(&id, &p.window, p.timeout_ms.unwrap_or(0)) {
+            Ok(w) => self.step(&id, json!({"action": "type", "text": p.text, "window_id": w.window_id})),
+            Err(e) => fail(e),
+        }
+    }
+
+    #[tool(name = "workspace_paste_window", description = "Paste text into the focused control of a given workspace window, without the shared Windows clipboard (as workspace_paste_text); the text also becomes the workspace clipboard. key is accepted for Linux compatibility and ignored: no paste chord is sent.", annotations(destructive_hint = false, open_world_hint = false))]
+    fn workspace_paste_window(&self, Parameters(p): Parameters<PasteWindowParams>) -> CallToolResult {
+        let id = id_of(&p.id);
+        match ws::wait_window(&id, &p.window, p.timeout_ms.unwrap_or(0)) {
+            Ok(w) => self.step(&id, json!({"action": "paste", "text": p.text, "method": p.method, "window_id": w.window_id})),
+            Err(e) => fail(e),
+        }
+    }
+
+    #[tool(name = "workspace_move_pointer", description = "Move the workspace's pointer to a workspace point without clicking (the window under it gets a mouse move, for hover effects). The user's real cursor never moves.", annotations(destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
+    fn workspace_move_pointer(&self, Parameters(p): Parameters<PointerParams>) -> CallToolResult {
+        self.step(&id_of(&p.id), json!({"action": "move", "x": p.x, "y": p.y}))
+    }
+
+    #[tool(name = "workspace_move_pointer_window", description = "Move the workspace's pointer to a point relative to a workspace window, without clicking.", annotations(destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
+    fn workspace_move_pointer_window(&self, Parameters(p): Parameters<PointerWindowParams>) -> CallToolResult {
+        self.step(&id_of(&p.id), json!({"action": "move", "x": p.x, "y": p.y, "window": wm_json(&p.window), "timeout_ms": p.timeout_ms}))
+    }
+
+    #[tool(name = "workspace_pointer", description = "Where the workspace's pointer is: the point the last click, move, drag or scroll went to (a hidden desktop has no cursor of its own, and the real cursor is the user's), with the window under it.", annotations(read_only_hint = true, open_world_hint = false))]
+    fn workspace_pointer(&self, Parameters(p): Parameters<IdOnly>) -> CallToolResult {
+        let id = id_of(&p.id);
+        let mut v = ws::pointer(&id);
+        if let (Some(x), Some(y), Ok((_m, d))) = (v["x"].as_i64(), v["y"].as_i64(), ws::open(&id)) {
+            v["window"] = win::top_window_at(&d, x as i32, y as i32).map(|h| json!(win::info(h, 0))).unwrap_or(Value::Null);
+        }
+        text(v)
+    }
+
+    #[tool(name = "workspace_resize_window", description = "Resize a workspace window (width and height in pixels), keeping its position.", annotations(destructive_hint = false, idempotent_hint = true, open_world_hint = false))]
+    fn workspace_resize_window(&self, Parameters(p): Parameters<ResizeWindowParams>) -> CallToolResult {
+        let id = id_of(&p.id);
+        match ws::wait_window(&id, &p.window, p.timeout_ms.unwrap_or(0)) {
+            Ok(w) => self.step(&id, json!({"action": "resize_window", "window_id": w.window_id, "width": p.width, "height": p.height})),
+            Err(e) => fail(e),
+        }
+    }
+
+    #[tool(name = "workspace_screenshot_window", description = "Picture of one workspace window (window_id or title/class/pid/app filters; timeout_ms waits for it).", annotations(read_only_hint = true, open_world_hint = false))]
+    fn workspace_screenshot_window(&self, Parameters(p): Parameters<ScreenshotWindowParams>) -> CallToolResult {
+        let id = id_of(&p.id);
+        let wm = match ws::wait_window(&id, &p.window, p.timeout_ms.unwrap_or(0)) {
+            Ok(w) => WindowMatch { window_id: Some(w.window_id), ..Default::default() },
+            Err(e) => return fail(e),
+        };
+        match ws::screenshot(&id, Some(&wm), p.max_width, p.output_path) {
+            Ok(s) => with_images(shot_meta(&s), std::slice::from_ref(&s), true),
+            Err(e) => fail(e),
+        }
+    }
+
+    // ------------------------------------------------------------ viewers
+
+    #[tool(name = "workspace_list_viewers", description = "Viewer windows this program opened on the user's screen (workspace_open_viewer), from its own registry: workspace, pid, and whether each still runs (stale rows included).", annotations(read_only_hint = true, open_world_hint = false))]
+    fn workspace_list_viewers(&self, Parameters(p): Parameters<ViewerParams>) -> CallToolResult {
+        text(json!({"viewers": crate::viewer::registry(p.id.as_deref()).into_iter().map(|(_, v)| v).collect::<Vec<_>>()}))
+    }
+
+    #[tool(name = "workspace_close_viewer", description = "Close the registered viewers of a workspace (id) or all of them (all=true), and drop stale registry rows. Only pids that still run this program are closed. dry_run=true shows what would close.", annotations(destructive_hint = false, open_world_hint = true))]
+    fn workspace_close_viewer(&self, Parameters(p): Parameters<ViewerParams>) -> CallToolResult {
+        match crate::viewer::close(p.id.as_deref(), p.all.unwrap_or(false), p.dry_run.unwrap_or(false)) {
+            Ok(v) => text(v),
+            Err(e) => fail(e),
+        }
+    }
+}
+
+impl Server {
+    fn profile_setup(&self, id: &str, p: &ProfileSetupParams) -> anyhow::Result<(Value, bool)> {
+        use crate::profile::{env_pairs, expand};
+        let prof = crate::profile::get(&p.profile)?;
+        crate::profile::validate(&prof, &self.perms)?;
+        let cwd_of = |own: &Option<String>| own.clone().or_else(|| prof.cwd.clone()).map(|c| expand(&c, id));
+        let argv = |cmd: &[String]| cmd.iter().map(|a| expand(a, id)).collect::<Vec<_>>();
+        if p.dry_run.unwrap_or(false) {
+            ws::open(id)?;
+            let v: Vec<Value> = prof.setup_commands.iter().map(|c| json!({"name": c.name, "command": argv(&c.command), "cwd": cwd_of(&c.cwd)})).collect();
+            return Ok((json!({"dry_run": true, "profile": prof.id, "would_run": v}), true));
+        }
+        let wait = p.wait.unwrap_or(true);
+        let mut out = vec![];
+        let mut ok = true;
+        for c in &prof.setup_commands {
+            let a = argv(&c.command);
+            let timeout = if wait { p.timeout_ms.unwrap_or(60_000) } else { 0 };
+            match ws::run_app(id, &a[0], &a[1..], cwd_of(&c.cwd).as_deref(), &env_pairs(&prof.env, &c.env, id), c.name.clone(), timeout, 4096, p.kill_on_timeout.unwrap_or(false), &self.perms) {
+                Ok(v) => {
+                    let good = !wait || v["succeeded"] == true;
+                    out.push(json!({"name": c.name, "app_id": v["app"]["app_id"], "exit_code": v["exit_code"], "succeeded": v["succeeded"], "still_running": v["still_running"], "ms": v["ms"], "stdout": v["stdout"], "stderr": v["stderr"]}));
+                    if !good {
+                        ok = false;
+                        break;
+                    }
+                }
+                Err(e) => {
+                    out.push(json!({"name": c.name, "error": e.to_string()}));
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        Ok((json!({"ok": ok, "profile": prof.id, "waited": wait, "setup": out}), ok))
+    }
+
+    fn profile_apps(&self, id: &str, p: &ProfileLaunchParams) -> anyhow::Result<(Value, Vec<Shot>, bool)> {
+        use crate::profile::{env_pairs, expand};
+        let prof = crate::profile::get(&p.profile)?;
+        crate::profile::validate(&prof, &self.perms)?;
+        let cwd_of = |own: &Option<String>| own.clone().or_else(|| prof.cwd.clone()).map(|c| expand(&c, id));
+        let argv = |cmd: &[String]| cmd.iter().map(|a| expand(a, id)).collect::<Vec<_>>();
+        if p.dry_run.unwrap_or(false) {
+            ws::open(id)?;
+            let v: Vec<Value> = prof.startup_apps.iter().map(|a| json!({"name": a.name, "command": argv(&a.command), "cwd": cwd_of(&a.cwd), "software_render": a.software_render})).collect();
+            return Ok((json!({"dry_run": true, "profile": prof.id, "would_launch": v}), vec![], true));
+        }
+        let mut apps = vec![];
+        let mut shots = vec![];
+        let mut ok = true;
+        for a in &prof.startup_apps {
+            let v = argv(&a.command);
+            match ws::launch(id, &v[0], &v[1..], cwd_of(&a.cwd).as_deref(), a.name.clone(), a.software_render, &self.perms, &env_pairs(&prof.env, &a.env, id)) {
+                Ok(app) => {
+                    let mut window = Value::Null;
+                    if p.wait_window.unwrap_or(true) || p.screenshot_window.unwrap_or(false) {
+                        let wm = WindowMatch { pid: Some(app.pid), ..Default::default() };
+                        if let Ok(w) = ws::wait_window(id, &wm, p.window_timeout_ms.unwrap_or(20_000)) {
+                            if p.screenshot_window.unwrap_or(false) {
+                                let one = WindowMatch { window_id: Some(w.window_id), ..Default::default() };
+                                if let Ok(s) = ws::screenshot(id, Some(&one), Some(1280), None) {
+                                    shots.push(s);
+                                }
+                            }
+                            window = json!(w);
+                        }
+                    }
+                    apps.push(json!({"app": app, "window": window}));
+                }
+                Err(e) => {
+                    apps.push(json!({"name": a.name, "error": e.to_string()}));
+                    ok = false;
+                }
+            }
+        }
+        Ok((json!({"ok": ok, "profile": prof.id, "apps": apps, "screenshots": shots.iter().map(shot_meta).collect::<Vec<_>>()}), shots, ok))
+    }
 }
 
 impl Server {
@@ -1400,7 +2099,9 @@ fn action_catalog() -> Value {
             let a = t.annotations.clone().unwrap_or_default();
             let ro = a.read_only_hint.unwrap_or(false);
             let dry = t.input_schema.get("properties").and_then(|p| p.get("dry_run")).is_some();
-            let control = if ro || UNGUARDED.contains(&t.name.as_ref()) {
+            let control = if let Some((_, c)) = PARTIAL.iter().find(|(n, _)| *n == t.name.as_ref()) {
+                c
+            } else if ro || UNGUARDED.contains(&t.name.as_ref()) {
                 "allowed"
             } else if dry {
                 "blocked_when_paused_or_read_only_unless_dry_run"
@@ -1425,7 +2126,7 @@ fn action_catalog() -> Value {
 
 #[tool_handler(
     name = "agent-workspace-windows",
-    instructions = "First, in every conversation: call guide_list and read (guide_read) the guide that fits the user's request; follow it, it was written for this user and computer (a guide's references/x.md files are read with guide_read name+file). Hidden Windows desktop for the agent: apps run there, never on the user's screen, and the user's mouse and keyboard stay theirs. Start with workspace_doctor and recipe_list. workspace_start (acknowledge_hidden_workspace=true), workspace_launch_app (software_render=true for WPF apps such as Revit), then work in rounds: workspace_observe once, plan several steps, run them with workspace_batch, look at the one screenshot it returns. Classic controls take workspace_click/key/type; WPF and ribbon controls need workspace_ui_invoke/ui_set_value (find them with workspace_ui_tree). Web pages: workspace_open_browser, then workspace_browser_snapshot/navigate/click/type/screenshot (DevTools; works without the window painting). Text goes in with workspace_paste_text; the Windows clipboard is the user's, so never send Ctrl+C/Ctrl+V; the workspace has its own clipboard (workspace_set_clipboard/get_clipboard). Console commands: workspace_run_app. mcp_agent_context orients in one call; profile_list and workspace_open_profile start saved setups. After a job that worked and may be asked for again, save it with recipe_save (from_events_since from the batch result) using {{params}}; next time use recipe_run. Repair a recipe that failed. Not a sandbox: apps act as the user. Respect mcp_control_state: when the user pauses, stop acting."
+    instructions = "First, in every conversation: call guide_list and read (guide_read) the guide that fits the user's request; follow it, it was written for this user and computer (a guide's references/x.md files are read with guide_read name+file). Hidden Windows desktop for the agent: apps run there, never on the user's screen, and the user's mouse and keyboard stay theirs. Start with workspace_doctor and recipe_list. workspace_start (acknowledge_hidden_workspace=true), workspace_launch_app (software_render=true for WPF apps such as Revit), then work in rounds: workspace_observe once, plan several steps, run them with workspace_batch, look at the one screenshot it returns. Classic controls take workspace_click/key/type; WPF and ribbon controls need workspace_ui_invoke/ui_set_value (find them with workspace_ui_tree). Web pages: workspace_open_browser, then workspace_browser_snapshot/navigate/click/type/screenshot (DevTools; works without the window painting). Text goes in with workspace_paste_text; the Windows clipboard is the user's, so never send Ctrl+C/Ctrl+V; the workspace has its own clipboard (workspace_set_clipboard/get_clipboard). Console commands: workspace_run_app; interactive CLI/TUI programs: workspace_run_in_terminal, then workspace_terminal_read/terminal_input (text, no screenshots); app output: workspace_read_app_log. Typed text is logged only as its size unless a batch has recordable=true. workspace_guardrails lists the rules. mcp_agent_context orients in one call; profile_list and workspace_open_profile start saved setups. After a job that worked and may be asked for again, save it with recipe_save (from_events_since from the batch result) using {{params}}; next time use recipe_run. Repair a recipe that failed. Not a sandbox: apps act as the user. Respect mcp_control_state: when the user pauses, stop acting."
 )]
 impl ServerHandler for Server {}
 

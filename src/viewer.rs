@@ -34,7 +34,55 @@ pub fn spawn(id: &str) -> Result<u32> {
         .stderr(std::process::Stdio::null())
         .creation_flags(0x0000_0008) // DETACHED_PROCESS
         .spawn()?;
+    let reg = ws::root().join("viewers");
+    let _ = std::fs::create_dir_all(&reg);
+    let exe = std::env::current_exe()?.display().to_string();
+    let _ = std::fs::write(reg.join(format!("{id}-{}.json", child.id())), serde_json::json!({"id": id, "pid": child.id(), "exe": exe, "started": ws::now()}).to_string());
     Ok(child.id())
+}
+
+/// Registered viewers (started by this program), with whether each still runs. A pid counts as
+/// the viewer only while it still runs the recorded program.
+pub fn registry(id: Option<&str>) -> Vec<(std::path::PathBuf, serde_json::Value)> {
+    let mut out = vec![];
+    if let Ok(rd) = std::fs::read_dir(ws::root().join("viewers")) {
+        for e in rd.flatten() {
+            let Ok(s) = std::fs::read_to_string(e.path()) else { continue };
+            let Ok(mut v) = serde_json::from_str::<serde_json::Value>(&s) else { continue };
+            if id.map(|i| v["id"] != i).unwrap_or(false) {
+                continue;
+            }
+            let pid = v["pid"].as_u64().unwrap_or(0) as u32;
+            let image = win::process_image(pid);
+            let live = win::process_alive(pid) && image.eq_ignore_ascii_case(v["exe"].as_str().unwrap_or(""));
+            v["running"] = serde_json::json!(live);
+            v["stale"] = serde_json::json!(!live);
+            out.push((e.path(), v));
+        }
+    }
+    out
+}
+
+/// Close registered viewers of a workspace (or all); stale rows are removed.
+pub fn close(id: Option<&str>, all: bool, dry_run: bool) -> anyhow::Result<serde_json::Value> {
+    if id.is_none() && !all {
+        anyhow::bail!("give id, or all=true");
+    }
+    let mut closed = vec![];
+    for (path, v) in registry(if all { None } else { id }) {
+        let pid = v["pid"].as_u64().unwrap_or(0) as u32;
+        let running = v["running"] == true;
+        if !dry_run {
+            if running {
+                win::kill_pid(pid);
+            }
+            let _ = std::fs::remove_file(&path);
+        }
+        closed.push(serde_json::json!({"id": v["id"], "pid": pid, "was_running": running, "action": if running { "close" } else { "remove stale entry" }}));
+    }
+    let mut out = serde_json::json!({"dry_run": dry_run});
+    out[if dry_run { "would_close" } else { "closed" }] = serde_json::json!(closed);
+    Ok(out)
 }
 
 fn refresh() {

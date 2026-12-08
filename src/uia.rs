@@ -84,38 +84,6 @@ fn tune(auto: &UIAutomation) {
     }
 }
 
-/// Like on_desktop, but returns after wait_ms even if the call has not returned yet. Pattern
-/// calls into a hidden desktop apply at once but often take 2 s to return; the thread finishes
-/// on its own. Ok(None) means "sent, still returning".
-pub fn on_desktop_quick<R: Send + 'static>(desktop: &str, wait_ms: u64, f: impl FnOnce(&UIAutomation) -> Result<R> + Send + 'static) -> Result<Option<R>> {
-    let name = desktop.to_string();
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let r = (|| -> Result<R> {
-            let d = win::open_desktop(&name)?;
-            win::set_thread_desktop(&d)?;
-            let auto = {
-            use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED};
-            use windows::Win32::UI::Accessibility::{CUIAutomation8, IUIAutomation};
-            unsafe {
-                let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-            }
-            match unsafe { CoCreateInstance::<_, IUIAutomation>(&CUIAutomation8, None, CLSCTX_INPROC_SERVER) } {
-                Ok(a) => UIAutomation::from(a),
-                Err(_) => UIAutomation::new().map_err(|e| anyhow!("UI Automation unavailable: {e}"))?,
-            }
-        };
-            f(&auto)
-        })();
-        let _ = tx.send(r);
-    });
-    match rx.recv_timeout(std::time::Duration::from_millis(wait_ms)) {
-        Ok(r) => r.map(Some),
-        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Ok(None),
-        Err(_) => Err(anyhow!("UI Automation thread ended without a result")),
-    }
-}
-
 fn node(e: &UIElement, depth: usize) -> Node {
     let r = e.get_bounding_rectangle().ok();
     let (l, t, rr, b) = r.map(|r| (r.get_left(), r.get_top(), r.get_right(), r.get_bottom())).unwrap_or((0, 0, 0, 0));
@@ -296,12 +264,3 @@ pub fn focus(desktop: &str, hwnd: i64, sel: Selector, max_depth: usize) -> Resul
     })
 }
 
-/// Run an action that finds an element and then calls a pattern on it: errors from finding come
-/// back normally (they happen fast); a pattern call that is slow to return is reported as sent.
-fn quick(desktop: &str, f: impl FnOnce(&UIAutomation) -> Result<Value> + Send + 'static) -> Result<Value> {
-    let wait: u64 = std::env::var("AGENT_WORKSPACE_UIA_WAIT_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(400);
-    match on_desktop_quick(desktop, wait, f)? {
-        Some(v) => Ok(v),
-        None => Ok(json!({"done": "sent", "note": "applied; the control is still answering (normal on a hidden desktop). Check the result with ui_read or a screenshot."})),
-    }
-}

@@ -340,12 +340,6 @@ pub fn top_windows(d: &Desktop) -> Vec<HWND> {
     v
 }
 
-pub fn child_windows(h: HWND) -> Vec<HWND> {
-    let mut v: Vec<HWND> = Vec::new();
-    unsafe { EnumChildWindows(h, Some(collect), &mut v as *mut _ as LPARAM) };
-    v
-}
-
 /// Visible, non-empty top-level windows with their info, top first.
 pub fn list_windows(d: &Desktop, include_hidden: bool) -> Vec<WinInfo> {
     top_windows(d)
@@ -363,10 +357,6 @@ pub fn is_window(h: HWND) -> bool {
 
 pub fn move_window(h: HWND, x: i32, y: i32, w: i32, hh: i32) -> bool {
     unsafe { MoveWindow(h, x, y, w, hh, 1) != 0 }
-}
-
-pub fn show_window(h: HWND, cmd: i32) {
-    unsafe { ShowWindow(h, cmd as SHOW_WINDOW_CMD) };
 }
 
 pub fn close_window(h: HWND) -> bool {

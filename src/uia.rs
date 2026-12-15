@@ -229,16 +229,20 @@ fn condition_of(auto: &UIAutomation, sel: &Selector) -> Result<UICondition> {
     Ok(c)
 }
 
-/// How many control-view steps e is below root; None when root is not above it.
+/// Deeper than any real window; depth_of stops counting here.
+const DEPTH_LIMIT: usize = 64;
+
+/// How many control-view steps e is below root, at most DEPTH_LIMIT; None when its way up to
+/// root cannot be followed.
 fn depth_of(auto: &UIAutomation, walker: &UITreeWalker, root: &UIElement, e: &UIElement) -> Option<usize> {
     let mut at = e.clone();
-    for d in 0..64 {
+    for d in 0..DEPTH_LIMIT {
         if auto.compare_elements(&at, root).unwrap_or(false) {
             return Some(d);
         }
         at = walker.get_parent(&at).ok()?;
     }
-    None
+    Some(DEPTH_LIMIT)
 }
 
 /// Every match in the window with one call into the app, shallowest first: the order the
@@ -262,24 +266,29 @@ fn search(auto: &UIAutomation, root: &UIElement, sel: &Selector, max_depth: usiz
                 n.depth = d;
                 d <= max_depth
             }
-            None => true,
+            // It matched, but its place is unknown: keep it behind every match that is placed.
+            None => {
+                n.depth = DEPTH_LIMIT;
+                true
+            }
         });
         out.sort_by_key(|(_, n)| n.depth);
     }
     Ok(out)
 }
 
-fn find_in(auto: &UIAutomation, root: &UIElement, sel: &Selector, max_depth: usize, max_nodes: usize) -> Result<Vec<(UIElement, Node)>> {
+/// The matches, and whether they are all of them (the walk stops early).
+fn find_in(auto: &UIAutomation, root: &UIElement, sel: &Selector, max_depth: usize, max_nodes: usize) -> Result<(Vec<(UIElement, Node)>, bool)> {
     if let Some(t) = sel.control_type.as_deref().filter(|t| control_type_id(t).is_none()) {
         bail!("unknown control type {t:?}; use a UI Automation name such as Button, Edit, TabItem or ListItem");
     }
     if !sel.is_empty() {
         // An empty answer is an answer: walking the tree again would only take longer.
         if let Ok(found) = search(auto, root, sel, max_depth) {
-            return Ok(found);
+            return Ok((found, true));
         }
     }
-    walk_find(auto, root, sel, max_depth, max_nodes)
+    Ok((walk_find(auto, root, sel, max_depth, max_nodes)?, false))
 }
 
 /// The search done from here, one element at a time: for providers that refuse FindAll.
@@ -298,9 +307,13 @@ fn walk_find(auto: &UIAutomation, root: &UIElement, sel: &Selector, max_depth: u
 pub fn find(desktop: &str, hwnd: i64, sel: Selector, max_depth: usize, max_nodes: usize) -> Result<Value> {
     on_desktop(desktop, move |auto| {
         let root = root_of(auto, hwnd)?;
-        let found = find_in(auto, &root, &sel, max_depth, max_nodes)?;
+        let (found, complete) = find_in(auto, &root, &sel, max_depth, max_nodes)?;
         let shown = sel.index.unwrap_or(0).saturating_add(1).max(25);
-        Ok(json!({"matches": found.iter().take(shown).map(|(_, n)| n.clone()).collect::<Vec<_>>(), "total": found.len()}))
+        let mut out = json!({"matches": found.iter().take(shown).map(|(_, n)| n.clone()).collect::<Vec<_>>()});
+        if complete {
+            out["total"] = json!(found.len());
+        }
+        Ok(out)
     })
 }
 
@@ -309,7 +322,7 @@ fn pick(auto: &UIAutomation, hwnd: i64, sel: &Selector, max_depth: usize) -> Res
         bail!("give at least one of name, name_contains, automation_id, control_type, class_name");
     }
     let root = root_of(auto, hwnd)?;
-    let found = find_in(auto, &root, sel, max_depth, 6000)?;
+    let (found, _) = find_in(auto, &root, sel, max_depth, 6000)?;
     let i = sel.index.unwrap_or(0);
     let n = found.len();
     found.into_iter().nth(i).ok_or_else(|| anyhow!("no element matches {} (found {n})", serde_json::to_string(sel).unwrap_or_default()))

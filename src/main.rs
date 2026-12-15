@@ -77,6 +77,10 @@ impl Permissions {
 #[cfg(windows)]
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
+    // Work in real pixels. Without this, on a scaled display Windows shrinks every size and
+    // position it reports, while windows still draw in real pixels: pictures come out cut off
+    // and clicks land beside their target.
+    unsafe { windows_sys::Win32::UI::HiDpi::SetProcessDpiAwarenessContext(windows_sys::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
     let args: Vec<String> = std::env::args().collect();
     let mut perms_path = None;
     let mut it = args.iter().skip(2);

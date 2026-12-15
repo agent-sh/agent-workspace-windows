@@ -5,11 +5,13 @@ use crate::win;
 use anyhow::{anyhow, bail, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 use uiautomation::patterns::{UIExpandCollapsePattern, UIInvokePattern, UISelectionItemPattern, UITextPattern, UITogglePattern, UIValuePattern};
 use uiautomation::controls::ControlType;
 use uiautomation::core::{UICacheRequest, UICondition};
-use uiautomation::types::{Handle, PropertyConditionFlags, TreeScope, UIProperty};
+use uiautomation::types::{Handle, Point, PropertyConditionFlags, TreeScope, UIProperty};
 use uiautomation::variants::Variant;
 use uiautomation::{UIAutomation, UIElement, UITreeWalker};
 
@@ -173,8 +175,23 @@ fn walk(auto: &UIAutomation, root: &UIElement, max_depth: usize, max_nodes: usiz
     Ok(seen)
 }
 
+/// How long to keep asking a window that does not answer: right after a press the app is busy
+/// for a moment and refuses every call.
+const BUSY_WAIT: Duration = Duration::from_millis(3000);
+
+fn while_busy<R, E>(wait: Duration, mut f: impl FnMut() -> std::result::Result<R, E>) -> std::result::Result<R, E> {
+    let t0 = Instant::now();
+    loop {
+        match f() {
+            Err(_) if t0.elapsed() < wait => std::thread::sleep(Duration::from_millis(100)),
+            r => return r,
+        }
+    }
+}
+
 fn root_of(auto: &UIAutomation, hwnd: i64) -> Result<UIElement> {
-    auto.element_from_handle(Handle::from(hwnd as isize)).map_err(|e| anyhow!("window {hwnd} not reachable by UI Automation: {e}"))
+    let wait = if win::is_window(win::hwnd(hwnd)) { BUSY_WAIT } else { Duration::ZERO };
+    while_busy(wait, || auto.element_from_handle(Handle::from(hwnd as isize))).map_err(|e| anyhow!("window {hwnd} not reachable by UI Automation: {e}"))
 }
 
 pub fn tree(desktop: &str, hwnd: i64, max_depth: usize, max_nodes: usize, interactive_only: bool) -> Result<Value> {
@@ -288,18 +305,19 @@ fn find_in(auto: &UIAutomation, root: &UIElement, sel: &Selector, max_depth: usi
             return Ok((found, true));
         }
     }
-    Ok((walk_find(auto, root, sel, max_depth, max_nodes)?, false))
+    Ok((walk_find(auto, root, sel, max_depth, max_nodes, 25)?, false))
 }
 
-/// The search done from here, one element at a time: for providers that refuse FindAll.
-fn walk_find(auto: &UIAutomation, root: &UIElement, sel: &Selector, max_depth: usize, max_nodes: usize) -> Result<Vec<(UIElement, Node)>> {
+/// The search done from here, one element at a time: for providers that refuse FindAll, and
+/// for a pick limited to the top levels, where it stops long before a full search would.
+fn walk_find(auto: &UIAutomation, root: &UIElement, sel: &Selector, max_depth: usize, max_nodes: usize, at_least: usize) -> Result<Vec<(UIElement, Node)>> {
     let mut found = vec![];
     let want = sel.index.unwrap_or(0) + 1;
     walk(auto, root, max_depth, max_nodes, |e, n| {
         if matches(n, sel) {
             found.push((e.clone(), n.clone()));
         }
-        found.len() < want.max(25)
+        found.len() < want.max(at_least)
     })?;
     Ok(found)
 }
@@ -317,21 +335,141 @@ pub fn find(desktop: &str, hwnd: i64, sel: Selector, max_depth: usize, max_nodes
     })
 }
 
+/// Where each picked element was, per window and selector. Every element costs a large WPF
+/// window 50-100 ms to visit, so looking at the old place first turns half a minute into a
+/// fraction of a second.
+static PLACES: Mutex<Option<HashMap<String, (i32, i32)>>> = Mutex::new(None);
+const MAX_PLACES: usize = 500;
+
+/// At most this deep, a pick walks level by level and stops at its match.
+const SHALLOW: usize = 3;
+
+fn remembered(auto: &UIAutomation, key: &str, hwnd: i64, sel: &Selector) -> Option<(UIElement, Node)> {
+    let (x, y) = *PLACES.lock().ok()?.as_ref()?.get(key)?;
+    let hit = at_point(auto, hwnd, x, y, Duration::from_millis(400)).ok()?.into_iter().find(|(_, n)| matches(n, sel));
+    if hit.is_none() {
+        if let Some(m) = PLACES.lock().ok()?.as_mut() {
+            m.remove(key);
+        }
+    }
+    hit
+}
+
 fn pick(auto: &UIAutomation, hwnd: i64, sel: &Selector, max_depth: usize) -> Result<(UIElement, Node)> {
     if sel.is_empty() {
         bail!("give at least one of name, name_contains, automation_id, control_type, class_name");
     }
-    let root = root_of(auto, hwnd)?;
-    let (found, _) = find_in(auto, &root, sel, max_depth, 6000)?;
     let i = sel.index.unwrap_or(0);
+    let what = serde_json::to_string(sel).unwrap_or_default();
+    let key = format!("{hwnd} {max_depth} {what}");
+    // Only a first match can be recognised by its place; a type alone matches too much.
+    let place_tells = i == 0 && (sel.name.is_some() || sel.name_contains.is_some() || sel.automation_id.is_some());
+    if place_tells {
+        if let Some(hit) = remembered(auto, &key, hwnd, sel) {
+            return Ok(hit);
+        }
+    }
+    let root = root_of(auto, hwnd)?;
+    let found = if max_depth <= SHALLOW && sel.control_type.as_deref().is_none_or(|t| control_type_id(t).is_some()) {
+        walk_find(auto, &root, sel, max_depth, 6000, 1)?
+    } else {
+        find_in(auto, &root, sel, max_depth, 6000)?.0
+    };
     let n = found.len();
-    found.into_iter().nth(i).ok_or_else(|| anyhow!("no element matches {} (found {n})", serde_json::to_string(sel).unwrap_or_default()))
+    let hit = found.into_iter().nth(i).ok_or_else(|| anyhow!("no element matches {what} (found {n})"))?;
+    if place_tells && hit.1.width > 0 && hit.1.height > 0 {
+        if let Ok(mut g) = PLACES.lock() {
+            let m = g.get_or_insert_with(HashMap::new);
+            if m.len() >= MAX_PLACES {
+                m.clear();
+            }
+            m.insert(key, (hit.1.x + hit.1.width / 2, hit.1.y + hit.1.height / 2));
+        }
+    }
+    Ok(hit)
+}
+
+/// The smallest of these boxes that holds the point; of equal ones the last, which is drawn
+/// on top.
+fn innermost(nodes: &[Node], x: i32, y: i32) -> Option<usize> {
+    let holds = |n: &Node| x >= n.x && x < n.x + n.width && y >= n.y && y < n.y + n.height;
+    let area = |n: &Node| i64::from(n.width) * i64::from(n.height);
+    nodes.iter().enumerate().filter(|(_, n)| holds(n)).rev().min_by_key(|(_, n)| area(n)).map(|(i, _)| i)
+}
+
+/// The elements under a point of one window, innermost first. Apps may answer with a container
+/// (Revit gives the whole ribbon panel), so go down from the answer, and up from it for the
+/// button around a label. Nothing else in the window is visited.
+fn at_point(auto: &UIAutomation, hwnd: i64, x: i32, y: i32, wait: Duration) -> Result<Vec<(UIElement, Node)>> {
+    let cache = node_cache(auto)?;
+    let hit = while_busy(wait, || auto.element_from_point_build_cache(Point::new(x, y), &cache)).map_err(|e| anyhow!("nothing answers at {x},{y}: {e}"))?;
+    if hit.get_process_id().ok() != Some(win::window_pid(win::hwnd(hwnd)).0) {
+        bail!("another app is at {x},{y}");
+    }
+    let view = auto.get_control_view_condition().map_err(|e| anyhow!("{e}"))?;
+    let walker = auto.get_control_view_walker().map_err(|e| anyhow!("{e}"))?;
+    let mut down = vec![(hit.clone(), cached_node(&hit, 0))];
+    for _ in 0..8 {
+        let Ok(mut kids) = down[down.len() - 1].0.find_all_build_cache(TreeScope::Children, &view, &cache) else { break };
+        let nodes: Vec<Node> = kids.iter().map(|k| cached_node(k, 0)).collect();
+        let Some(i) = innermost(&nodes, x, y) else { break };
+        down.push((kids.swap_remove(i), nodes[i].clone()));
+    }
+    down.reverse();
+    let mut at = hit;
+    for _ in 0..3 {
+        let Ok(p) = walker.get_parent_build_cache(&at, &cache) else { break };
+        let n = cached_node(&p, 0);
+        down.push((p.clone(), n));
+        at = p;
+    }
+    Ok(down)
+}
+
+/// Controls a click is meant for. Containers are left out: some can be "selected" too.
+fn clickable(control_type: &str) -> bool {
+    matches!(control_type, "Button" | "SplitButton" | "MenuItem" | "TabItem" | "CheckBox" | "RadioButton" | "ListItem" | "TreeItem" | "Hyperlink" | "ComboBox" | "Edit")
+}
+
+/// A left click on a WPF window, which ignores posted mouse messages: press the control under
+/// the point instead.
+pub fn click_at(desktop: &str, hwnd: i64, x: i32, y: i32) -> Result<Value> {
+    on_desktop(desktop, move |auto| {
+        let t0 = Instant::now();
+        let under = at_point(auto, hwnd, x, y, BUSY_WAIT)?;
+        let (e, n) = under.iter().find(|(_, n)| clickable(&n.control_type)).ok_or_else(|| anyhow!("no control to press at {x},{y}"))?;
+        if !n.enabled {
+            bail!("{:?} ({}) is disabled", n.name, n.control_type);
+        }
+        let how = if n.control_type == "Edit" {
+            e.set_focus().map_err(|err| anyhow!("{err}"))?;
+            "focus"
+        } else {
+            press(e, n)?
+        };
+        Ok(json!({"clicked": [x, y], "done": how, "element": n, "ms": t0.elapsed().as_millis() as u64}))
+    })
+}
+
+fn press(e: &UIElement, n: &Node) -> Result<&'static str> {
+    let how = if let Ok(p) = e.get_pattern::<UIInvokePattern>() {
+        p.invoke().map(|_| "invoke")
+    } else if let Ok(p) = e.get_pattern::<UITogglePattern>() {
+        p.toggle().map(|_| "toggle")
+    } else if let Ok(p) = e.get_pattern::<UISelectionItemPattern>() {
+        p.select().map(|_| "select")
+    } else if let Ok(p) = e.get_pattern::<UIExpandCollapsePattern>() {
+        p.expand().map(|_| "expand")
+    } else {
+        bail!("element {:?} ({}) has no invoke, toggle, select or expand pattern; click its centre instead ({}, {})", n.name, n.control_type, n.x + n.width / 2, n.y + n.height / 2);
+    };
+    how.map_err(|err| anyhow!("{err}"))
 }
 
 /// Press an element the way its control expects: Invoke, Toggle, Select or Expand.
 pub fn invoke(desktop: &str, hwnd: i64, sel: Selector, max_depth: usize) -> Result<Value> {
     on_desktop(desktop, move |auto| {
-        let t0 = std::time::Instant::now();
+        let t0 = Instant::now();
         let (e, n) = pick(auto, hwnd, &sel, max_depth)?;
         let find_ms = t0.elapsed().as_millis() as u64;
         // Classic Win32 buttons: a posted BM_CLICK is instant; UIA Invoke waits on the dialog.
@@ -343,18 +481,7 @@ pub fn invoke(desktop: &str, hwnd: i64, sel: Selector, max_depth: usize) -> Resu
                 }
             }
         }
-        let how = if let Ok(p) = e.get_pattern::<UIInvokePattern>() {
-            p.invoke().map(|_| "invoke")
-        } else if let Ok(p) = e.get_pattern::<UITogglePattern>() {
-            p.toggle().map(|_| "toggle")
-        } else if let Ok(p) = e.get_pattern::<UISelectionItemPattern>() {
-            p.select().map(|_| "select")
-        } else if let Ok(p) = e.get_pattern::<UIExpandCollapsePattern>() {
-            p.expand().map(|_| "expand")
-        } else {
-            return Err(anyhow!("element {:?} ({}) has no invoke, toggle, select or expand pattern; click its centre instead ({}, {})", n.name, n.control_type, n.x + n.width / 2, n.y + n.height / 2));
-        };
-        let how = how.map_err(|err| anyhow!("{err}"))?;
+        let how = press(&e, &n)?;
         Ok(json!({"done": how, "element": n, "find_ms": find_ms, "total_ms": t0.elapsed().as_millis() as u64}))
     })
 }
@@ -420,7 +547,6 @@ pub fn selection_text(desktop: &str, control: i64) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Instant;
     use windows_sys::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, DispatchMessageW, GetMessageW, PostMessageW, PostQuitMessage, TranslateMessage, MSG, WM_APP, WS_CHILD, WS_OVERLAPPEDWINDOW, WS_VISIBLE};
 
     const GROUPS: i32 = 12;
@@ -488,6 +614,15 @@ mod tests {
     }
 
     #[test]
+    fn innermost_box() {
+        let n = |x, y, width, height| Node { name: String::new(), control_type: String::new(), automation_id: String::new(), class_name: String::new(), x, y, width, height, enabled: true, depth: 0 };
+        let v = [n(0, 0, 100, 100), n(10, 10, 20, 20), n(10, 10, 20, 20), n(200, 0, 5, 5), n(12, 12, 0, 0)];
+        assert_eq!(innermost(&v, 12, 12), Some(2));
+        assert_eq!(innermost(&v, 30, 30), Some(0), "right and bottom edges are outside");
+        assert_eq!(innermost(&v, 150, 50), None);
+    }
+
+    #[test]
     fn search_agrees_with_the_walk() {
         if on_wine() {
             println!("skipped: Wine's UI Automation cannot search or walk");
@@ -514,7 +649,7 @@ mod tests {
                 let fast = search(&auto, &root, &s, 30).unwrap();
                 let fast_ms = t.elapsed().as_secs_f64() * 1000.0;
                 let t = Instant::now();
-                let slow = walk_find(&auto, &root, &s, 30, 6000).unwrap();
+                let slow = walk_find(&auto, &root, &s, 30, 6000, 25).unwrap();
                 let slow_ms = t.elapsed().as_secs_f64() * 1000.0;
                 println!("{what}: {} matches, search {fast_ms:.1} ms, walk {slow_ms:.1} ms", fast.len());
                 assert_eq!(fast.len(), count, "{what}");

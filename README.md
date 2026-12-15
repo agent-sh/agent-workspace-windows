@@ -8,6 +8,7 @@ A hidden Windows desktop that an AI agent controls over MCP. Apps run there, nev
 - **Daemon** = one helper process per workspace, started inside that desktop and job, reached over a named pipe (`\\.\pipe\agentws-<id>`). Input and UI Automation run there, like the per-display daemon on Linux. It also keeps the desktop alive.
 - **Screenshots** = every window captured with `PrintWindow(PW_RENDERFULLCONTENT)` and composited in stacking order.
 - **Input** = posted window messages (clicks, keys, Unicode text) to the target control, with modifier state shared through the target's input queue; UI Automation for controls that ignore posted clicks.
+- **Finding controls** = one UI Automation search that runs in the app's own process and returns every match with its properties in one call, shallowest match first. If an app refuses it, the daemon walks the tree one element at a time, which in a window the size of Revit's takes 40-76 s.
 - **Viewer** = a small always-on-top window on the user's screen that mirrors the workspace, with P pause, R resume, S stop.
 - **Batches and recipes**: `workspace_batch` runs many steps in one call with one screenshot at the end; every step is logged, and `recipe_save` turns a run that worked into a reusable recipe with `{{params}}`; `recipe_run` replays it. The agent keeps its own recipe book.
 - **Browser** = `workspace_open_browser` starts Chrome (or Edge, which every Windows 11 PC has) inside the workspace with its own `--user-data-dir` in the workspace state folder and DevTools on `127.0.0.1` with a random port. `workspace_browser_*` tools talk to it over the Chrome DevTools Protocol (a small built-in WebSocket client, no extra dependency): snapshot (title, url, text, headings, links, inputs with selectors), navigate, click (CSS selector, visible text or viewport point; trusted DevTools mouse events, DOM events as a fallback), type (`Input.insertText`, optional Enter), search results, screenshot (`Page.captureScreenshot`). None of it needs the window to paint. The user's own browser and profiles are never touched.
@@ -81,7 +82,7 @@ The 2 s on UI Automation actions is Windows' own behaviour on a desktop that is 
 
 ## Build
 
-Version 0.3.0. Cross-compiled from Linux: `cargo build --release --target x86_64-pc-windows-gnu` (needs `mingw-w64`); unit tests run under Wine (`cargo test --target x86_64-pc-windows-gnu --no-run`, then run the test exe with `wine64`). CI builds on `windows-latest` with clippy `-D warnings` and `cargo test`; a `v*` tag builds the release exe and attaches it with a `.sha256` and the skill folder as a zip.
+Version 0.3.1. Cross-compiled from Linux: `cargo build --release --target x86_64-pc-windows-gnu` (needs `mingw-w64`); unit tests run under Wine (`cargo test --target x86_64-pc-windows-gnu --no-run`, then run the test exe with `wine64`). CI builds on `windows-latest` with clippy `-D warnings` and `cargo test`; a `v*` tag builds the release exe and attaches it with a `.sha256` and the skill folder as a zip.
 
 ## Use
 

@@ -7,8 +7,15 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::VecDeque;
 use uiautomation::patterns::{UIExpandCollapsePattern, UIInvokePattern, UISelectionItemPattern, UITextPattern, UITogglePattern, UIValuePattern};
-use uiautomation::types::Handle;
+use uiautomation::controls::ControlType;
+use uiautomation::core::{UICacheRequest, UICondition};
+use uiautomation::types::{Handle, PropertyConditionFlags, TreeScope, UIProperty};
+use uiautomation::variants::Variant;
 use uiautomation::{UIAutomation, UIElement, UITreeWalker};
+
+/// Above this many matches, results keep document order: working out each one's depth costs
+/// one call per ancestor.
+const MAX_DEPTH_SORT: usize = 200;
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize, schemars::JsonSchema)]
 pub struct Selector {
@@ -79,8 +86,36 @@ fn tune(auto: &UIAutomation) {
     if let Ok(a2) = a.cast::<IUIAutomation2>() {
         unsafe {
             let _ = a2.SetConnectionTimeout(ms);
-            let _ = a2.SetTransactionTimeout(10_000);
+            // One search now covers the whole window in a single call; Revit's is large.
+            let _ = a2.SetTransactionTimeout(30_000);
         }
+    }
+}
+
+/// The properties of a Node, fetched together with the element: one call into the app instead
+/// of one per property.
+fn node_cache(auto: &UIAutomation) -> Result<UICacheRequest> {
+    let c = auto.create_cache_request().map_err(|e| anyhow!("{e}"))?;
+    for p in [UIProperty::Name, UIProperty::ControlType, UIProperty::AutomationId, UIProperty::ClassName, UIProperty::BoundingRectangle, UIProperty::IsEnabled] {
+        c.add_property(p).map_err(|e| anyhow!("{e}"))?;
+    }
+    Ok(c)
+}
+
+/// A Node from an element that came with node_cache.
+fn cached_node(e: &UIElement, depth: usize) -> Node {
+    let (l, t, r, b) = e.get_cached_bounding_rectangle().map(|r| (r.get_left(), r.get_top(), r.get_right(), r.get_bottom())).unwrap_or((0, 0, 0, 0));
+    Node {
+        name: e.get_cached_name().unwrap_or_default(),
+        control_type: e.get_cached_control_type().map(|c| format!("{c:?}")).unwrap_or_default(),
+        automation_id: e.get_cached_automation_id().unwrap_or_default(),
+        class_name: e.get_cached_classname().unwrap_or_default(),
+        x: l,
+        y: t,
+        width: r - l,
+        height: b - t,
+        enabled: e.is_cached_enabled().unwrap_or(false),
+        depth,
     }
 }
 
@@ -113,20 +148,21 @@ fn matches(n: &Node, s: &Selector) -> bool {
 /// Breadth-first walk of the control view under a window, bounded by depth and node count.
 fn walk(auto: &UIAutomation, root: &UIElement, max_depth: usize, max_nodes: usize, mut visit: impl FnMut(&UIElement, &Node) -> bool) -> Result<usize> {
     let walker: UITreeWalker = auto.get_control_view_walker().map_err(|e| anyhow!("{e}"))?;
+    let cache = node_cache(auto)?;
     let mut q: VecDeque<(UIElement, usize)> = VecDeque::new();
     q.push_back((root.clone(), 0));
     let mut seen = 0usize;
     while let Some((e, depth)) = q.pop_front() {
-        let n = node(&e, depth);
+        let n = if depth == 0 { node(&e, 0) } else { cached_node(&e, depth) };
         seen += 1;
         if !visit(&e, &n) || seen >= max_nodes {
             break;
         }
         if depth < max_depth {
-            if let Ok(mut c) = walker.get_first_child(&e) {
+            if let Ok(mut c) = walker.get_first_child_build_cache(&e, &cache) {
                 loop {
                     q.push_back((c.clone(), depth + 1));
-                    match walker.get_next_sibling(&c) {
+                    match walker.get_next_sibling_build_cache(&c, &cache) {
                         Ok(n) => c = n,
                         Err(_) => break,
                     }
@@ -158,7 +194,96 @@ pub fn tree(desktop: &str, hwnd: i64, max_depth: usize, max_nodes: usize, intera
     })
 }
 
+fn control_type_id(name: &str) -> Option<i32> {
+    let want = name.trim().to_lowercase();
+    let want = want.strip_suffix("control").unwrap_or(&want);
+    (50000..=50040).find(|id| ControlType::try_from(*id).map(|c| format!("{c:?}").to_lowercase() == want).unwrap_or(false))
+}
+
+/// The selector as a UI Automation condition over the control view, so the app's own process
+/// does the search.
+fn condition_of(auto: &UIAutomation, sel: &Selector) -> Result<UICondition> {
+    let err = |e| anyhow!("{e}");
+    let mut c = auto.get_control_view_condition().map_err(err)?;
+    let mut and = |p: UIProperty, v: Variant, f: Option<PropertyConditionFlags>| -> Result<()> {
+        let one = auto.create_property_condition(p, v, f).map_err(err)?;
+        c = auto.create_and_condition(c.clone(), one).map_err(err)?;
+        Ok(())
+    };
+    if let Some(v) = &sel.automation_id {
+        and(UIProperty::AutomationId, v.as_str().into(), None)?;
+    }
+    if let Some(v) = &sel.name {
+        and(UIProperty::Name, v.as_str().into(), Some(PropertyConditionFlags::IgnoreCase))?;
+    }
+    if let Some(v) = &sel.name_contains {
+        and(UIProperty::Name, v.as_str().into(), Some(PropertyConditionFlags::All))?;
+    }
+    if let Some(v) = &sel.class_name {
+        and(UIProperty::ClassName, v.as_str().into(), Some(PropertyConditionFlags::IgnoreCase))?;
+    }
+    if let Some(v) = &sel.control_type {
+        let id = control_type_id(v).ok_or_else(|| anyhow!("unknown control type {v:?}"))?;
+        and(UIProperty::ControlType, id.into(), None)?;
+    }
+    Ok(c)
+}
+
+/// How many control-view steps e is below root; None when root is not above it.
+fn depth_of(auto: &UIAutomation, walker: &UITreeWalker, root: &UIElement, e: &UIElement) -> Option<usize> {
+    let mut at = e.clone();
+    for d in 0..64 {
+        if auto.compare_elements(&at, root).unwrap_or(false) {
+            return Some(d);
+        }
+        at = walker.get_parent(&at).ok()?;
+    }
+    None
+}
+
+/// Every match in the window with one call into the app, shallowest first: the order the
+/// breadth-first walk gives.
+fn search(auto: &UIAutomation, root: &UIElement, sel: &Selector, max_depth: usize) -> Result<Vec<(UIElement, Node)>> {
+    let cond = condition_of(auto, sel)?;
+    let cache = node_cache(auto)?;
+    let all = root.find_all_build_cache(TreeScope::Subtree, &cond, &cache).map_err(|e| anyhow!("{e}"))?;
+    let mut out: Vec<(UIElement, Node)> = all
+        .into_iter()
+        .map(|e| {
+            let n = cached_node(&e, 0);
+            (e, n)
+        })
+        .filter(|(_, n)| matches(n, sel))
+        .collect();
+    if out.len() <= MAX_DEPTH_SORT {
+        let walker = auto.get_control_view_walker().map_err(|e| anyhow!("{e}"))?;
+        out.retain_mut(|(e, n)| match depth_of(auto, &walker, root, e) {
+            Some(d) => {
+                n.depth = d;
+                d <= max_depth
+            }
+            None => true,
+        });
+        out.sort_by_key(|(_, n)| n.depth);
+    }
+    Ok(out)
+}
+
 fn find_in(auto: &UIAutomation, root: &UIElement, sel: &Selector, max_depth: usize, max_nodes: usize) -> Result<Vec<(UIElement, Node)>> {
+    if let Some(t) = sel.control_type.as_deref().filter(|t| control_type_id(t).is_none()) {
+        bail!("unknown control type {t:?}; use a UI Automation name such as Button, Edit, TabItem or ListItem");
+    }
+    if !sel.is_empty() {
+        // An empty answer is an answer: walking the tree again would only take longer.
+        if let Ok(found) = search(auto, root, sel, max_depth) {
+            return Ok(found);
+        }
+    }
+    walk_find(auto, root, sel, max_depth, max_nodes)
+}
+
+/// The search done from here, one element at a time: for providers that refuse FindAll.
+fn walk_find(auto: &UIAutomation, root: &UIElement, sel: &Selector, max_depth: usize, max_nodes: usize) -> Result<Vec<(UIElement, Node)>> {
     let mut found = vec![];
     let want = sel.index.unwrap_or(0) + 1;
     walk(auto, root, max_depth, max_nodes, |e, n| {
@@ -174,7 +299,8 @@ pub fn find(desktop: &str, hwnd: i64, sel: Selector, max_depth: usize, max_nodes
     on_desktop(desktop, move |auto| {
         let root = root_of(auto, hwnd)?;
         let found = find_in(auto, &root, &sel, max_depth, max_nodes)?;
-        Ok(json!({"matches": found.iter().map(|(_, n)| n.clone()).collect::<Vec<_>>()}))
+        let shown = sel.index.unwrap_or(0).saturating_add(1).max(25);
+        Ok(json!({"matches": found.iter().take(shown).map(|(_, n)| n.clone()).collect::<Vec<_>>(), "total": found.len()}))
     })
 }
 
@@ -276,4 +402,116 @@ pub fn selection_text(desktop: &str, control: i64) -> Result<String> {
         }
         Ok(out)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, DispatchMessageW, GetMessageW, PostMessageW, PostQuitMessage, TranslateMessage, MSG, WM_APP, WS_CHILD, WS_OVERLAPPEDWINDOW, WS_VISIBLE};
+
+    const GROUPS: i32 = 12;
+    const PER_GROUP: i32 = 30;
+
+    /// A window of nested classic controls on its own thread, so every UIA call has to be
+    /// answered by another thread's message loop, as with a real app.
+    struct Win(i64, Option<std::thread::JoinHandle<()>>);
+
+    impl Win {
+        fn open() -> Win {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let t = std::thread::spawn(move || unsafe {
+                let w = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
+                let child = |class: &str, text: &str, x: i32, y: i32, id: usize, parent| CreateWindowExW(0, w(class).as_ptr(), w(text).as_ptr(), WS_CHILD | WS_VISIBLE, x, y, 60, 18, parent, id as _, std::ptr::null_mut(), std::ptr::null());
+                let top = CreateWindowExW(0, w("Static").as_ptr(), w("uia search test").as_ptr(), WS_OVERLAPPEDWINDOW | WS_VISIBLE, 0, 0, 900, 700, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null());
+                for g in 0..GROUPS {
+                    let pane = CreateWindowExW(0, w("Static").as_ptr(), w(&format!("pane {g}")).as_ptr(), WS_CHILD | WS_VISIBLE, g * 70, 20, 68, 650, top, (9000 + g) as _, std::ptr::null_mut(), std::ptr::null());
+                    for i in 0..PER_GROUP {
+                        child("Button", &format!("Button {g}-{i}"), 0, i * 20, (1000 + g * 100 + i) as usize, pane);
+                    }
+                    child("Button", "Shared", 0, 620, 500, pane);
+                }
+                // Same name, one level up, created last: the shallowest match must come first.
+                child("Button", "Shared", 0, 0, 501, top);
+                tx.send(top as isize as i64).unwrap();
+                let mut m: MSG = std::mem::zeroed();
+                while GetMessageW(&mut m, std::ptr::null_mut(), 0, 0) > 0 {
+                    if m.message == WM_APP {
+                        DestroyWindow(top);
+                        PostQuitMessage(0);
+                        continue;
+                    }
+                    TranslateMessage(&m);
+                    DispatchMessageW(&m);
+                }
+            });
+            Win(rx.recv().unwrap(), Some(t))
+        }
+    }
+
+    impl Drop for Win {
+        fn drop(&mut self) {
+            unsafe { PostMessageW(self.0 as isize as _, WM_APP, 0, 0) };
+            let _ = self.1.take().unwrap().join();
+        }
+    }
+
+    /// Wine 9 has neither string property conditions nor a tree walker.
+    fn on_wine() -> bool {
+        use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+        unsafe { GetProcAddress(GetModuleHandleA(c"ntdll.dll".as_ptr().cast()), c"wine_get_version".as_ptr().cast()).is_some() }
+    }
+
+    fn sel(name: Option<&str>, contains: Option<&str>, id: Option<&str>, kind: Option<&str>) -> Selector {
+        Selector { name: name.map(Into::into), name_contains: contains.map(Into::into), automation_id: id.map(Into::into), control_type: kind.map(Into::into), ..Default::default() }
+    }
+
+    #[test]
+    fn control_type_names() {
+        assert_eq!(control_type_id("Button"), Some(50000));
+        assert_eq!(control_type_id("tabitem"), Some(50019));
+        assert_eq!(control_type_id("ButtonControl"), Some(50000));
+        assert_eq!(control_type_id("nonsense"), None);
+    }
+
+    #[test]
+    fn search_agrees_with_the_walk() {
+        if on_wine() {
+            println!("skipped: Wine's UI Automation cannot search or walk");
+            return;
+        }
+        let win = Win::open();
+        let h = win.0;
+        std::thread::spawn(move || {
+            unsafe {
+                let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
+            }
+            let auto = UIAutomation::new_direct().unwrap();
+            tune(&auto);
+            let root = root_of(&auto, h).unwrap();
+            let key = |v: &[(UIElement, Node)]| v.iter().map(|(_, n)| (n.name.clone(), n.automation_id.clone(), n.control_type.clone(), n.depth)).collect::<Vec<_>>();
+            let cases = [
+                ("last button", sel(Some("button 11-29"), None, None, None), 1),
+                ("by contains and type", sel(None, Some("UTTON 3-1"), None, Some("button")), 11),
+                ("shared, two depths", sel(Some("Shared"), None, None, Some("Button")), GROUPS as usize + 1),
+                ("nothing", sel(Some("not here"), None, None, None), 0),
+            ];
+            for (what, s, count) in cases {
+                let t = Instant::now();
+                let fast = search(&auto, &root, &s, 30).unwrap();
+                let fast_ms = t.elapsed().as_secs_f64() * 1000.0;
+                let t = Instant::now();
+                let slow = walk_find(&auto, &root, &s, 30, 6000).unwrap();
+                let slow_ms = t.elapsed().as_secs_f64() * 1000.0;
+                println!("{what}: {} matches, search {fast_ms:.1} ms, walk {slow_ms:.1} ms", fast.len());
+                assert_eq!(fast.len(), count, "{what}");
+                assert_eq!(key(&fast), key(&slow), "{what}");
+            }
+            let shared = search(&auto, &root, &sel(Some("Shared"), None, None, None), 30).unwrap();
+            assert!(shared[0].1.depth < shared[1].1.depth, "the shallowest match comes first");
+            assert_eq!(search(&auto, &root, &sel(Some("Shared"), None, None, None), shared[0].1.depth).unwrap().len(), 1, "max_depth limits the search");
+        })
+        .join()
+        .unwrap();
+    }
 }

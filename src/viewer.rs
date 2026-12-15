@@ -190,7 +190,8 @@ pub fn run(id: &str) -> Result<()> {
         wc.hbrBackground = GetStockObject(BLACK_BRUSH) as HBRUSH;
         RegisterClassW(&wc);
         let title = win::wide(&format!("Agent workspace: {id}"));
-        let h = CreateWindowExW(WS_EX_TOPMOST, cls.as_ptr(), title.as_ptr(), WS_OVERLAPPEDWINDOW | WS_VISIBLE, CW_USEDEFAULT, CW_USEDEFAULT, 640, 400, null_mut(), null_mut(), inst, null());
+        let px = |v: i32| v * windows_sys::Win32::UI::HiDpi::GetDpiForSystem() as i32 / 96;
+        let h = CreateWindowExW(WS_EX_TOPMOST, cls.as_ptr(), title.as_ptr(), WS_OVERLAPPEDWINDOW | WS_VISIBLE, CW_USEDEFAULT, CW_USEDEFAULT, px(640), px(400), null_mut(), null_mut(), inst, null());
         if h.is_null() {
             bail!("could not create the viewer window");
         }

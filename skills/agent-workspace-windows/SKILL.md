@@ -22,7 +22,7 @@ Pick the fastest route per control:
 - **Classic Win32 controls** (a few ms): `click` at coordinates, `type`, `ui_invoke` / `ui_set_value` on buttons and edit boxes (sent as window messages).
 - **UI Automation reads** (20-60 ms): `workspace_ui_tree`, `ui_find`, `ui_read` to locate and check controls.
 - **UI Automation actions on WPF** (about 2 s each, a Windows limit on hidden desktops): `ui_invoke`, `ui_set_value`. Use them when no key route exists.
-- WPF ignores posted mouse clicks. Do not click WPF controls by coordinates.
+- A single left `click` in a WPF window presses the control under the point (0.3.2 and later). In large windows such as Revit this is the fast way: take the position from the screenshot, divided by its `scale`. Finding a control by name there takes about half a minute the first time and is quick when repeated. Right clicks, double clicks and drags do not reach WPF.
 
 Never put deleting, overwriting files, or anything the user must approve into a batch.
 

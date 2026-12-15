@@ -39,6 +39,8 @@ A hidden Windows desktop that an AI agent controls over MCP. Apps run there, nev
 | `workspace_read_app_log`, manifest, artifacts, env, ipc_info | 0-16 ms |
 | UI Automation reads (tree, find, read) | 20-60 ms |
 | UI Automation actions (Invoke, SetValue, SetFocus) on WPF | ~2000 ms |
+| Revit LT 2027 (hidden, 388 controls): click a ribbon tab or button by position | 2.5-2.8 s (finding it: 0.3 s) |
+| Revit LT 2027: press a ribbon tab by name, first time / again | ~34 s / ~2.5 s |
 | Full workspace screenshot 1280x800 | ~40 ms |
 | 9-step batch on a Win32 dialog | ~0.5 s |
 
@@ -47,8 +49,9 @@ The 2 s on UI Automation actions is Windows' own behaviour on a desktop that is 
 ## Limits
 
 - Needs the user's logged-in session (Claude Desktop runs MCP servers there). An ssh or service session has no desktop to create workspaces in.
+- Revit's drawing area comes out blank in screenshots of a hidden desktop. Clicks and keys do reach it (a wall was drawn and selected); check the result in Properties, a schedule or an export.
 - WPF apps draw nothing on a hidden desktop unless launched with `software_render=true` (turns WPF software rendering on for the user just around the launch).
-- WPF ignores posted mouse clicks (it reads the real cursor); use keys or `workspace_ui_invoke`.
+- WPF ignores posted mouse messages (it reads the real cursor). A single left click in a WPF window therefore presses the control under the point through UI Automation; right clicks, double clicks and drags do not reach WPF.
 - Microsoft Store apps open on the user's desktop; launch classic programs only (refused by path).
 - The clipboard is shared with the user (window station wide), so the agent has a private workspace clipboard instead and pastes by inserting text. Copy/cut/paste key chords are handled with that private clipboard; an app's own Copy or Paste menu item still uses the shared one. The `keys` step sends plain keys only (no chords).
 - The workspace has no foreground window: Windows keeps activation per thread on a desktop nobody looks at, so `workspace_active_window` reports the window that holds it (or the top one) and its focused control.
@@ -82,7 +85,7 @@ The 2 s on UI Automation actions is Windows' own behaviour on a desktop that is 
 
 ## Build
 
-Version 0.3.1. Cross-compiled from Linux: `cargo build --release --target x86_64-pc-windows-gnu` (needs `mingw-w64`); unit tests run under Wine (`cargo test --target x86_64-pc-windows-gnu --no-run`, then run the test exe with `wine64`). CI builds on `windows-latest` with clippy `-D warnings` and `cargo test`; a `v*` tag builds the release exe and attaches it with a `.sha256` and the skill folder as a zip.
+Version 0.3.2. Cross-compiled from Linux: `cargo build --release --target x86_64-pc-windows-gnu` (needs `mingw-w64`); unit tests run under Wine (`cargo test --target x86_64-pc-windows-gnu --no-run`, then run the test exe with `wine64`). CI builds on `windows-latest` with clippy `-D warnings` and `cargo test`; a `v*` tag builds the release exe and attaches it with a `.sha256` and the skill folder as a zip.
 
 ## Use
 

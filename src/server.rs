@@ -98,7 +98,7 @@ pub fn doctor() -> Value {
         "notes": [
             "Run this server inside the user's logged-in session (Claude Desktop does); a service or ssh session has no desktop to create workspaces in.",
             "WPF apps draw nothing on a hidden desktop unless launched with software_render=true.",
-            "WPF controls ignore posted mouse clicks: use workspace_ui_invoke / ui_set_value for them.",
+            "WPF controls ignore posted mouse input: a left click presses the control under the point instead; right clicks, double clicks and drags do not reach them.",
             "Microsoft Store apps (calc, new Notepad, Photos) open on the user's desktop; launch classic programs only."
         ]
     })
@@ -1135,7 +1135,7 @@ impl Server {
         }
     }
 
-    #[tool(name = "workspace_click", description = "Click at a point of the workspace (or of a window, when one is given). Classic Win32 controls and canvases take these clicks; WPF controls ignore them, so use workspace_ui_invoke for WPF buttons and ribbon items.", annotations(destructive_hint = false, open_world_hint = false))]
+    #[tool(name = "workspace_click", description = "Click at a point of the workspace (or of a window, when one is given). Works on classic controls, canvases and WPF: in a WPF window (Revit's ribbon) it presses the control under the point, which is much faster there than finding it by name with workspace_ui_invoke.", annotations(destructive_hint = false, open_world_hint = false))]
     fn workspace_click(&self, Parameters(p): Parameters<ClickParams>) -> CallToolResult {
         let id = id_of(&p.id);
         self.step(&id, json!({"action": "click", "x": p.x, "y": p.y, "button": p.button, "double": p.double, "window": wm_json(&p.window)}))
@@ -1789,7 +1789,7 @@ impl Server {
 
     // ------------------------------------------------------------ per-window input and pointer
 
-    #[tool(name = "workspace_click_window", description = "Click at a point relative to a workspace window's top-left corner (window_id, or title/class/pid/app filters; timeout_ms waits for it). button 1 left, 2 middle, 3 right; count 2 double-clicks. WPF controls ignore posted clicks: use workspace_ui_invoke there.", annotations(destructive_hint = false, open_world_hint = false))]
+    #[tool(name = "workspace_click_window", description = "Click at a point relative to a workspace window's top-left corner (window_id, or title/class/pid/app filters; timeout_ms waits for it). button 1 left, 2 middle, 3 right; count 2 double-clicks. In a WPF window a single left click presses the control under the point.", annotations(destructive_hint = false, open_world_hint = false))]
     fn workspace_click_window(&self, Parameters(p): Parameters<ClickWindowParams>) -> CallToolResult {
         self.step(&id_of(&p.id), json!({"action": "click", "x": p.x, "y": p.y, "button": p.button.unwrap_or(1), "count": p.count.unwrap_or(1), "window": wm_json(&p.window), "timeout_ms": p.timeout_ms}))
     }
@@ -2127,7 +2127,7 @@ fn action_catalog() -> Value {
 
 #[tool_handler(
     name = "agent-workspace-windows",
-    instructions = "First, in every conversation: call guide_list and read (guide_read) the guide that fits the user's request; follow it, it was written for this user and computer (a guide's references/x.md files are read with guide_read name+file). Hidden Windows desktop for the agent: apps run there, never on the user's screen, and the user's mouse and keyboard stay theirs. Start with workspace_doctor and recipe_list. workspace_start (acknowledge_hidden_workspace=true), workspace_launch_app (software_render=true for WPF apps such as Revit), then work in rounds: workspace_observe once, plan several steps, run them with workspace_batch, look at the one screenshot it returns. Classic controls take workspace_click/key/type; WPF and ribbon controls need workspace_ui_invoke/ui_set_value (find them with workspace_ui_tree). Web pages: workspace_open_browser, then workspace_browser_snapshot/navigate/click/type/screenshot (DevTools; works without the window painting). Text goes in with workspace_paste_text; the Windows clipboard is the user's, so never send Ctrl+C/Ctrl+V; the workspace has its own clipboard (workspace_set_clipboard/get_clipboard). Console commands: workspace_run_app; interactive CLI/TUI programs: workspace_run_in_terminal, then workspace_terminal_read/terminal_input (text, no screenshots); app output: workspace_read_app_log. Typed text is logged only as its size unless a batch has recordable=true. workspace_guardrails lists the rules. mcp_agent_context orients in one call; profile_list and workspace_open_profile start saved setups. After a job that worked and may be asked for again, save it with recipe_save (from_events_since from the batch result) using {{params}}; next time use recipe_run. Repair a recipe that failed. Not a sandbox: apps act as the user. Respect mcp_control_state: when the user pauses, stop acting."
+    instructions = "First, in every conversation: call guide_list and read (guide_read) the guide that fits the user's request; follow it, it was written for this user and computer (a guide's references/x.md files are read with guide_read name+file). Hidden Windows desktop for the agent: apps run there, never on the user's screen, and the user's mouse and keyboard stay theirs. Start with workspace_doctor and recipe_list. workspace_start (acknowledge_hidden_workspace=true), workspace_launch_app (software_render=true for WPF apps such as Revit), then work in rounds: workspace_observe once, plan several steps, run them with workspace_batch, look at the one screenshot it returns. workspace_click works on what the screenshot shows (divide image coordinates by its scale), ribbons included; classic controls also take key/type. In large WPF windows such as Revit click by position: finding a control by name (workspace_ui_invoke, ui_find, ui_tree) can take half a minute the first time. Web pages: workspace_open_browser, then workspace_browser_snapshot/navigate/click/type/screenshot (DevTools; works without the window painting). Text goes in with workspace_paste_text; the Windows clipboard is the user's, so never send Ctrl+C/Ctrl+V; the workspace has its own clipboard (workspace_set_clipboard/get_clipboard). Console commands: workspace_run_app; interactive CLI/TUI programs: workspace_run_in_terminal, then workspace_terminal_read/terminal_input (text, no screenshots); app output: workspace_read_app_log. Typed text is logged only as its size unless a batch has recordable=true. workspace_guardrails lists the rules. mcp_agent_context orients in one call; profile_list and workspace_open_profile start saved setups. After a job that worked and may be asked for again, save it with recipe_save (from_events_since from the batch result) using {{params}}; next time use recipe_run. Repair a recipe that failed. Not a sandbox: apps act as the user. Respect mcp_control_state: when the user pauses, stop acting."
 )]
 impl ServerHandler for Server {}
 

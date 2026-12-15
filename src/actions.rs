@@ -257,6 +257,15 @@ pub fn run(id: &str, step: &Value, ctx: &mut Ctx, perms: &Permissions) -> Result
                     _ => win::Button::Left,
                 };
                 let count = if action == "double_click" || b(step, "double").unwrap_or(false) { 2 } else { i(step, "count").unwrap_or(1).clamp(1, 3) as u32 };
+                if matches!(button, win::Button::Left) && count == 1 {
+                    if let Some(top) = win::top_window_at(&d, x, y) {
+                        if win::class(win::deepest_child_at(top, x, y)).starts_with("HwndWrapper[") {
+                            let h = top as isize as i64;
+                            ctx.last_window = Some(h);
+                            return uia::click_at(&m.desktop, h, x, y).map_err(|e| anyhow!("{e}; this is a WPF window, which takes no posted clicks"));
+                        }
+                    }
+                }
                 let t = win::post_click(&d, x, y, button, count)?;
                 if let Some(top) = win::top_window_at(&d, x, y) {
                     ctx.last_window = Some(top as isize as i64);

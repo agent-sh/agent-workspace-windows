@@ -146,7 +146,7 @@ pub fn close(id: Option<&str>, all: bool, dry_run: bool) -> anyhow::Result<serde
 /// The workspace as it looks now, with the last picture of Revit's drawing in its place.
 fn capture(id: &str, drawing: &mut look::Drawing) -> Result<Frame> {
     let (_, d) = ws::open(id)?;
-    let revit = win::list_windows(&d, false).into_iter().find(|w| look::is_revit(w) && !w.minimized);
+    let revit = win::list_windows(&d, false).into_iter().filter(|w| look::is_revit(w) && !w.minimized).find(|w| drawing.fill(id, w).is_some());
     let fill = revit.and_then(|w| drawing.fill(id, &w));
     let (img, _, _) = ws::composite_with(id, None, fill)?;
     let (w, h) = (img.width() as i32, img.height() as i32);
@@ -177,6 +177,8 @@ fn watch(id: String, h: isize) {
         };
         // While the user's pause holds, the last window stays: it is where they lift it.
         if stopped && (mode() == "active" || others_live(&id)) {
+            // Off the list first, so a quick restart opens a new window instead of finding this one.
+            let _ = std::fs::remove_file(registry_row(&id, std::process::id()));
             unsafe { PostMessageW(h, WM_CLOSE, 0, 0) };
             return;
         }

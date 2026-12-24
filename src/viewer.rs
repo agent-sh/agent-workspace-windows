@@ -75,23 +75,24 @@ fn words() -> &'static Words {
 /// Open the viewer of a workspace, or find the one that is already open.
 pub fn spawn(id: &str) -> Result<u32> {
     ws::load(id)?;
-    if let Some(pid) = registry(Some(id)).into_iter().find(|(_, v)| v["running"] == true).and_then(|(_, v)| v["pid"].as_u64()) {
-        return Ok(pid as u32);
+    for (row, v) in registry(Some(id)) {
+        if v["running"] == true {
+            return Ok(v["pid"].as_u64().unwrap_or(0) as u32);
+        }
+        let _ = std::fs::remove_file(row);
     }
-    let exe = std::env::current_exe()?;
-    use std::os::windows::process::CommandExt;
-    let child = std::process::Command::new(&exe)
-        .arg("viewer")
-        .arg(id)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .creation_flags(0x0000_0008) // DETACHED_PROCESS
-        .spawn()?;
-    let row = registry_row(id, child.id());
+    let exe = std::env::current_exe()?.display().to_string();
+    let pid = win::start_detached(&format!("\"{exe}\" viewer {id}"))?;
     let _ = std::fs::create_dir_all(ws::root().join("viewers"));
-    let _ = std::fs::write(row, serde_json::json!({"id": id, "pid": child.id(), "exe": exe.display().to_string(), "started": ws::now()}).to_string());
-    Ok(child.id())
+    let _ = std::fs::write(registry_row(id, pid), serde_json::json!({"id": id, "pid": pid, "exe": exe, "started": ws::now()}).to_string());
+    Ok(pid)
+}
+
+/// The viewer of this workspace ended without the user closing it (a shutdown, an update): a
+/// viewer that closes removes its own row.
+pub fn was_lost(id: &str) -> bool {
+    let rows = registry(Some(id));
+    !rows.is_empty() && rows.iter().all(|(_, v)| v["running"] != true)
 }
 
 fn registry_row(id: &str, pid: u32) -> std::path::PathBuf {
@@ -161,8 +162,21 @@ fn capture(id: &str, drawing: &mut look::Drawing) -> Result<Frame> {
 fn watch(id: String, h: isize) {
     let h = h as HWND;
     let mut drawing = look::Drawing::default();
+    let mut unread = 0;
     while unsafe { IsWindow(h) } != 0 {
-        if ws::load(&id).map(|m| m.stopped).unwrap_or(true) {
+        // One failed read is not the end: another process may be writing the file just now.
+        let stopped = match ws::load(&id) {
+            Ok(m) => {
+                unread = 0;
+                m.stopped
+            }
+            Err(_) => {
+                unread += 1;
+                unread > 5
+            }
+        };
+        // While the user's pause holds, the last window stays: it is where they lift it.
+        if stopped && (mode() == "active" || others_live(&id)) {
             unsafe { PostMessageW(h, WM_CLOSE, 0, 0) };
             return;
         }
@@ -176,6 +190,10 @@ fn watch(id: String, h: isize) {
         // Stay a small load next to the work itself.
         std::thread::sleep((t0.elapsed() * 4).clamp(Duration::from_millis(800), Duration::from_secs(5)));
     }
+}
+
+fn others_live(id: &str) -> bool {
+    ws::list().iter().any(|w| w["live"] == true && w["id"] != id)
 }
 
 fn mode() -> String {
@@ -221,11 +239,14 @@ fn toggle_pause(to_paused: bool) {
 
 fn ask_stop(h: HWND) {
     let w = words();
-    let (t, c) = (win::wide(w.confirm), win::wide(w.title));
+    let (t, c) = (win::wide(w.confirm), win::wide(&title()));
     let style = MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2 | if w.rtl { MB_RTLREADING | MB_RIGHT } else { 0 };
     if unsafe { MessageBoxW(h, t.as_ptr(), c.as_ptr(), style) } == IDOK {
         let id = ID.lock().unwrap().clone();
-        let _ = ws::stop(&id, false);
+        let _ = ws::stop_as(&id, false, true);
+        if !others_live(&id) {
+            toggle_pause(false); // nothing left to hold; the stop itself keeps the agent out
+        }
     }
 }
 
@@ -293,6 +314,12 @@ fn place_file() -> std::path::PathBuf {
     ws::root().join("viewer-place.json")
 }
 
+/// The workspace is named only when it is not the usual one.
+fn title() -> String {
+    let id = ID.lock().unwrap().clone();
+    if id == ws::DEFAULT_ID { words().title.to_string() } else { format!("{} ({id})", words().title) }
+}
+
 /// Where the user last left the window, when that is still on a screen; else the lower corner
 /// of the main screen.
 fn place() -> (i32, i32, i32, i32) {
@@ -343,7 +370,11 @@ unsafe extern "system" fn proc_(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
             let m = &mut *(lp as *mut MINMAXINFO);
             m.ptMinTrackSize = POINT { x: px(h, 320), y: px(h, 230) };
         }
-        WM_EXITSIZEMOVE => {
+        WM_DPICHANGED => {
+            let r = &*(lp as *const RECT);
+            SetWindowPos(h, null_mut(), r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+        WM_EXITSIZEMOVE if IsZoomed(h) == 0 && IsIconic(h) == 0 => {
             let mut r: RECT = std::mem::zeroed();
             GetWindowRect(h, &mut r);
             let _ = std::fs::write(place_file(), serde_json::json!([r.left, r.top, r.right - r.left, r.bottom - r.top]).to_string());
@@ -383,8 +414,12 @@ pub fn run(id: &str) -> Result<()> {
         wc.hCursor = LoadCursorW(null_mut(), IDC_ARROW);
         RegisterClassW(&wc);
         let w = words();
-        let title = win::wide(w.title);
+        let title = win::wide(&title());
         let (x, y, cx, cy) = place();
+        // Several workspaces: a step aside for each, so no window hides another.
+        let me = std::process::id() as u64;
+        let step = registry(None).iter().filter(|(_, v)| v["running"] == true && v["pid"] != me).count() as i32 * 36 * windows_sys::Win32::UI::HiDpi::GetDpiForSystem() as i32 / 96;
+        let (x, y) = (x - step, y - step);
         let ex = WS_EX_TOPMOST | if w.rtl { WS_EX_RTLREADING } else { 0 };
         let h = CreateWindowExW(ex, cls.as_ptr(), title.as_ptr(), WS_OVERLAPPEDWINDOW, x, y, cx, cy, null_mut(), null_mut(), inst, null());
         if h.is_null() {

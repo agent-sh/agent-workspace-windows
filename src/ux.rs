@@ -115,9 +115,16 @@ pub fn task_plan(p: &TaskPlanParams, mode: &str) -> Value {
     let id = p.workspace_id.clone().unwrap_or_else(|| "default".into());
     let s = |tool: &str, args: Value, note: &str, approval: bool| json!({"tool": tool, "args": args, "note": note, "approval_point": approval});
     let mut steps = vec![s("mcp_agent_context", json!({"workspace_id": id}), "orient: control mode, live workspaces, apps, pages", false), s("recipe_list", json!({}), "a recipe whose use_when fits does the job in one recipe_run", false)];
+    // The viewer opens by itself; the plan says something about it only when the caller did.
+    let with_viewer = |mut args: Value| {
+        if let Some(v) = p.open_viewer {
+            args["open_viewer"] = json!(v);
+        }
+        args
+    };
     let start = match &p.profile_id {
-        Some(pid) => vec![s("profile_check", json!({"id": pid}), "preflight the saved profile", false), s("workspace_open_profile", json!({"id": id, "profile": pid, "dry_run": true}), "preview", false), s("workspace_open_profile", json!({"id": id, "profile": pid, "acknowledge_hidden_workspace": true, "open_viewer": p.open_viewer.unwrap_or(false)}), "starts a hidden desktop that acts as the user", true)],
-        None => vec![s("workspace_start", json!({"id": id, "acknowledge_hidden_workspace": true, "open_viewer": p.open_viewer.unwrap_or(false)}), "starts a hidden desktop that acts as the user", true)],
+        Some(pid) => vec![s("profile_check", json!({"id": pid}), "preflight the saved profile", false), s("workspace_open_profile", json!({"id": id, "profile": pid, "dry_run": true}), "preview", false), s("workspace_open_profile", with_viewer(json!({"id": id, "profile": pid, "acknowledge_hidden_workspace": true})), "starts a hidden desktop that acts as the user", true)],
+        None => vec![s("workspace_start", with_viewer(json!({"id": id, "acknowledge_hidden_workspace": true})), "starts a hidden desktop that acts as the user", true)],
     };
     let mut stop_before: Vec<String> = vec![];
     match kind {

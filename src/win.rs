@@ -574,7 +574,57 @@ pub fn post_move(d: &Desktop, sx: i32, sy: i32) -> Result<()> {
     Ok(())
 }
 
-pub fn post_drag(d: &Desktop, from: (i32, i32), to: (i32, i32), steps: u32) -> Result<()> {
+/// The key state a thread's windows read with GetKeyState, changed for as long as this lives.
+/// Dropping it puts the old state back and detaches, also when the thread panics.
+struct KeyState {
+    me: u32,
+    tid: u32,
+    saved: [u8; 256],
+}
+
+impl KeyState {
+    fn hold(h: HWND, keys: &[u16]) -> Option<KeyState> {
+        let (_, tid) = window_pid(h);
+        unsafe {
+            let me = GetCurrentThreadId();
+            if AttachThreadInput(me, tid, 1) == 0 {
+                return None;
+            }
+            let mut k = KeyState { me, tid, saved: [0u8; 256] };
+            GetKeyboardState(k.saved.as_mut_ptr());
+            let mut st = k.saved;
+            for &v in keys {
+                st[v as usize] |= 0x80;
+            }
+            SetKeyboardState(st.as_ptr());
+            Some(k)
+        }
+    }
+}
+
+impl Drop for KeyState {
+    fn drop(&mut self) {
+        unsafe {
+            SetKeyboardState(self.saved.as_ptr());
+            AttachThreadInput(self.me, self.tid, 0);
+        }
+    }
+}
+
+/// Give the app time to work through n posted messages: it answers a sent message only when it
+/// is back at its queue, where it also takes the next posted one. Ends early on a hung app.
+fn settle(h: HWND, n: u32) {
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(4);
+    for _ in 0..n {
+        if std::time::Instant::now() > until || unsafe { ask(h, WM_NULL, 0, 0) }.is_none() {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+}
+
+/// Drag with the left button. Returns the top window and the control that took it.
+pub fn post_drag(d: &Desktop, from: (i32, i32), to: (i32, i32), steps: u32) -> Result<(isize, isize)> {
     let top = top_window_at(d, from.0, from.1).ok_or_else(|| anyhow!("no window at {},{}", from.0, from.1))?;
     let target = target_at(top, from.0, from.1);
     let client = |sx: i32, sy: i32| {
@@ -582,39 +632,26 @@ pub fn post_drag(d: &Desktop, from: (i32, i32), to: (i32, i32), steps: u32) -> R
         unsafe { ScreenToClient(target, &mut p) };
         make_lparam(p.x, p.y)
     };
-    // Drawing apps ask GetKeyState whether the button is still down, so the shared key state says
-    // so for the length of the drag, and the moves arrive at a hand's pace instead of in one burst.
-    let (_, ttid) = window_pid(target);
-    let me = unsafe { GetCurrentThreadId() };
     let pause = |ms: u64| std::thread::sleep(std::time::Duration::from_millis(ms));
-    let mut saved = [0u8; 256];
-    unsafe {
-        PostMessageW(target, WM_MOUSEMOVE, 0, client(from.0, from.1));
-        let attached = AttachThreadInput(me, ttid, 1) != 0;
-        if attached {
-            GetKeyboardState(saved.as_mut_ptr());
-            let mut st = saved;
-            st[VK_LBUTTON as usize] |= 0x80;
-            SetKeyboardState(st.as_ptr());
-        }
-        PostMessageW(target, WM_LBUTTONDOWN, MK_LBUTTON as WPARAM, client(from.0, from.1));
-        pause(120);
-        let n = steps.max(1) as i32;
-        for i in 1..=n {
-            let x = from.0 + (to.0 - from.0) * i / n;
-            let y = from.1 + (to.1 - from.1) * i / n;
-            PostMessageW(target, WM_MOUSEMOVE, MK_LBUTTON as WPARAM, client(x, y));
-            pause(12);
-        }
-        pause(120);
-        PostMessageW(target, WM_LBUTTONUP, 0, client(to.0, to.1));
-        if attached {
-            pause(60);
-            SetKeyboardState(saved.as_ptr());
-            AttachThreadInput(me, ttid, 0);
-        }
+    let post = |msg: u32, held: u32, at: (i32, i32)| unsafe { PostMessageW(target, msg, held as WPARAM, client(at.0, at.1)) };
+    post(WM_MOUSEMOVE, 0, from);
+    settle(target, 3);
+    // Drawing apps ask GetKeyState whether the button is still down, so the shared key state says
+    // so while they handle the moves, which arrive at a hand's pace instead of in one burst.
+    let held = KeyState::hold(target, &[VK_LBUTTON]);
+    post(WM_LBUTTONDOWN, MK_LBUTTON, from);
+    pause(120);
+    let n = steps.clamp(1, 200) as i32;
+    for i in 1..=n {
+        post(WM_MOUSEMOVE, MK_LBUTTON, (from.0 + (to.0 - from.0) * i / n, from.1 + (to.1 - from.1) * i / n));
+        pause(12);
     }
-    Ok(())
+    pause(60);
+    settle(target, n as u32 + 2);
+    drop(held);
+    post(WM_LBUTTONUP, 0, to);
+    settle(target, 3);
+    Ok((top as isize, target as isize))
 }
 
 /// Wheel clicks at a point; positive scrolls up (or right when horizontal).
@@ -625,7 +662,7 @@ pub fn post_scroll(d: &Desktop, sx: i32, sy: i32, clicks: i32, horizontal: bool)
     // One message per notch, as a real wheel sends: web panels move one step per message however
     // large its delta is.
     let delta = (120 * clicks.signum()) as i16 as u16 as usize;
-    for _ in 0..clicks.unsigned_abs().min(300) {
+    for _ in 0..clicks.unsigned_abs() {
         unsafe { PostMessageW(target, msg, delta << 16, make_lparam(sx, sy)) };
         std::thread::sleep(std::time::Duration::from_millis(8));
     }
@@ -765,23 +802,18 @@ fn key_lparam(vk: u16, up: bool, alt: bool) -> LPARAM {
 /// visible to the target thread by attaching input queues and setting the shared key state.
 pub fn post_key(window: HWND, key: u16, mods: &[u16], repeat: u32) -> Result<HWND> {
     let target = focus_of(window);
-    let (_, ttid) = window_pid(target);
-    let me = unsafe { GetCurrentThreadId() };
     let alt = mods.contains(&VK_MENU);
-    let attached = !mods.is_empty() && unsafe { AttachThreadInput(me, ttid, 1) } != 0;
-    let mut saved = [0u8; 256];
-    unsafe {
-        if attached {
-            GetKeyboardState(saved.as_mut_ptr());
-            let mut st = saved;
-            for &m in mods {
-                st[m as usize] |= 0x80;
-                if m == VK_CONTROL { st[VK_LCONTROL as usize] |= 0x80; }
-                if m == VK_SHIFT { st[VK_LSHIFT as usize] |= 0x80; }
-                if m == VK_MENU { st[VK_LMENU as usize] |= 0x80; }
-            }
-            SetKeyboardState(st.as_ptr());
+    let mut down = mods.to_vec();
+    for &m in mods {
+        match m {
+            VK_CONTROL => down.push(VK_LCONTROL),
+            VK_SHIFT => down.push(VK_LSHIFT),
+            VK_MENU => down.push(VK_LMENU),
+            _ => {}
         }
+    }
+    let held = if mods.is_empty() { None } else { KeyState::hold(target, &down) };
+    unsafe {
         let (down_msg, up_msg) = if alt { (WM_SYSKEYDOWN, WM_SYSKEYUP) } else { (WM_KEYDOWN, WM_KEYUP) };
         for &m in mods {
             PostMessageW(target, down_msg, m as WPARAM, key_lparam(m, false, alt));
@@ -793,13 +825,12 @@ pub fn post_key(window: HWND, key: u16, mods: &[u16], repeat: u32) -> Result<HWN
         for &m in mods.iter().rev() {
             PostMessageW(target, up_msg, m as WPARAM, key_lparam(m, true, alt));
         }
-        if attached {
-            // long enough for a busy app to read the accelerator while the modifier is still down
-            std::thread::sleep(std::time::Duration::from_millis(220));
-            SetKeyboardState(saved.as_ptr());
-            AttachThreadInput(me, ttid, 0);
-        }
     }
+    if held.is_some() {
+        // long enough for a busy app to read the accelerator while the modifier is still down
+        std::thread::sleep(std::time::Duration::from_millis(220));
+    }
+    drop(held);
     Ok(target)
 }
 

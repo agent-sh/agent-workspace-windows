@@ -437,6 +437,9 @@ pub fn save(id: Option<&str>, dir: &std::path::Path, mut r: Recipe, from_events_
     if r.steps.iter().any(|s| s.get("action").and_then(|a| a.as_str()).map(|a| a.trim().is_empty()).unwrap_or(true)) {
         bail!("every step must be an object with an \"action\"");
     }
+    for w in r.steps.iter_mut().filter_map(|s| s.get_mut("window")).filter(|w| !w.is_null()) {
+        ws::plain_window(w)?;
+    }
     check_lasting_targets(&r.steps)?;
     let mut stripped = false;
     for s in r.steps.iter_mut() {

@@ -284,21 +284,19 @@ pub fn run(id: &str, step: &Value, ctx: &mut Ctx, perms: &Permissions) -> Result
             }
         }
         "drag" => {
-            let (m, d) = ws::open(id)?;
+            let (m, _d) = ws::open(id)?;
             let g = |k: &str, alt: &str| i(step, k).or_else(|| i(step, alt)).map(|v| v as i32).ok_or_else(|| anyhow!("drag needs {k}"));
             let (ox, oy) = window_origin(id, step, ctx)?;
             let (from, to) = ((g("x", "from_x")? + ox, g("y", "from_y")? + oy), (g("to_x", "to_x")? + ox, g("to_y", "to_y")? + oy));
-            let (wid, steps) = (id.to_string(), i(step, "steps").unwrap_or(12) as u32);
-            win::on_desktop(&m.desktop, move || ws::open(&wid).and_then(|(_, d)| win::post_drag(&d, from, to, steps)))??;
+            let (wid, steps) = (id.to_string(), i(step, "steps").unwrap_or(12).clamp(1, 200) as u32);
+            let (top, t) = win::on_desktop(&m.desktop, move || ws::open(&wid).and_then(|(_, d)| win::post_drag(&d, from, to, steps)))??;
             // as after a click: the keys that follow a box selection belong to the drawing
-            if let Some(top) = win::top_window_at(&d, from.0, from.1) {
-                let t = win::target_at(top, from.0, from.1);
-                ctx.last_window = Some(top as isize as i64);
-                ctx.last_control = Some(t as isize as i64);
-                if win::class(t).starts_with("AfxFrameOrView") {
-                    let raw = t as isize;
-                    win::on_desktop(&m.desktop, move || win::focus_control(raw as _))?;
-                }
+            // of the window that took the drag, unless it closed itself
+            let open = win::is_window(t as _);
+            ctx.last_window = win::is_window(top as _).then_some(top as i64);
+            ctx.last_control = open.then_some(t as i64);
+            if open && win::class(t as _).starts_with("AfxFrameOrView") {
+                win::on_desktop(&m.desktop, move || win::focus_control(t as _))?;
             }
             ws::set_pointer(id, to.0, to.1);
             json!({"dragged": [from, to]})
@@ -315,7 +313,7 @@ pub fn run(id: &str, step: &Value, ctx: &mut Ctx, perms: &Permissions) -> Result
                 Some("left") => (-amount, true),
                 Some("right") => (amount, true),
                 Some(other) => bail!("direction must be up, down, left or right, not {other:?}"),
-                None => (i(step, "clicks").unwrap_or(-3) as i32, false),
+                None => (i(step, "clicks").unwrap_or(-3).clamp(-300, 300) as i32, false),
             };
             win::post_scroll(&d, x, y, clicks, horizontal)?;
             ws::set_pointer(id, x, y);
@@ -350,9 +348,12 @@ pub fn run(id: &str, step: &Value, ctx: &mut Ctx, perms: &Permissions) -> Result
             let (_m, _d, mut w) = target(id, step, ctx)?;
             let seq = s(step, "keys").ok_or_else(|| anyhow!("keys needs \"keys\""))?;
             // After a click in a floating panel (Revit's Project Browser) the shortcut is still
-            // meant for the program itself.
-            if w.title.is_empty() && window_match(step).is_empty() {
-                if let Some(o) = win::list_windows(&_d, false).into_iter().find(|o| o.pid == w.pid && crate::look::is_revit(o)) {
+            // meant for the program itself. Not from a list, a menu or a field, and not while a
+            // dialog has the main window locked.
+            let panel = w.title.is_empty() && w.class.starts_with("HwndWrapper[") && !win::is_text_input(win::focus_of(win::hwnd(w.window_id)));
+            if panel && window_match(step).is_empty() && seq.chars().all(|c| c.is_ascii_alphabetic()) {
+                let main = win::list_windows(&_d, false).into_iter().find(|o| o.pid == w.pid && crate::look::is_revit(o));
+                if let Some(o) = main.filter(|o| win::enabled(win::hwnd(o.window_id))) {
                     w = o;
                 }
             }

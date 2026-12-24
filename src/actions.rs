@@ -15,6 +15,8 @@ pub struct Ctx {
     pub last_window: Option<i64>,
     /// Last control clicked, used as the keyboard target when nothing inside the window has focus.
     pub last_control: Option<i64>,
+    /// Program started last in this batch, until a step names a window: what wait_ready waits for.
+    pub launched: Option<u32>,
     pub shots: Vec<Shot>,
     /// The last step was a look: its picture already shows how things stand.
     pub looked: bool,
@@ -325,12 +327,7 @@ pub fn run(id: &str, step: &Value, ctx: &mut Ctx, perms: &Permissions) -> Result
         "key" => {
             let (_m, _d, w) = target(id, step, ctx)?;
             let raw = s(step, "key").ok_or_else(|| anyhow!("key needs \"key\""))?;
-            // A chord such as "ctrl+shift+s" (as on Linux) or a key with separate modifiers.
-            let (key, mut mods) = match raw.rsplit_once('+') {
-                Some((m, k)) if !k.is_empty() && raw.len() > 1 => (k, m.split('+').map(|x| win::vk(x).ok_or_else(|| anyhow!("unknown modifier {x:?}"))).collect::<Result<Vec<u16>>>()?),
-                _ => (raw, vec![]),
-            };
-            let code = win::vk(key).ok_or_else(|| anyhow!("unknown key {key:?}"))?;
+            let (key, code, mut mods) = chord(raw)?;
             mods.extend(modifiers(step)?);
             // Copy, cut and paste chords never reach the app: they would use the user's clipboard.
             if let Some(op) = clipboard_chord(key, &mods) {
@@ -347,15 +344,8 @@ pub fn run(id: &str, step: &Value, ctx: &mut Ctx, perms: &Permissions) -> Result
             // A run of plain keys, such as a Revit shortcut "VG" or "ZF".
             let (_m, _d, mut w) = target(id, step, ctx)?;
             let seq = s(step, "keys").ok_or_else(|| anyhow!("keys needs \"keys\""))?;
-            // After a click in a floating panel (Revit's Project Browser) the shortcut is still
-            // meant for the program itself. Not from a list, a menu or a field, and not while a
-            // dialog has the main window locked.
-            let panel = w.title.is_empty() && w.class.starts_with("HwndWrapper[") && !win::is_text_input(win::focus_of(win::hwnd(w.window_id)));
-            if panel && window_match(step).is_empty() && seq.chars().all(|c| c.is_ascii_alphabetic()) {
-                let main = win::list_windows(&_d, false).into_iter().find(|o| o.pid == w.pid && crate::look::is_revit(o));
-                if let Some(o) = main.filter(|o| win::enabled(win::hwnd(o.window_id))) {
-                    w = o;
-                }
+            if seq.chars().all(|c| c.is_ascii_alphabetic()) {
+                w = main_of_panel(step, &_d, w);
             }
             let mut tgt = keyboard_target(&_m, &w, ctx)?;
             let revit = crate::look::is_revit(&w);
@@ -367,17 +357,7 @@ pub fn run(id: &str, step: &Value, ctx: &mut Ctx, perms: &Permissions) -> Result
                 win::on_desktop(&_m.desktop, move || win::focus_control(raw as _))?;
                 tgt = raw as _;
             }
-            for c in seq.chars() {
-                let code = win::vk(&c.to_string()).ok_or_else(|| anyhow!("cannot press {c:?} as a key; use type"))?;
-                // Revit reads its shortcuts as characters and would miss them without a word
-                // where the key does not become this letter: send it the letter itself.
-                if !revit || win::key_types(win::focus_of(tgt), c) {
-                    win::post_key(tgt, code, &[], 1)?;
-                } else {
-                    win::post_chars(win::focus_of(tgt), &c.to_string());
-                }
-                std::thread::sleep(Duration::from_millis(30));
-            }
+            press_letters(tgt, seq, revit)?;
             ctx.last_window = Some(w.window_id);
             json!({"keys": seq, "window": w.title, "shortcut": shortcut})
         }
@@ -416,17 +396,43 @@ pub fn run(id: &str, step: &Value, ctx: &mut Ctx, perms: &Permissions) -> Result
             json!({"waited_ms": ms})
         }
         "wait_ready" => {
-            let (_m, _d, w) = target(id, step, ctx)?;
             let quiet = i(step, "quiet_ms").unwrap_or(400).clamp(100, 10_000) as u64;
             let timeout = i(step, "timeout_ms").unwrap_or(30_000).clamp(0, 600_000) as u64;
-            let ms = win::wait_ready(win::hwnd(w.window_id), quiet, timeout)?;
+            let named = window_match(step);
+            let (last, launched) = (ctx.last_window, ctx.launched);
+            let mut found: Option<win::WinInfo> = None;
+            // A program that is starting may have no window yet, or only one that closes again.
+            let ms = win::wait_ready(quiet, timeout, || {
+                let (m, d) = ws::open(id)?;
+                if !found.as_ref().is_some_and(|w| win::is_window(win::hwnd(w.window_id))) {
+                    let mut wm = named.clone();
+                    if wm.is_empty() {
+                        match last.filter(|w| win::is_window(win::hwnd(*w))) {
+                            Some(w) => wm.window_id = Some(w),
+                            None => wm.pid = launched,
+                        }
+                    }
+                    found = ws::find_windows(&m, &d, &wm).into_iter().next();
+                }
+                Ok(found.as_ref().map(|w| win::hwnd(w.window_id)))
+            })?;
+            let w = found.ok_or_else(|| anyhow!("no window"))?;
             ctx.last_window = Some(w.window_id);
-            json!({"ready_after_ms": ms, "window": w.title})
+            let mut out = json!({"ready_after_ms": ms, "window": w.title});
+            if !win::enabled(win::hwnd(w.window_id)) {
+                out["dialog_open"] = json!(true);
+            }
+            out
         }
         "command" => {
-            let (_m, _d, w) = target(id, step, ctx)?;
-            let what = s(step, "name").or_else(|| s(step, "id")).ok_or_else(|| anyhow!("command needs \"name\", for example \"Project Information\" or \"ID_EXPORT_PDF\""))?;
-            run_command(id, &w, what, ctx, perms)?
+            let (m, d, w) = target(id, step, ctx)?;
+            let w = main_of_panel(step, &d, w);
+            let (what, exact) = match (s(step, "id"), s(step, "name")) {
+                (Some(cmd), _) => (cmd, true),
+                (None, Some(name)) => (name, false),
+                _ => bail!("command needs \"name\", for example \"Project Information\", or \"id\", for example \"ID_EXPORT_PDF\""),
+            };
+            run_command(&m, &w, what, exact, ctx)?
         }
         "wait_window" => {
             let w = ws::wait_window(id, &window_match(step), i(step, "timeout_ms").unwrap_or(10_000) as u64)?;
@@ -479,6 +485,8 @@ pub fn run(id: &str, step: &Value, ctx: &mut Ctx, perms: &Permissions) -> Result
             let cmd = s(step, "command").ok_or_else(|| anyhow!("launch needs \"command\""))?;
             let args: Vec<String> = step.get("args").and_then(|a| a.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
             let app = ws::launch(id, cmd, &args, s(step, "cwd"), s(step, "name").map(String::from), b(step, "software_render").unwrap_or(false), perms, &env_of(step))?;
+            ctx.last_window = None;
+            ctx.launched = Some(app.pid);
             json!({"app": app})
         }
         "run_app" => {
@@ -549,19 +557,18 @@ pub fn run(id: &str, step: &Value, ctx: &mut Ctx, perms: &Permissions) -> Result
             let depth = i(step, "max_depth").unwrap_or(30) as usize;
             ctx.last_window = Some(w.window_id);
             // Finding a ribbon button by its id takes a minute or two in a large project. The
-            // same command by the user's own shortcut takes none.
-            if let ("ui_invoke", Some(cmd), true) = (action.as_str(), s(step, "automation_id").filter(|a| a.starts_with("ID_")), crate::look::is_revit(&w)) {
-                if crate::look::command(&w.title, cmd).is_ok_and(|c| c.id == cmd) {
-                    return run_command(id, &w, cmd, ctx, perms);
+            // same command by the user's own shortcut takes none. Shortcuts need a drawing view.
+            let cmd = s(step, "automation_id").filter(|a| action == "ui_invoke" && a.starts_with("ID_") && crate::look::is_revit(&w));
+            let known = cmd.map(|c| crate::look::command(&w.title, c, true));
+            if let (Some(c), Some(Ok(_))) = (cmd, &known) {
+                if !crate::look::canvases(win::hwnd(w.window_id)).is_empty() {
+                    return run_command(&m, &w, c, true, ctx);
                 }
             }
             match action.as_str() {
-                "ui_invoke" => uia::invoke(&m.desktop, w.window_id, selector(step), depth).map_err(|e| match s(step, "automation_id").filter(|a| a.starts_with("ID_") && crate::look::is_revit(&w)) {
-                    Some(cmd) => match crate::look::command(&w.title, cmd) {
-                        Err(hint) => anyhow!("{e}. {hint}"),
-                        Ok(_) => e,
-                    },
-                    None => e,
+                "ui_invoke" => uia::invoke(&m.desktop, w.window_id, selector(step), depth).map_err(|e| match known {
+                    Some(Err(hint)) => anyhow!("{e}. {hint}"),
+                    _ => e,
                 })?,
                 "ui_set_value" => uia::set_value(&m.desktop, w.window_id, selector(step), s(step, "value").unwrap_or("").to_string(), depth)?,
                 "ui_read" => uia::read(&m.desktop, w.window_id, selector(step), depth)?,
@@ -611,20 +618,72 @@ pub fn run(id: &str, step: &Value, ctx: &mut Ctx, perms: &Permissions) -> Result
     Ok(out)
 }
 
-/// Start a command of Revit by the shortcut the user's own keyboard settings give it.
-fn run_command(id: &str, w: &win::WinInfo, what: &str, ctx: &mut Ctx, perms: &Permissions) -> Result<Value> {
+/// A chord such as "ctrl+shift+s" as its key, key code and modifiers.
+fn chord(raw: &str) -> Result<(&str, u16, Vec<u16>)> {
+    let (key, mods) = match raw.rsplit_once('+') {
+        Some((m, k)) if !k.is_empty() && raw.len() > 1 => (k, m.split('+').map(|x| win::vk(x).ok_or_else(|| anyhow!("unknown modifier {x:?}"))).collect::<Result<Vec<u16>>>()?),
+        _ => (raw, vec![]),
+    };
+    Ok((key, win::vk(key).ok_or_else(|| anyhow!("unknown key {key:?}"))?, mods))
+}
+
+/// Press plain keys one after another.
+fn press_letters(tgt: windows_sys::Win32::Foundation::HWND, seq: &str, revit: bool) -> Result<()> {
+    for c in seq.chars() {
+        let code = win::vk(&c.to_string()).ok_or_else(|| anyhow!("cannot press {c:?} as a key; use type"))?;
+        // Revit reads its shortcuts as characters and would miss them without a word
+        // where the key does not become this letter: send it the letter itself.
+        if !revit || win::key_types(win::focus_of(tgt), c) {
+            win::post_key(tgt, code, &[], 1)?;
+        } else {
+            win::post_chars(win::focus_of(tgt), &c.to_string());
+        }
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    Ok(())
+}
+
+/// After a click in a floating panel (Revit's Project Browser) a shortcut is still meant for the
+/// program itself. Not from a list, a menu or a field, and not while a dialog has the main
+/// window locked.
+fn main_of_panel(step: &Value, d: &win::Desktop, w: win::WinInfo) -> win::WinInfo {
+    let panel = w.title.is_empty() && w.class.starts_with("HwndWrapper[") && !win::is_text_input(win::focus_of(win::hwnd(w.window_id)));
+    if !panel || !window_match(step).is_empty() {
+        return w;
+    }
+    let main = win::list_windows(d, false).into_iter().find(|o| o.pid == w.pid && crate::look::is_revit(o));
+    main.filter(|o| win::enabled(win::hwnd(o.window_id))).unwrap_or(w)
+}
+
+/// Start a command of Revit by the shortcut the user's own keyboard settings give it. The keys
+/// go to the drawing: anywhere else they could end up as text in a field.
+fn run_command(m: &ws::Manifest, w: &win::WinInfo, what: &str, exact: bool, ctx: &mut Ctx) -> Result<Value> {
     if !crate::look::is_revit(w) {
         bail!("command works on Revit's main window, and this is {:?}", w.title);
     }
     if !win::enabled(win::hwnd(w.window_id)) {
         bail!("a dialog is open in Revit; answer it first");
     }
-    let c = crate::look::command(&w.title, what)?;
-    let keys = c.keys.clone().ok_or_else(|| anyhow!("no keyboard shortcut is set for {}", c.name))?;
-    let mut d = run(id, &json!({"action": "keys", "keys": keys, "window_id": w.window_id}), ctx, perms)?;
-    d["command"] = json!(c.name);
-    d["command_id"] = json!(c.id);
-    Ok(d)
+    let c = crate::look::command(&w.title, what, exact)?;
+    let keys = c.keys.ok_or_else(|| anyhow!("no keyboard shortcut is set for {}", c.name))?;
+    let canvas = crate::look::canvases(win::hwnd(w.window_id)).first().map(|h| *h as isize).ok_or_else(|| anyhow!("Revit shows no drawing now (a schedule, or its Home page), and shortcuts go to the drawing: open a drawing view first, or press the button with ui_invoke"))?;
+    win::on_desktop(&m.desktop, move || win::focus_control(canvas as _))?;
+    if keys.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit()) {
+        press_letters(canvas as _, &keys, true)?;
+    } else {
+        let (key, code, mods) = chord(&keys)?;
+        if clipboard_chord(key, &mods).is_some() {
+            bail!("{} is on {keys}, which would use the user's clipboard", c.name);
+        }
+        win::on_desktop(&m.desktop, move || win::post_key(canvas as _, code, &mods, 1).map(|_| ()))??;
+    }
+    ctx.last_window = Some(w.window_id);
+    let mut out = json!({"command": c.name, "command_id": c.id, "keys": keys, "window": w.title});
+    if !c.also.is_empty() {
+        out["same_keys"] = json!(c.also);
+        out["note"] = json!("other commands have the same keys, and Revit chooses by the situation: check what started");
+    }
+    Ok(out)
 }
 
 /// Environment overrides from a step: [{"name","value"}] or {"NAME": "value"}.
@@ -791,9 +850,18 @@ fn paste(id: &str, step: &Value, ctx: &mut Ctx) -> Result<Value> {
 
 /// Run a step in the workspace's own daemon (inside the hidden desktop).
 pub fn via_daemon(id: &str, step: &Value) -> Result<Value> {
+    in_daemon(id, step, &mut Ctx::default())
+}
+
+/// The daemon and the server each run a part of a batch: both must mean the same window by "the
+/// window of the previous step".
+fn in_daemon(id: &str, step: &Value, ctx: &mut Ctx) -> Result<Value> {
     let (m, _d) = ws::open(id)?;
     crate::daemon::ensure(&m)?;
-    let r = crate::daemon::call(id, &json!({"step": step}), Duration::from_secs(2))?;
+    let r = crate::daemon::call(id, &json!({"step": step, "last_window": ctx.last_window}), Duration::from_secs(2))?;
+    if let Some(w) = r["last_window"].as_i64() {
+        ctx.last_window = Some(w);
+    }
     if r["ok"] == true {
         Ok(r["detail"].clone())
     } else {
@@ -822,7 +890,7 @@ pub fn run_logged(id: &str, step: &Value, ctx: &mut Ctx, perms: &Permissions) ->
     // wait_window_gone remove it), so the logged step carries a lasting target for recipes.
     let named_before = session_named_window(id, step, ctx);
     let r = if crate::daemon::routed(&action) && std::env::var("AGENT_WORKSPACE_NO_DAEMON").is_err() {
-        via_daemon(id, step)
+        in_daemon(id, step, ctx)
     } else {
         run(id, step, ctx, perms)
     };

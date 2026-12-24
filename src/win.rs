@@ -463,37 +463,44 @@ fn cpu_ms(pid: u32) -> Option<u64> {
     }
 }
 
-/// Wait until a program has finished what it was told: its window answers at once and its
-/// process has been quiet for quiet_ms. Returns how long that took.
-pub fn wait_ready(h: HWND, quiet_ms: u64, timeout_ms: u64) -> Result<u64> {
+/// Wait until a program has finished what it was told: the window that `find` gives answers at
+/// once and its process has been quiet for quiet_ms. Returns how long that took. It cannot see
+/// work that another process or a server does for the program.
+pub fn wait_ready(quiet_ms: u64, timeout_ms: u64, mut find: impl FnMut() -> Result<Option<HWND>>) -> Result<u64> {
     const TICK: u64 = 100;
-    let (pid, _) = window_pid(h);
     let t0 = Instant::now();
     let mut quiet = Instant::now();
-    let mut seen = (Instant::now(), cpu_ms(pid));
+    let mut seen = (0, Instant::now(), None);
     loop {
-        std::thread::sleep(Duration::from_millis(TICK));
-        if !is_window(h) {
-            bail!("the window closed while waiting for it");
+        let found = find()?;
+        let mut ready = false;
+        if let Some(h) = found {
+            let (pid, _) = window_pid(h);
+            let asked = Instant::now();
+            let mut out: usize = 0;
+            let answers = unsafe { SendMessageTimeoutW(h, WM_NULL, 0, 0, SMTO_ABORTIFHUNG, 1_000, &mut out) != 0 } && asked.elapsed() < Duration::from_millis(TICK);
+            let now = (pid, Instant::now(), cpu_ms(pid));
+            // Under a third of one core is a program at rest; Revit never goes to nothing.
+            ready = answers
+                && now.0 == seen.0
+                && match (seen.2, now.2) {
+                    (Some(a), Some(b)) => u128::from(b.saturating_sub(a)) * 3 < now.1.duration_since(seen.1).as_millis(),
+                    _ => true,
+                };
+            seen = now;
         }
-        let asked = Instant::now();
-        let mut out: usize = 0;
-        let answers = unsafe { SendMessageTimeoutW(h, WM_NULL, 0, 0, SMTO_ABORTIFHUNG, 1_000, &mut out) != 0 } && asked.elapsed() < Duration::from_millis(TICK);
-        let now = (Instant::now(), cpu_ms(pid));
-        // Under a third of one core is a program at rest; Revit never goes to nothing.
-        let idle = match (seen.1, now.1) {
-            (Some(a), Some(b)) => u128::from(b.saturating_sub(a)) * 3 < now.0.duration_since(seen.0).as_millis(),
-            _ => true,
-        };
-        seen = now;
-        if !(answers && idle) {
+        if !ready {
             quiet = Instant::now();
         } else if quiet.elapsed() >= Duration::from_millis(quiet_ms) {
             return Ok(t0.elapsed().as_millis() as u64);
         }
         if t0.elapsed() > Duration::from_millis(timeout_ms) {
-            bail!("still working after {timeout_ms} ms");
+            match found {
+                Some(_) => bail!("still working after {timeout_ms} ms"),
+                None => bail!("no window to wait for after {timeout_ms} ms; name it with title_contains"),
+            }
         }
+        std::thread::sleep(Duration::from_millis(TICK));
     }
 }
 
@@ -943,12 +950,19 @@ pub fn set_text(h: HWND, text: &str) -> bool {
 /// under the name before.
 pub fn enter_text(h: HWND, text: &str) -> bool {
     if class(h).to_ascii_lowercase().contains("edit") {
-        let w = wide(text);
-        unsafe {
-            ask(h, 0x00B1, 0, -1); // EM_SETSEL
-            ask(h, 0x00C2, 1, w.as_ptr() as LPARAM); // EM_REPLACESEL
-        }
-        if get_text(h) == text {
+        const ES_PASSWORD_STYLE: i32 = 0x20;
+        let text = text.replace("\r\n", "\n").replace('\n', "\r\n");
+        let w = wide(&text);
+        let before = get_text(h);
+        let sent = unsafe {
+            ask(h, 0x00B1, 0, -1).is_some() // EM_SETSEL
+                && ask(h, 0x00C2, 1, w.as_ptr() as LPARAM).is_some() // EM_REPLACESEL
+        };
+        // A password box does not tell its text, and a box may change what it is given (capitals,
+        // a limit). Only a box that kept its old text gets WM_SETTEXT after this.
+        let hidden = unsafe { GetWindowLongW(h, GWL_STYLE) } & ES_PASSWORD_STYLE != 0;
+        let now = get_text(h);
+        if sent && (hidden || now == text || now != before) {
             return true;
         }
     }

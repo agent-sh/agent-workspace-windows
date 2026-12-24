@@ -22,7 +22,7 @@ pub fn pipe_name(id: &str) -> String {
 pub fn routed(action: &str) -> bool {
     matches!(
         action,
-        "click" | "double_click" | "right_click" | "move" | "drag" | "scroll" | "key" | "keys" | "type" | "type_text" | "set_text" | "paste" | "paste_text" | "focus_window" | "active_window" | "run_in_terminal" | "terminal_run" | "terminal_read" | "terminal_input" | "raise_window" | "minimize_window" | "show_window" | "ui_invoke" | "ui_set_value" | "ui_read" | "ui_focus" | "ui_find" | "ui_wait"
+        "click" | "double_click" | "right_click" | "move" | "drag" | "scroll" | "key" | "keys" | "command" | "type" | "type_text" | "set_text" | "paste" | "paste_text" | "focus_window" | "active_window" | "run_in_terminal" | "terminal_run" | "terminal_read" | "terminal_input" | "raise_window" | "minimize_window" | "show_window" | "ui_invoke" | "ui_set_value" | "ui_read" | "ui_focus" | "ui_find" | "ui_wait"
     )
 }
 
@@ -61,16 +61,22 @@ pub fn serve(id: &str) -> Result<()> {
         let mut writer = f;
         let mut line = String::new();
         while reader.read_line(&mut line).map(|n| n > 0).unwrap_or(false) {
-            let reply = match serde_json::from_str::<Value>(line.trim()) {
+            let mut reply = match serde_json::from_str::<Value>(line.trim()) {
                 Ok(req) if req.get("ping").is_some() => json!({"ok": true, "pid": std::process::id(), "desktop": win::input_desktop_name()}),
                 // A panic in one step must not end the daemon (it owns the workspace's terminals).
-                Ok(req) => match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| actions::run(id, &req["step"], &mut ctx, &perms))) {
-                    Ok(Ok(v)) => json!({"ok": true, "detail": v}),
-                    Ok(Err(e)) => json!({"ok": false, "error": e.to_string()}),
-                    Err(_) => json!({"ok": false, "error": "the step failed inside the workspace daemon (panic); the daemon keeps running"}),
-                },
+                Ok(req) => {
+                    if let Some(w) = req["last_window"].as_i64() {
+                        ctx.last_window = Some(w);
+                    }
+                    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| actions::run(id, &req["step"], &mut ctx, &perms))) {
+                        Ok(Ok(v)) => json!({"ok": true, "detail": v}),
+                        Ok(Err(e)) => json!({"ok": false, "error": e.to_string()}),
+                        Err(_) => json!({"ok": false, "error": "the step failed inside the workspace daemon (panic); the daemon keeps running"}),
+                    }
+                }
                 Err(e) => json!({"ok": false, "error": format!("bad request: {e}")}),
             };
+            reply["last_window"] = json!(ctx.last_window);
             if writeln!(writer, "{reply}").is_err() {
                 break;
             }

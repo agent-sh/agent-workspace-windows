@@ -520,6 +520,23 @@ fn press(e: &UIElement, n: &Node) -> Result<&'static str> {
     how.map_err(|err| anyhow!("{err}"))
 }
 
+/// The place of an entry among the entries of its list.
+fn place_among(auto: &UIAutomation, list: &UIElement, entry: &UIElement) -> Option<usize> {
+    let walker = auto.get_control_view_walker().ok()?;
+    let mut at = 0;
+    let mut next = walker.get_first_child(list).ok();
+    while let Some(c) = next {
+        if auto.compare_elements(&c, entry).unwrap_or(false) {
+            return Some(at);
+        }
+        if c.get_control_type().is_ok_and(|t| t == ControlType::ListItem) {
+            at += 1;
+        }
+        next = walker.get_next_sibling(&c).ok();
+    }
+    None
+}
+
 /// Press an element the way its control expects: Invoke, Toggle, Select or Expand.
 pub fn invoke(desktop: &str, hwnd: i64, sel: Selector, max_depth: usize) -> Result<Value> {
     on_desktop(desktop, move |auto| {
@@ -537,12 +554,24 @@ pub fn invoke(desktop: &str, hwnd: i64, sel: Selector, max_depth: usize) -> Resu
         }
         // An entry of a classic list box says it can be invoked and then does nothing, and UIA's
         // Select is not taken by a list that allows several: the dialog went on with what was
-        // selected before. The list's own messages are.
+        // selected before. The list's own messages are. Lists without a window of their own (WPF,
+        // web pages) take Select.
         let list = (n.control_type == "ListItem").then(|| auto.get_control_view_walker().and_then(|w| w.get_parent(&e)).ok()).flatten().filter(|p| p.get_classname().is_ok_and(|c| c.to_ascii_lowercase().contains("listbox")));
         if let Some(list) = list {
-            let h: isize = list.get_native_window_handle().map(Into::into).unwrap_or(0);
-            if h == 0 || !win::list_entry(h as _, &n.name).is_some_and(|at| win::select_entry(h as _, at)) {
-                bail!("the list did not select {:?}; click it instead ({}, {})", n.name, n.x + n.width / 2, n.y + n.height / 2);
+            let h = win::hwnd(list.get_native_window_handle().map(Into::<isize>::into).unwrap_or(0) as i64);
+            if !n.enabled || (!h.is_null() && !(win::enabled(h) && win::enabled(win::root_of(h)))) {
+                bail!("{:?} is in a list that is switched off now, so nothing was selected", n.name);
+            }
+            let at = if h.is_null() { None } else { place_among(auto, &list, &e).filter(|at| *at < win::list_length(h)) };
+            match at {
+                Some(at) if win::select_entry(h, at) => {}
+                Some(_) if n.width > 0 && n.height > 0 => bail!("the list did not select {:?}; click it instead ({}, {})", n.name, n.x + n.width / 2, n.y + n.height / 2),
+                Some(_) => bail!("the list did not select {:?}; scroll to it and click it instead", n.name),
+                None if !h.is_null() && win::list_length(h) > 0 => bail!("the place of {:?} in its list is not clear; click it instead", n.name),
+                None => match e.get_pattern::<UISelectionItemPattern>() {
+                    Ok(p) => p.select().map_err(|err| anyhow!("{err}"))?,
+                    Err(_) => return Ok(json!({"done": press(&e, &n)?, "element": n, "find_ms": find_ms})),
+                },
             }
             return Ok(json!({"done": "select", "element": n, "find_ms": find_ms}));
         }

@@ -121,7 +121,7 @@ pub fn book_dir(explicit: Option<&str>) -> PathBuf {
 fn slug(name: &str) -> Result<String> {
     let s: String = name.trim().to_lowercase().chars().map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '-' }).collect();
     let s = s.trim_matches('-').to_string();
-    if s.is_empty() || s.len() > 80 {
+    if s.is_empty() || s.chars().count() > 80 {
         bail!("recipe name must have 1-80 letters, digits, '-' or '_'");
     }
     Ok(s)
@@ -148,25 +148,45 @@ pub fn list(dir: &std::path::Path) -> Vec<Value> {
     out
 }
 
-/// Keep the steps that just worked as a draft named after their goal. None when there is
-/// nothing to repeat (one step, or steps that only mean something in this session).
-pub fn draft(id: &str, goal: &str, since: u64) -> Result<Option<String>> {
+pub enum Kept {
+    Draft(String),
+    /// The book already has a recipe for this goal; it is left as it is.
+    InBook(String),
+    /// One step, steps that only mean something in this session, or steps that may carry secrets.
+    Nothing,
+}
+
+const DRAFTS: usize = 40;
+
+/// Steps whose own fields may hold a secret (arguments, environment, addresses with a query)
+/// are written down only when recipe_save asks for it.
+fn may_hold_secrets(s: &Value) -> bool {
+    let url = |k: &str| s[k].as_str().map(|u| u.contains(['?', '@', '#'])).unwrap_or(false);
+    !s["env"].is_null()
+        || !s["args"].is_null()
+        || matches!(s["action"].as_str().unwrap_or(""), "run_app" | "run_in_terminal" | "terminal_run" | "terminal_input")
+        || url("url")
+}
+
+/// Keep the steps that worked since an event as a draft named after their goal.
+pub fn draft(id: &str, goal: &str, since: u64) -> Result<Kept> {
     let dir = book_dir(None);
-    let short: String = goal.chars().take(60).collect();
+    let short: String = goal.chars().take(80).collect();
     let name = slug(&short)?;
     if path_of(&dir, &name)?.exists() {
-        return Ok(Some(name));
+        return Ok(Kept::InBook(name));
     }
     let (mut steps, text_params) = steps_from_events(id, since)?;
     let work = steps.iter().filter(|s| !matches!(s["action"].as_str().unwrap_or(""), "wait" | "wait_window" | "look" | "screenshot")).count();
-    if work < 2 || check_lasting_targets(&steps).is_err() {
-        return Ok(None);
+    if work < 2 || steps.len() > 80 || steps.iter().any(may_hold_secrets) || check_lasting_targets(&steps).is_err() {
+        return Ok(Kept::Nothing);
     }
     for s in steps.iter_mut() {
         strip_session_ids(s);
     }
     let now = ws::now();
     let old = get_one(&drafts(&dir), &name).ok();
+    let by_position = steps.iter().any(|s| !s["x"].is_null());
     let r = Recipe {
         name: name.clone(),
         use_when: goal.to_string(),
@@ -174,9 +194,9 @@ pub fn draft(id: &str, goal: &str, since: u64) -> Result<Option<String>> {
         check: String::new(),
         params: text_params.into_iter().map(|p| (p, Value::Null)).collect(),
         steps,
-        window_size: None,
+        window_size: by_position.then(|| ws::open(id).ok().map(|(m, _)| [m.width, m.height])).flatten(),
         notes: "Recorded by itself from a batch that worked.".into(),
-        runs: old.as_ref().map(|o| o.runs).unwrap_or(0) + 1,
+        runs: 1,
         fails: 0,
         fails_in_a_row: 0,
         last_ok: Some(now),
@@ -184,7 +204,17 @@ pub fn draft(id: &str, goal: &str, since: u64) -> Result<Option<String>> {
         updated: now,
     };
     put(&drafts(&dir), &r)?;
-    Ok(Some(name))
+    keep_newest(&drafts(&dir), DRAFTS);
+    Ok(Kept::Draft(name))
+}
+
+fn keep_newest(dir: &std::path::Path, n: usize) {
+    let Ok(rd) = fs::read_dir(dir) else { return };
+    let mut all: Vec<_> = rd.flatten().filter(|e| e.path().extension().map(|x| x == "json").unwrap_or(false)).map(|e| (e.metadata().and_then(|m| m.modified()).ok(), e.path())).collect();
+    all.sort();
+    for (_, p) in all.iter().take(all.len().saturating_sub(n)) {
+        let _ = fs::remove_file(p);
+    }
 }
 
 fn list_one(dir: &std::path::Path) -> Vec<Value> {
@@ -203,7 +233,10 @@ fn list_one(dir: &std::path::Path) -> Vec<Value> {
 }
 
 pub fn get(dir: &std::path::Path, name: &str) -> Result<Recipe> {
-    get_one(dir, name).or_else(|e| get_one(&drafts(dir), name).map_err(|_| e))
+    if path_of(dir, name)?.exists() {
+        return get_one(dir, name);
+    }
+    get_one(&drafts(dir), name).map_err(|_| anyhow::anyhow!("no recipe {name:?} in {}", dir.display()))
 }
 
 fn get_one(dir: &std::path::Path, name: &str) -> Result<Recipe> {

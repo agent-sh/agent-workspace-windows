@@ -45,7 +45,9 @@ pub fn put_section(body: &str, title: &str, text: &str) -> (String, bool) {
     if !s.is_empty() {
         s.push_str("\n\n");
     }
-    s.push_str(&format!("{heading}\n{}\n", text.trim()));
+    // Headings inside a note stay below its own, so replacing the note later takes all of it.
+    let text: Vec<String> = text.trim().lines().map(|l| if l.starts_with("# ") || l.starts_with("## ") { format!("#### {}", l.trim_start_matches('#').trim()) } else { l.to_string() }).collect();
+    s.push_str(&format!("{heading}\n{}\n", text.join("\n")));
     (s, replaced)
 }
 
@@ -58,7 +60,12 @@ pub fn note(topic: &str, title: &str, text: &str) -> Result<Value> {
     }
     let p = topic_file(topic)?;
     fs::create_dir_all(dir())?;
-    let body = fs::read_to_string(&p).unwrap_or_else(|_| format!("# {}\n", topic.trim()));
+    // Only a missing file starts empty: one that cannot be read must not be replaced.
+    let body = match fs::read_to_string(&p) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => format!("# {}\n", topic.trim()),
+        Err(e) => bail!("cannot read {} ({e}); save it as UTF-8 or use another topic", p.display()),
+    };
     let (s, replaced) = put_section(&body, title, text);
     let tmp = p.with_extension("md.tmp");
     fs::write(&tmp, s)?;
@@ -66,25 +73,65 @@ pub fn note(topic: &str, title: &str, text: &str) -> Result<Value> {
     Ok(json!({"saved": p, "replaced": replaced}))
 }
 
+const JOURNAL_BYTES: u64 = 2 * 1024 * 1024;
+
+/// A whole notes file, for guide_read name=learned.
+pub fn read(file: &str) -> Result<String> {
+    let p = topic_file(file.trim_end_matches(".md"))?;
+    fs::read_to_string(&p).map_err(|e| anyhow::anyhow!("no notes file {} ({e})", p.display()))
+}
+
 /// One line per batch: what it was for, whether it worked, how long it took, where it failed.
+/// A full journal becomes journal.old.jsonl, in place of the one before it.
 pub fn journal(entry: &Value) {
     let _ = fs::create_dir_all(dir());
-    if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(dir().join("journal.jsonl")) {
+    let p = dir().join("journal.jsonl");
+    if fs::metadata(&p).map(|m| m.len() > JOURNAL_BYTES).unwrap_or(false) {
+        let _ = fs::rename(&p, dir().join("journal.old.jsonl"));
+    }
+    if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(&p) {
         let _ = writeln!(f, "{entry}");
     }
 }
 
-/// Journal a batch, and keep one that worked as a draft recipe under the name of its goal.
-pub fn record(id: &str, goal: Option<&str>, since: u64, report: &Value) -> Option<Value> {
+/// The last job: workspace, goal, first event, and when its latest batch ended.
+static JOB: std::sync::Mutex<Option<(String, String, u64, u64)>> = std::sync::Mutex::new(None);
+
+/// Batches with one goal, one after another, are rounds of one job: its first event.
+fn job_start(id: &str, goal: &str, since: u64) -> u64 {
+    let now = ws::now();
+    let mut job = JOB.lock().unwrap_or_else(|e| e.into_inner());
+    let start = match &*job {
+        Some((w, g, start, end)) if w == id && g == goal && *start <= since && now.saturating_sub(*end) < 1800 => *start,
+        _ => since,
+    };
+    *job = Some((id.into(), goal.into(), start, now));
+    start
+}
+
+/// Error text without what follows a "?" in an address, and not longer than a line or two.
+fn plain_error(e: &str) -> String {
+    let words: Vec<&str> = e.split(' ').map(|w| if w.contains("://") { w.split('?').next().unwrap_or(w) } else { w }).collect();
+    words.join(" ").chars().take(300).collect()
+}
+
+/// Journal a batch, and keep a job that worked as a draft recipe under the name of its goal.
+/// Recordable batches may hold text meant for one use, so they are never kept by themselves.
+pub fn record(id: &str, goal: Option<&str>, since: u64, report: &Value, recordable: bool) -> Option<Value> {
     let goal = goal.map(str::trim).filter(|g| !g.is_empty());
     let ok = report["ok"] == true;
-    let failed = report["results"].as_array().and_then(|r| r.iter().find(|x| x["ok"] == false)).map(|x| json!({"step": x["step"]["action"], "error": x["error"]}));
-    let draft = match (ok, goal) {
-        (true, Some(g)) => recipes::draft(id, g, since).ok().flatten(),
-        _ => None,
+    let failed = report["results"].as_array().and_then(|r| r.iter().find(|x| x["ok"] == false)).map(|x| json!({"step": x["step"]["action"], "error": plain_error(x["error"].as_str().unwrap_or(""))}));
+    let since = goal.map(|g| job_start(id, g, since)).unwrap_or(since);
+    let (name, kept) = match (ok, goal) {
+        (true, Some(g)) if !recordable => match recipes::draft(id, g, since) {
+            Ok(recipes::Kept::Draft(n)) => (json!(n), Some(json!({"recipe": n, "draft": true}))),
+            Ok(recipes::Kept::InBook(n)) => (json!(n), Some(json!({"recipe": n, "saved": false, "why": format!("the book already has this recipe; if these steps are better, recipe_save it with replace=true and from_events_since={since}")}))),
+            Ok(recipes::Kept::Nothing) | Err(_) => (Value::Null, None),
+        },
+        _ => (Value::Null, None),
     };
-    journal(&json!({"time": ws::now(), "workspace": id, "goal": goal, "ok": ok, "ms": report["ms"], "steps": report["steps_run"], "failed": failed, "recipe": draft}));
-    draft.map(|d| json!({"recipe": d, "draft": true}))
+    journal(&json!({"time": ws::now(), "workspace": id, "goal": goal, "ok": ok, "ms": report["ms"], "steps": report["steps_run"], "failed": failed, "recipe": name}));
+    kept
 }
 
 // ---------------------------------------------------------------- search
@@ -182,6 +229,10 @@ fn excerpt(text: &str, terms: &[String]) -> String {
             keep.extend([i.saturating_sub(1), i, i + 1]);
         }
     }
+    // Only the heading spoke of the query: show how the section starts.
+    if keep.is_empty() {
+        keep.extend(0..lines.len());
+    }
     let mut out = String::new();
     let mut gap = false;
     for (i, l) in lines.iter().enumerate() {
@@ -234,7 +285,7 @@ pub fn search(query: &str, guide: Option<&str>, max: usize) -> Result<Value> {
     let mut ranked: Vec<(f64, &Section)> = all.iter().map(|s| (score(&terms, &df, all.len(), s), s)).filter(|(x, _)| *x > 0.0).collect();
     ranked.sort_by(|a, b| b.0.total_cmp(&a.0));
     let hits: Vec<Value> = ranked.iter().take(max.clamp(1, 12)).map(|(_, s)| json!({"from": s.source, "file": s.file, "heading": s.heading, "text": excerpt(&s.text, &terms)})).collect();
-    Ok(json!({"query": query, "found": ranked.len(), "hits": hits, "more": "guide_read name=<from> file=<file> reads a whole guide file; notes marked learned came from earlier work on this computer and win over the guides"}))
+    Ok(json!({"query": query, "found": ranked.len(), "hits": hits, "more": "guide_read name=<from> file=<file> reads a whole file of a guide or of the learned notes, and recipe_run runs a recipe; learned notes came from earlier work on this computer and win over the guides"}))
 }
 
 #[cfg(test)]

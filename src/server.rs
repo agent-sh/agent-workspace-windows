@@ -295,7 +295,8 @@ pub struct BatchParams {
     /// Steps that target a window accept "window": {"title_contains": "..."} or "window_id"; without one they use the
     /// window of the previous step, else the top window.
     /// Any step may carry "optional": true (its failure does not stop the batch) and "unless_window": {"title_contains": "..."}
-    /// (skipped when that window is open): together they repeat a key an app may have missed, without pressing it twice.
+    /// (skipped while that window is open). Together, with a wait_window between the presses, they repeat a key an app may
+    /// have missed. drag takes from_x, from_y, to_x, to_y or x1, y1, x2, y2.
     pub steps: Vec<Value>,
     /// What these steps do, in a few words the user would use ("tag all doors on this sheet"). A batch
     /// that works is then kept by itself as a draft recipe under this name. Always give it.

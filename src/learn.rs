@@ -120,7 +120,7 @@ fn plain_error(e: &str) -> String {
 pub fn record(id: &str, goal: Option<&str>, since: u64, report: &Value, recordable: bool) -> Option<Value> {
     let goal = goal.map(str::trim).filter(|g| !g.is_empty());
     let ok = report["ok"] == true;
-    let failed = report["results"].as_array().and_then(|r| r.iter().find(|x| x["ok"] == false)).map(|x| json!({"step": x["step"]["action"], "error": plain_error(x["error"].as_str().unwrap_or(""))}));
+    let failed = report["results"].as_array().and_then(|r| r.iter().find(|x| x["ok"] == false && x["optional"] != true)).map(|x| json!({"step": x["step"]["action"], "error": plain_error(x["error"].as_str().unwrap_or(""))}));
     let since = goal.map(|g| job_start(id, g, since)).unwrap_or(since);
     let (name, kept) = match (ok, goal) {
         (true, Some(g)) if !recordable => match recipes::draft(id, g, since) {

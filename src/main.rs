@@ -16,6 +16,10 @@ mod guides;
 #[cfg(windows)]
 mod installer;
 #[cfg(windows)]
+mod learn;
+#[cfg(windows)]
+mod look;
+#[cfg(windows)]
 mod profile;
 #[cfg(windows)]
 mod recipes;

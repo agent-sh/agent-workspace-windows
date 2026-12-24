@@ -9,6 +9,8 @@ A hidden Windows desktop that an AI agent controls over MCP. Apps run there, nev
 - **Screenshots** = every window captured with `PrintWindow(PW_RENDERFULLCONTENT)` and composited in stacking order.
 - **Input** = posted window messages (clicks, keys, Unicode text) to the target control, with modifier state shared through the target's input queue; UI Automation for controls that ignore posted clicks.
 - **Finding controls** = one UI Automation search that runs in the app's own process and returns every match with its properties in one call, shallowest match first. If an app refuses it, the daemon walks the tree one element at a time, which in a window the size of Revit's takes 40-76 s.
+- **Revit's drawing** = `workspace_look`. Direct3D presents nothing on a desktop nobody looks at, so the drawing area is blank in every window capture. Revit can still render it: `look` drives its Export Image dialog (visible part of the window, at the drawing area's own width) and pastes the picture in place, so the result is in workspace pixels and can be clicked. With `x`, `y`, `width`, `height` it returns that part enlarged. It works in sketches and keeps the selection. It needs a keyboard shortcut for the command `ID_FILE_PRINT_TO_IMAGE` and says so when there is none.
+- **Learning** = give `workspace_batch` a `goal` and a batch that works is kept as a draft recipe; a draft that later runs through `recipe_run` moves into the book. `note_add` keeps one lesson under a topic; `guide_search` returns the best sections of the guides, the notes and the recipes. Notes live in `AGENT_WORKSPACE_NOTES`, else in `learned` next to the recipe folder, with a `journal.jsonl` of every batch.
 - **Viewer** = a small always-on-top window on the user's screen that mirrors the workspace, with P pause, R resume, S stop.
 - **Batches and recipes**: `workspace_batch` runs many steps in one call with one screenshot at the end; every step is logged, and `recipe_save` turns a run that worked into a reusable recipe with `{{params}}`; `recipe_run` replays it. The agent keeps its own recipe book.
 - **Browser** = `workspace_open_browser` starts Chrome (or Edge, which every Windows 11 PC has) inside the workspace with its own `--user-data-dir` in the workspace state folder and DevTools on `127.0.0.1` with a random port. `workspace_browser_*` tools talk to it over the Chrome DevTools Protocol (a small built-in WebSocket client, no extra dependency): snapshot (title, url, text, headings, links, inputs with selectors), navigate, click (CSS selector, visible text or viewport point; trusted DevTools mouse events, DOM events as a fallback), type (`Input.insertText`, optional Enter), search results, screenshot (`Page.captureScreenshot`). None of it needs the window to paint. The user's own browser and profiles are never touched.
@@ -40,6 +42,7 @@ A hidden Windows desktop that an AI agent controls over MCP. Apps run there, nev
 | UI Automation reads (tree, find, read) | 20-60 ms |
 | UI Automation actions (Invoke, SetValue, SetFocus) on WPF | ~2000 ms |
 | Revit LT 2027 (hidden, 388 controls): click a ribbon tab or button by position | 2.5-2.8 s (finding it: 0.3 s) |
+| Revit LT 2027: `workspace_look`, 3319x1700 drawing area | 2.0-2.9 s |
 | Revit LT 2027: press a ribbon tab by name, first time / again | ~34 s / ~2.5 s |
 | Full workspace screenshot 1280x800 | ~40 ms |
 | 9-step batch on a Win32 dialog | ~0.5 s |
@@ -49,9 +52,9 @@ The 2 s on UI Automation actions is Windows' own behaviour on a desktop that is 
 ## Limits
 
 - Needs the user's logged-in session (Claude Desktop runs MCP servers there). An ssh or service session has no desktop to create workspaces in.
-- Revit's drawing area comes out blank in screenshots of a hidden desktop. Clicks and keys do reach it (a wall was drawn and selected); check the result in Properties, a schedule or an export.
+- Revit's drawing area comes out blank in plain screenshots of a hidden desktop; use `workspace_look`. Clicks, keys and shortcuts do reach it. The picture is an export, so it does not show the highlight of selected elements, temporary dimensions or the cursor's preview; the ribbon and Properties show what is selected.
 - WPF apps draw nothing on a hidden desktop unless launched with `software_render=true` (turns WPF software rendering on for the user just around the launch).
-- WPF ignores posted mouse messages (it reads the real cursor). A single left click in a WPF window therefore presses the control under the point through UI Automation; right clicks, double clicks and drags do not reach WPF.
+- WPF ignores posted mouse messages (it reads the real cursor). A single left click in a WPF window therefore presses the control under the point through UI Automation; right clicks, double clicks and drags do not reach WPF. A web page embedded in one (WebView2, such as Revit's Project Browser) takes them all.
 - Microsoft Store apps open on the user's desktop; launch classic programs only (refused by path).
 - The clipboard is shared with the user (window station wide), so the agent has a private workspace clipboard instead and pastes by inserting text. Copy/cut/paste key chords are handled with that private clipboard; an app's own Copy or Paste menu item still uses the shared one. The `keys` step sends plain keys only (no chords).
 - The workspace has no foreground window: Windows keeps activation per thread on a desktop nobody looks at, so `workspace_active_window` reports the window that holds it (or the top one) and its focused control.
@@ -85,7 +88,7 @@ The 2 s on UI Automation actions is Windows' own behaviour on a desktop that is 
 
 ## Build
 
-Version 0.3.2. Cross-compiled from Linux: `cargo build --release --target x86_64-pc-windows-gnu` (needs `mingw-w64`); unit tests run under Wine (`cargo test --target x86_64-pc-windows-gnu --no-run`, then run the test exe with `wine64`). CI builds on `windows-latest` with clippy `-D warnings` and `cargo test`; a `v*` tag builds the release exe and attaches it with a `.sha256` and the skill folder as a zip.
+Version 0.4.0. Cross-compiled from Linux: `cargo build --release --target x86_64-pc-windows-gnu` (needs `mingw-w64`); unit tests run under Wine (`cargo test --target x86_64-pc-windows-gnu --no-run`, then run the test exe with `wine64`). CI builds on `windows-latest` with clippy `-D warnings` and `cargo test`; a `v*` tag builds the release exe and attaches it with a `.sha256` and the skill folder as a zip.
 
 ## Use
 
@@ -93,4 +96,4 @@ Version 0.3.2. Cross-compiled from Linux: `cargo build --release --target x86_64
 { "mcpServers": { "agent-workspace": { "command": "C:\\path\\agent-workspace-windows.exe", "args": ["mcp"] } } }
 ```
 
-`agent-workspace-windows doctor` checks the machine. Double-clicked, the exe installs itself for the current user and adds itself to Claude Desktop; build with `AW_SETUP_PROFILE=profile.json` (apps, recipe folder, dialog text, `rtl`) and `AW_BUNDLE_GUIDES=dir` (skills to install into `%USERPROFILE%\\.claude\\skills`) to tailor it. Options: `--permissions FILE` (`{"apps": ["revit.exe"]}` limits what can be launched), `AGENT_WORKSPACE_RECIPES` (recipe folder).
+`agent-workspace-windows doctor` checks the machine. Double-clicked, the exe installs itself for the current user and adds itself to Claude Desktop; build with `AW_SETUP_PROFILE=profile.json` (apps, recipe folder, dialog text, `rtl`) and `AW_BUNDLE_GUIDES=dir` (skills to install into `%USERPROFILE%\\.claude\\skills`) to tailor it. Options: `--permissions FILE` (`{"apps": ["revit.exe"]}` limits what can be launched), `AGENT_WORKSPACE_RECIPES` (recipe folder), `AGENT_WORKSPACE_NOTES` (learned notes).

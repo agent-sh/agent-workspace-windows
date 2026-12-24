@@ -342,8 +342,81 @@ pub fn list_windows(d: &Desktop, include_hidden: bool) -> Vec<WinInfo> {
         .enumerate()
         .map(|(z, h)| info(h, z))
         .filter(|w| include_hidden || (w.visible && w.width > 0 && w.height > 0))
-        .filter(|w| !(w.class == "IME" || w.class == "MSCTFIME UI" || w.class.starts_with("GDI+ Hook")))
+        .filter(|w| !is_overlay(&w.class))
         .collect()
+}
+
+/// Windows' own marks that float above everything (the input indicator of protected sign-in
+/// prompts, IME helpers). They are nobody's target and only hide what is under them.
+pub fn is_overlay(class: &str) -> bool {
+    matches!(class, "IME" | "MSCTFIME UI" | "UAC_InputIndicatorOverlayWnd" | "UAC Input Indicator") || class.starts_with("GDI+ Hook")
+}
+
+/// Every child window, at any depth.
+pub fn children(h: HWND) -> Vec<HWND> {
+    let mut v: Vec<HWND> = Vec::new();
+    unsafe { EnumChildWindows(h, Some(collect), &mut v as *mut _ as LPARAM) };
+    v
+}
+
+/// Visible, with every parent visible too.
+pub fn shown(h: HWND) -> bool {
+    unsafe { IsWindowVisible(h) != 0 }
+}
+
+/// False while a modal dialog holds the window.
+pub fn enabled(h: HWND) -> bool {
+    unsafe { IsWindowEnabled(h) != 0 }
+}
+
+/// Client area as (x, y, width, height), x and y in workspace pixels.
+pub fn client_rect(h: HWND) -> (i32, i32, i32, i32) {
+    let mut r: RECT = unsafe { std::mem::zeroed() };
+    let mut p = POINT { x: 0, y: 0 };
+    unsafe {
+        GetClientRect(h, &mut r);
+        ClientToScreen(h, &mut p);
+    }
+    (p.x, p.y, r.right - r.left, r.bottom - r.top)
+}
+
+pub fn dlg_item(dialog: HWND, id: i32) -> Option<HWND> {
+    let h = unsafe { GetDlgItem(dialog, id) };
+    (!h.is_null()).then_some(h)
+}
+
+/// Click a classic button, radio button or check box and wait until the dialog has handled it.
+pub fn send_click(h: HWND) {
+    unsafe {
+        SendMessageW(root_of(h), WM_ACTIVATE, WA_ACTIVE as WPARAM, 0);
+        SendMessageW(h, 0x00F5, 0, 0); // BM_CLICK
+    }
+}
+
+pub fn checked(h: HWND) -> bool {
+    unsafe { SendMessageW(h, 0x00F0, 0, 0) == 1 } // BM_GETCHECK
+}
+
+/// Pick a combo box entry by the start of its text and tell the dialog.
+pub fn choose(dialog: HWND, combo: HWND, id: i32, text: &str) -> bool {
+    let t = wide(text);
+    unsafe {
+        let ok = SendMessageW(combo, 0x014D, usize::MAX, t.as_ptr() as LPARAM) >= 0; // CB_SELECTSTRING
+        SendMessageW(dialog, WM_COMMAND, ((1u32 << 16) | (id as u32 & 0xffff)) as WPARAM, combo as LPARAM); // CBN_SELCHANGE
+        ok
+    }
+}
+
+/// Whether the window's thread turns this key into this letter or digit. On a hidden desktop a
+/// thread often has no keyboard layout at all, and a non-Latin layout types other letters.
+pub fn key_types(h: HWND, c: char) -> bool {
+    let (_, tid) = window_pid(h);
+    let layout = unsafe { GetKeyboardLayout(tid) };
+    if layout.is_null() {
+        return false;
+    }
+    let k = unsafe { VkKeyScanExW(c.to_ascii_lowercase() as u16, layout) };
+    k != -1 && (k & 0xff) as u16 == c.to_ascii_uppercase() as u16
 }
 
 pub fn is_window(h: HWND) -> bool {
@@ -423,10 +496,27 @@ pub fn deepest_child_at(top: HWND, sx: i32, sy: i32) -> HWND {
     }
 }
 
+/// The window that takes mouse input at a point: the page of an embedded browser (WebView2, as in
+/// Revit's Project Browser) when one is there, else the deepest child. The hosting layers around
+/// such a page are see-through for the plain hit test, which would stop at the WPF frame.
+pub fn target_at(top: HWND, sx: i32, sy: i32) -> HWND {
+    let hit = deepest_child_at(top, sx, sy);
+    if !class(hit).starts_with("HwndWrapper[") {
+        return hit;
+    }
+    children(hit)
+        .into_iter()
+        .find(|h| {
+            let r = rect(*h);
+            sx >= r.left && sx < r.right && sy >= r.top && sy < r.bottom && class(*h) == "Chrome_RenderWidgetHostHWND" && shown(*h)
+        })
+        .unwrap_or(hit)
+}
+
 /// Topmost visible top-level window on the desktop containing a screen point.
 pub fn top_window_at(d: &Desktop, sx: i32, sy: i32) -> Option<HWND> {
     for h in top_windows(d) {
-        if unsafe { IsWindowVisible(h) } == 0 || unsafe { IsIconic(h) } != 0 {
+        if unsafe { IsWindowVisible(h) } == 0 || unsafe { IsIconic(h) } != 0 || is_overlay(&class(h)) {
             continue;
         }
         let r = rect(h);
@@ -447,7 +537,7 @@ pub enum Button {
 /// Post a click at a screen point of the hidden desktop to whatever window is there.
 pub fn post_click(d: &Desktop, sx: i32, sy: i32, button: Button, count: u32) -> Result<HWND> {
     let top = top_window_at(d, sx, sy).ok_or_else(|| anyhow!("no window at {sx},{sy} in the workspace"))?;
-    let target = deepest_child_at(top, sx, sy);
+    let target = target_at(top, sx, sy);
     let mut p = POINT { x: sx, y: sy };
     unsafe { ScreenToClient(target, &mut p) };
     let lp = make_lparam(p.x, p.y);
@@ -470,7 +560,7 @@ pub fn post_click(d: &Desktop, sx: i32, sy: i32, button: Button, count: u32) -> 
 
 pub fn post_move(d: &Desktop, sx: i32, sy: i32) -> Result<()> {
     let top = top_window_at(d, sx, sy).ok_or_else(|| anyhow!("no window at {sx},{sy}"))?;
-    let target = deepest_child_at(top, sx, sy);
+    let target = target_at(top, sx, sy);
     let mut p = POINT { x: sx, y: sy };
     unsafe { ScreenToClient(target, &mut p) };
     unsafe { PostMessageW(target, WM_MOUSEMOVE, 0, make_lparam(p.x, p.y)) };
@@ -479,7 +569,7 @@ pub fn post_move(d: &Desktop, sx: i32, sy: i32) -> Result<()> {
 
 pub fn post_drag(d: &Desktop, from: (i32, i32), to: (i32, i32), steps: u32) -> Result<()> {
     let top = top_window_at(d, from.0, from.1).ok_or_else(|| anyhow!("no window at {},{}", from.0, from.1))?;
-    let target = deepest_child_at(top, from.0, from.1);
+    let target = target_at(top, from.0, from.1);
     let client = |sx: i32, sy: i32| {
         let mut p = POINT { x: sx, y: sy };
         unsafe { ScreenToClient(target, &mut p) };
@@ -501,7 +591,7 @@ pub fn post_drag(d: &Desktop, from: (i32, i32), to: (i32, i32), steps: u32) -> R
 /// Wheel clicks at a point; positive scrolls up (or right when horizontal).
 pub fn post_scroll(d: &Desktop, sx: i32, sy: i32, clicks: i32, horizontal: bool) -> Result<()> {
     let top = top_window_at(d, sx, sy).ok_or_else(|| anyhow!("no window at {sx},{sy}"))?;
-    let target = deepest_child_at(top, sx, sy);
+    let target = target_at(top, sx, sy);
     let delta = (clicks * 120) as i16 as u16 as usize;
     let msg = if horizontal { WM_MOUSEHWHEEL } else { WM_MOUSEWHEEL };
     unsafe { PostMessageW(target, msg, delta << 16, make_lparam(sx, sy)) };

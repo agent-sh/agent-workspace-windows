@@ -16,6 +16,8 @@ pub struct Ctx {
     /// Last control clicked, used as the keyboard target when nothing inside the window has focus.
     pub last_control: Option<i64>,
     pub shots: Vec<Shot>,
+    /// The last step was a look: its picture already shows how things stand.
+    pub looked: bool,
     /// Browser page (DevTools target id) used last, for browser steps without a target.
     pub browser_target: Option<String>,
     /// Keep typed, pasted and set text in the event log (batches and recipes with recordable=true).
@@ -163,7 +165,7 @@ fn b(v: &Value, k: &str) -> Option<bool> {
 }
 
 pub fn window_match(step: &Value) -> WindowMatch {
-    let mut wm: WindowMatch = step.get("window").filter(|w| w.is_object()).and_then(|w| serde_json::from_value(w.clone()).ok()).unwrap_or_default();
+    let mut wm: WindowMatch = step.get("window").filter(|w| w.is_object()).and_then(|w| serde_json::from_value(json!({ "window": w })).ok()).unwrap_or_default();
     if wm.window_id.is_none() {
         wm.window_id = i(step, "window_id");
     }
@@ -259,7 +261,7 @@ pub fn run(id: &str, step: &Value, ctx: &mut Ctx, perms: &Permissions) -> Result
                 let count = if action == "double_click" || b(step, "double").unwrap_or(false) { 2 } else { i(step, "count").unwrap_or(1).clamp(1, 3) as u32 };
                 if matches!(button, win::Button::Left) && count == 1 {
                     if let Some(top) = win::top_window_at(&d, x, y) {
-                        if win::class(win::deepest_child_at(top, x, y)).starts_with("HwndWrapper[") {
+                        if win::class(win::target_at(top, x, y)).starts_with("HwndWrapper[") {
                             let h = top as isize as i64;
                             ctx.last_window = Some(h);
                             return uia::click_at(&m.desktop, h, x, y).map_err(|e| anyhow!("{e}; this is a WPF window, which takes no posted clicks"));
@@ -337,7 +339,13 @@ pub fn run(id: &str, step: &Value, ctx: &mut Ctx, perms: &Permissions) -> Result
             let seq = s(step, "keys").ok_or_else(|| anyhow!("keys needs \"keys\""))?;
             for c in seq.chars() {
                 let code = win::vk(&c.to_string()).ok_or_else(|| anyhow!("cannot press {c:?} as a key; use type"))?;
-                win::post_key(tgt, code, &[], 1)?;
+                // Where the key would not become this letter, send the letter itself: Revit
+                // reads its shortcuts as characters and would miss them without a word.
+                if win::key_types(win::focus_of(tgt), c) {
+                    win::post_key(tgt, code, &[], 1)?;
+                } else {
+                    win::post_chars(win::focus_of(tgt), &c.to_string());
+                }
                 std::thread::sleep(Duration::from_millis(30));
             }
             ctx.last_window = Some(w.window_id);
@@ -507,6 +515,20 @@ pub fn run(id: &str, step: &Value, ctx: &mut Ctx, perms: &Permissions) -> Result
                 }
                 std::thread::sleep(Duration::from_millis(300));
             }
+        }
+        "look" => {
+            let region = match (i(step, "x"), i(step, "y"), i(step, "width"), i(step, "height")) {
+                (Some(x), Some(y), Some(w), Some(h)) => Some(crate::look::Region { x: x as i32, y: y as i32, width: w as i32, height: h as i32 }),
+                (None, None, None, None) => None,
+                _ => bail!("to enlarge a part give x, y, width and height"),
+            };
+            let l = crate::look::look(id, &window_match(step), region, i(step, "max_width").map(|v| v as u32), s(step, "output_path").map(String::from))?;
+            let mut d = l.detail;
+            d["path"] = json!(l.shot.path);
+            d["scale"] = json!(l.shot.scale);
+            ctx.shots.push(l.shot);
+            ctx.looked = true;
+            d
         }
         "screenshot" => {
             let wm = window_match(step);
@@ -725,7 +747,9 @@ pub fn run_logged(id: &str, step: &Value, ctx: &mut Ctx, perms: &Permissions) ->
                 add_lasting_target(&mut shown, &lasting_target(&w, &others));
             }
         }
-        if !ctx.recordable {
+        // Letters pressed in Revit's main window are command shortcuts, not text.
+        let shortcut = action == "keys" && r.as_ref().map(|d| d["window"].as_str().unwrap_or("").starts_with("Autodesk Revit")).unwrap_or(false);
+        if !ctx.recordable && !shortcut {
             if let Some(f) = private_field(&action) {
                 if let Some(t) = step.get(f).and_then(|t| t.as_str()) {
                     shown[f] = json!({"redacted": true, "chars": t.chars().count()});

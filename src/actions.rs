@@ -333,7 +333,15 @@ pub fn run(id: &str, step: &Value, ctx: &mut Ctx, perms: &Permissions) -> Result
             if let Some(op) = clipboard_chord(key, &mods) {
                 return clipboard_shortcut(id, step, ctx, op, &_m, &w);
             }
-            let tgt = keyboard_target(&_m, &w, ctx)? as isize;
+            let mut tgt = keyboard_target(&_m, &w, ctx)? as isize;
+            // Revit drops a chord such as Ctrl+S without a word when nothing inside it has the
+            // keyboard: give it to the drawing.
+            if tgt == win::hwnd(w.window_id) as isize && crate::look::is_revit(&w) && win::enabled(win::hwnd(w.window_id)) {
+                if let Some(raw) = crate::look::canvases(win::hwnd(w.window_id)).first().map(|h| *h as isize) {
+                    win::on_desktop(&_m.desktop, move || win::focus_control(raw as _))?;
+                    tgt = raw;
+                }
+            }
             let rep = i(step, "repeat").unwrap_or(1) as u32;
             let t = win::on_desktop(&_m.desktop, move || win::post_key(tgt as _, code, &mods, rep).map(|h| h as isize))?? as i64;
             let t = win::hwnd(t);

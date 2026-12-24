@@ -41,6 +41,7 @@ pub fn batch(id: &str, steps: &[Value], stop_on_error: bool, screenshot_at_end: 
             break;
         }
         let ts = Instant::now();
+        ctx.looked = false;
         let r = actions::run_logged(id, step, &mut ctx, perms);
         let ms = ts.elapsed().as_millis() as u64;
         match r {
@@ -54,7 +55,7 @@ pub fn batch(id: &str, steps: &[Value], stop_on_error: bool, screenshot_at_end: 
             }
         }
     }
-    if screenshot_at_end {
+    if screenshot_at_end && !ctx.looked {
         std::thread::sleep(std::time::Duration::from_millis(250));
         match ws::screenshot(id, None, max_width, None) {
             Ok(s) => ctx.shots.push(s),
@@ -130,7 +131,63 @@ fn path_of(dir: &std::path::Path, name: &str) -> Result<PathBuf> {
     Ok(dir.join(format!("{}.json", slug(name)?)))
 }
 
+/// Batches that worked and wait here until they are run as a recipe, which moves them into the book.
+fn drafts(dir: &std::path::Path) -> PathBuf {
+    dir.join("drafts")
+}
+
 pub fn list(dir: &std::path::Path) -> Vec<Value> {
+    let mut out = list_one(dir);
+    let known: Vec<Value> = out.iter().map(|r| r["name"].clone()).collect();
+    let mut d = list_one(&drafts(dir));
+    d.retain(|r| !known.contains(&r["name"]));
+    for r in d.iter_mut() {
+        r["draft"] = json!(true);
+    }
+    out.extend(d);
+    out
+}
+
+/// Keep the steps that just worked as a draft named after their goal. None when there is
+/// nothing to repeat (one step, or steps that only mean something in this session).
+pub fn draft(id: &str, goal: &str, since: u64) -> Result<Option<String>> {
+    let dir = book_dir(None);
+    let short: String = goal.chars().take(60).collect();
+    let name = slug(&short)?;
+    if path_of(&dir, &name)?.exists() {
+        return Ok(Some(name));
+    }
+    let (mut steps, text_params) = steps_from_events(id, since)?;
+    let work = steps.iter().filter(|s| !matches!(s["action"].as_str().unwrap_or(""), "wait" | "wait_window" | "look" | "screenshot")).count();
+    if work < 2 || check_lasting_targets(&steps).is_err() {
+        return Ok(None);
+    }
+    for s in steps.iter_mut() {
+        strip_session_ids(s);
+    }
+    let now = ws::now();
+    let old = get_one(&drafts(&dir), &name).ok();
+    let r = Recipe {
+        name: name.clone(),
+        use_when: goal.to_string(),
+        before: String::new(),
+        check: String::new(),
+        params: text_params.into_iter().map(|p| (p, Value::Null)).collect(),
+        steps,
+        window_size: None,
+        notes: "Recorded by itself from a batch that worked.".into(),
+        runs: old.as_ref().map(|o| o.runs).unwrap_or(0) + 1,
+        fails: 0,
+        fails_in_a_row: 0,
+        last_ok: Some(now),
+        created: old.map(|o| o.created).unwrap_or(now),
+        updated: now,
+    };
+    put(&drafts(&dir), &r)?;
+    Ok(Some(name))
+}
+
+fn list_one(dir: &std::path::Path) -> Vec<Value> {
     let mut out = vec![];
     if let Ok(rd) = fs::read_dir(dir) {
         for e in rd.flatten() {
@@ -146,6 +203,10 @@ pub fn list(dir: &std::path::Path) -> Vec<Value> {
 }
 
 pub fn get(dir: &std::path::Path, name: &str) -> Result<Recipe> {
+    get_one(dir, name).or_else(|e| get_one(&drafts(dir), name).map_err(|_| e))
+}
+
+fn get_one(dir: &std::path::Path, name: &str) -> Result<Recipe> {
     let p = path_of(dir, name)?;
     let s = fs::read_to_string(&p).with_context(|| format!("no recipe {name:?} in {}", dir.display()))?;
     Ok(serde_json::from_str(&s)?)
@@ -161,8 +222,8 @@ pub fn put(dir: &std::path::Path, r: &Recipe) -> Result<PathBuf> {
 }
 
 pub fn delete(dir: &std::path::Path, name: &str) -> Result<bool> {
-    let p = path_of(dir, name)?;
-    Ok(fs::remove_file(p).is_ok())
+    let draft = fs::remove_file(path_of(&drafts(dir), name)?).is_ok();
+    Ok(fs::remove_file(path_of(dir, name)?).is_ok() || draft)
 }
 
 /// Steps that ran successfully in a workspace since an event sequence number. Text the log
@@ -241,7 +302,14 @@ pub fn run(id: &str, dir: &std::path::Path, name: &str, args: Map<String, Value>
         r.fails_in_a_row += 1;
     }
     r.updated = now;
-    put(dir, &r)?;
+    // A draft that ran again belongs in the book; one that failed stays a draft.
+    let draft = drafts(dir);
+    if path_of(dir, name)?.exists() || out.ok {
+        put(dir, &r)?;
+        let _ = fs::remove_file(path_of(&draft, name)?);
+    } else {
+        put(&draft, &r)?;
+    }
     if let Value::Object(o) = &mut out.report {
         o.insert("recipe".into(), json!({"name": r.name, "check": r.check, "runs": r.runs, "fails": r.fails, "broken": r.fails_in_a_row >= 2}));
         if !out.ok {
@@ -341,7 +409,7 @@ pub fn save(id: Option<&str>, dir: &std::path::Path, mut r: Recipe, from_events_
     for s in r.steps.iter_mut() {
         stripped |= strip_session_ids(s);
     }
-    let existing = get(dir, &r.name).ok();
+    let existing = get_one(dir, &r.name).ok();
     if existing.is_some() && !replace {
         bail!("recipe {:?} exists; pass replace=true to update it (its run counts are kept)", r.name);
     }
@@ -357,6 +425,7 @@ pub fn save(id: Option<&str>, dir: &std::path::Path, mut r: Recipe, from_events_
     }
     r.updated = now;
     let p = put(dir, &r)?;
+    let _ = fs::remove_file(path_of(&drafts(dir), &r.name)?);
     Ok((p, r, existing.is_some(), stripped))
 }
 

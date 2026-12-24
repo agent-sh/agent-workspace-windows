@@ -310,7 +310,11 @@ pub fn kill_app(id: &str, target: &str, dry_run: bool) -> Result<Value> {
 
 // ---------------------------------------------------------------- window targeting
 
+/// The fields may also come inside a "window" object, as in batch steps, where "title" and
+/// "class_name" are understood too: a target that is silently ignored sends input to the top window.
 #[derive(Debug, Clone, Default, Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(from = "MatchInput")]
+#[schemars(!from)]
 pub struct WindowMatch {
     /// Window handle from workspace_list_windows.
     pub window_id: Option<i64>,
@@ -320,6 +324,43 @@ pub struct WindowMatch {
     /// app_id or name given at launch.
     #[serde(alias = "app_id")]
     pub app: Option<String>,
+}
+
+#[derive(Default, Deserialize)]
+struct NestedMatch {
+    #[serde(alias = "id")]
+    window_id: Option<i64>,
+    #[serde(alias = "title")]
+    title_contains: Option<String>,
+    #[serde(alias = "class", alias = "class_name")]
+    class_contains: Option<String>,
+    pid: Option<u32>,
+    #[serde(alias = "app_id")]
+    app: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct MatchInput {
+    window_id: Option<i64>,
+    title_contains: Option<String>,
+    class_contains: Option<String>,
+    pid: Option<u32>,
+    #[serde(alias = "app_id")]
+    app: Option<String>,
+    window: Option<NestedMatch>,
+}
+
+impl From<MatchInput> for WindowMatch {
+    fn from(m: MatchInput) -> Self {
+        let n = m.window.unwrap_or_default();
+        WindowMatch {
+            window_id: m.window_id.or(n.window_id),
+            title_contains: m.title_contains.or(n.title_contains),
+            class_contains: m.class_contains.or(n.class_contains),
+            pid: m.pid.or(n.pid),
+            app: m.app.or(n.app),
+        }
+    }
 }
 
 impl WindowMatch {
@@ -382,6 +423,11 @@ pub struct Shot {
 
 /// Composite every visible window bottom-up, the way a screen would show them.
 pub fn composite(id: &str, only: Option<&WindowMatch>) -> Result<(image::RgbaImage, (i32, i32), Vec<String>)> {
+    composite_with(id, only, None)
+}
+
+/// composite, with a picture painted over one window's drawing area; windows above it stay above.
+fn composite_with(id: &str, only: Option<&WindowMatch>, fill: Option<&crate::look::Fill>) -> Result<(image::RgbaImage, (i32, i32), Vec<String>)> {
     let (m, d) = open(id)?;
     let mut notes = vec![];
     let (ox, oy, cw, ch, wins) = match only {
@@ -421,6 +467,13 @@ pub fn composite(id: &str, only: Option<&WindowMatch>) -> Result<(image::RgbaIma
                 if blank {
                     notes.push(format!("window {:?} captured blank: if it is a WPF app, relaunch it with software_render=true", w.title));
                 }
+                match fill {
+                    Some(f) if f.window_id == w.window_id => image::imageops::replace(&mut canvas, &f.image, (f.x - ox) as i64, (f.y - oy) as i64),
+                    _ if crate::look::is_revit(w) && crate::look::canvas_of(h).is_some() => {
+                        notes.push("Revit's drawing area is always blank in this picture; that says nothing about the drawing. See it with workspace_look, or a {\"action\":\"look\"} step at the end of a batch".into());
+                    }
+                    _ => {}
+                }
             }
             Err(e) => notes.push(format!("window {:?}: {e}", w.title)),
         }
@@ -429,12 +482,22 @@ pub fn composite(id: &str, only: Option<&WindowMatch>) -> Result<(image::RgbaIma
 }
 
 pub fn screenshot(id: &str, only: Option<&WindowMatch>, max_width: Option<u32>, output_path: Option<String>) -> Result<Shot> {
-    let (canvas, (ox, oy), notes) = composite(id, only)?;
+    screenshot_with(id, only, max_width, output_path, None)
+}
+
+pub fn screenshot_with(id: &str, only: Option<&WindowMatch>, max_width: Option<u32>, output_path: Option<String>, fill: Option<&crate::look::Fill>) -> Result<Shot> {
+    let (canvas, origin, notes) = composite_with(id, only, fill)?;
+    save_shot(id, canvas, origin, 1.0, notes, max_width, output_path)
+}
+
+/// Shrink a picture to max_width, write it as PNG and keep it with the workspace's screenshots.
+/// scale is image pixels per workspace pixel before shrinking.
+pub fn save_shot(id: &str, canvas: image::RgbaImage, (ox, oy): (i32, i32), scale: f64, notes: Vec<String>, max_width: Option<u32>, output_path: Option<String>) -> Result<Shot> {
     let mut img = image::DynamicImage::ImageRgba8(canvas);
-    let mut scale = 1.0;
+    let mut scale = scale;
     if let Some(mw) = max_width {
         if img.width() > mw && mw >= 200 {
-            scale = mw as f64 / img.width() as f64;
+            scale *= mw as f64 / img.width() as f64;
             let nh = (img.height() as f64 * scale).round() as u32;
             img = img.resize_exact(mw, nh.max(1), image::imageops::FilterType::Triangle);
         }
@@ -741,4 +804,27 @@ pub fn artifacts(id: &str, existing_only: bool) -> Result<Value> {
         }
     }
     Ok(json!({"id": id, "dir": d, "artifacts": items}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Deserialize)]
+    struct Params {
+        max_depth: Option<usize>,
+        #[serde(flatten)]
+        window: WindowMatch,
+    }
+
+    #[test]
+    fn a_window_may_be_given_flat_or_nested() {
+        let flat: Params = serde_json::from_value(json!({"title_contains": "Revit", "max_depth": 3})).unwrap();
+        assert_eq!((flat.window.title_contains.as_deref(), flat.max_depth), (Some("Revit"), Some(3)));
+        let nested: Params = serde_json::from_value(json!({"window": {"title": "Options", "class_name": "#32770"}})).unwrap();
+        assert_eq!(nested.window.title_contains.as_deref(), Some("Options"));
+        assert_eq!(nested.window.class_contains.as_deref(), Some("#32770"));
+        let none: Params = serde_json::from_value(json!({})).unwrap();
+        assert!(none.window.is_empty());
+    }
 }

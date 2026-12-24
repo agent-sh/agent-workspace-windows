@@ -437,7 +437,10 @@ pub fn click_at(desktop: &str, hwnd: i64, x: i32, y: i32) -> Result<Value> {
     on_desktop(desktop, move |auto| {
         let t0 = Instant::now();
         let under = at_point(auto, hwnd, x, y, BUSY_WAIT)?;
-        let (e, n) = under.iter().find(|(_, n)| clickable(&n.control_type)).ok_or_else(|| anyhow!("no control to press at {x},{y}"))?;
+        let (e, n) = under.iter().find(|(_, n)| clickable(&n.control_type)).ok_or_else(|| {
+            let what = under.iter().find(|(_, n)| !n.name.is_empty()).map(|(_, n)| format!("{} {:?}", n.control_type, n.name)).unwrap_or_else(|| "nothing with a name".into());
+            anyhow!("no control to press at {x},{y}, only {what}; aim at the middle of a button's icon in a full-size screenshot, or use the command's keyboard shortcut")
+        })?;
         if !n.enabled {
             bail!("{:?} ({}) is disabled", n.name, n.control_type);
         }

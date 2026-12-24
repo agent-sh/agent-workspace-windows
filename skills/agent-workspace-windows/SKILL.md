@@ -22,7 +22,13 @@ Pick the fastest route per control:
 - **Classic Win32 controls** (a few ms): `click` at coordinates, `type`, `ui_invoke` / `ui_set_value` on buttons and edit boxes (sent as window messages).
 - **UI Automation reads** (20-60 ms): `workspace_ui_tree`, `ui_find`, `ui_read` to locate and check controls.
 - **UI Automation actions on WPF** (about 2 s each, a Windows limit on hidden desktops): `ui_invoke`, `ui_set_value`. Use them when no key route exists.
-- A single left `click` in a WPF window presses the control under the point (0.3.2 and later). In large windows such as Revit this is the fast way: take the position from the screenshot, divided by its `scale`. Finding a control by name there takes about half a minute the first time and is quick when repeated. Right clicks, double clicks and drags do not reach WPF.
+- A single left `click` in a WPF window presses the control under the point (0.3.2 and later). In large windows such as Revit this is the fast way: take the position from the screenshot, divided by its `scale`. Finding a control by name there takes about half a minute the first time and is quick when repeated. Right clicks, double clicks and drags do not reach WPF, but they do reach web panels inside it, such as Revit's Project Browser.
+
+### Revit
+
+- See the drawing with `workspace_look` or a `{"action":"look"}` step at the end of a batch: plain screenshots show the drawing area blank. Pass `x`, `y`, `width`, `height` to enlarge a part. What you see there you can click.
+- Prefer shortcuts (`{"action":"keys","keys":"WA"}`) to ribbon clicks. Views open with a `double_click` in the Project Browser.
+- Look after every change. The picture does not highlight the selection: read it from the ribbon tab (Modify | Walls) and Properties.
 
 Never put deleting, overwriting files, or anything the user must approve into a batch.
 
@@ -48,6 +54,9 @@ Never put deleting, overwriting files, or anything the user must approve into a 
 
 ## Keep the recipe book (your own tool, write it while you work)
 
+- Give every `workspace_batch` a `goal` in the user's words. A batch that works is kept as a draft recipe; a draft that works again through `recipe_run` joins the book.
+- `guide_search` before each kind of task and whenever a step fails: it covers guides, notes and recipes. `note_add` after finding a way around a problem or being corrected.
+- When a step fails, find another way (search, look again, another route) before reporting that it cannot be done.
 - After any job of two or more rounds that worked and that the user may ask for again, call `recipe_save` with `from_events_since` (from the batch result), a `use_when` in the user's words, `before`, `check`, and `{{params}}` for values that change. Prefer keys and names over coordinates; record `window_size` when you use coordinates.
 - Use: `recipe_run` with params, then check the screenshot against `check`.
 - Repair: when a recipe fails, finish the job step by step, then `recipe_save` the same name with `replace=true`. A recipe that failed twice in a row is marked broken.

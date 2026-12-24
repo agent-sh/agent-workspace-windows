@@ -287,11 +287,14 @@ pub struct BatchParams {
     /// close_window, launch, ui_invoke, ui_set_value, ui_read, ui_focus, ui_find, ui_wait, screenshot, paste, set_clipboard,
     /// raise_window, minimize_window, show_window, resize_window, run_app, run_in_terminal, terminal_input, terminal_read,
     /// browser_open, browser_navigate, browser_click, browser_type, browser_snapshot, browser_search_results,
-    /// browser_screenshot. Pointer steps with a window use window-relative coordinates; scroll takes clicks or
+    /// browser_screenshot, look (Revit's drawing, optional x, y, width, height to enlarge a part; best as the last step). Pointer steps with a window use window-relative coordinates; scroll takes clicks or
     /// direction (up/down/left/right) with amount; key takes a chord such as "ctrl+s".
     /// Steps that target a window accept "window": {"title_contains": "..."} or "window_id"; without one they use the
     /// window of the previous step, else the top window.
     pub steps: Vec<Value>,
+    /// What these steps do, in a few words the user would use ("tag all doors on this sheet"). A batch
+    /// that works is then kept by itself as a draft recipe under this name. Always give it.
+    pub goal: Option<String>,
     /// Stop at the first failing step (default true).
     pub stop_on_error: Option<bool>,
     /// Take one screenshot after the last step (default true).
@@ -363,6 +366,40 @@ pub struct RecipeSaveParams {
     /// Replace an existing recipe of the same name (its run counts are kept).
     pub replace: Option<bool>,
     pub dir: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct GuideSearch {
+    /// A few words, in English or the language of the guides: "area plan boundary", "export dwg layers".
+    pub query: String,
+    /// Search one guide only (its name from guide_list); learned notes and recipes are always searched.
+    pub guide: Option<String>,
+    /// Sections to return (default 4).
+    pub max: Option<usize>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct NoteAdd {
+    /// File to keep it in, for example walls, sheets, permits, preferences.
+    pub topic: String,
+    /// One line that says when it helps; the same title replaces the old note.
+    pub title: String,
+    /// What works, how to check it, and what failed before.
+    pub text: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct LookParams {
+    pub id: Option<String>,
+    #[serde(flatten)]
+    pub window: WindowMatch,
+    /// Give x, y, width and height (workspace pixels inside the drawing area) to enlarge that part, up to 8 times.
+    pub x: Option<i32>,
+    pub y: Option<i32>,
+    pub width: Option<i32>,
+    pub height: Option<i32>,
+    pub max_width: Option<u32>,
+    pub output_path: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -960,6 +997,42 @@ impl Server {
         text(crate::guides::list())
     }
 
+    #[tool(name = "guide_search", description = "Find how to do something: the best sections of the guides, of the notes learned on this computer and of the recipe book, a page at most. Use it before every kind of task and whenever a step fails, instead of reading whole files.", annotations(read_only_hint = true, open_world_hint = false))]
+    fn guide_search(&self, Parameters(p): Parameters<GuideSearch>) -> CallToolResult {
+        match crate::learn::search(&p.query, p.guide.as_deref(), p.max.unwrap_or(4)) {
+            Ok(v) => text(v),
+            Err(e) => fail(e),
+        }
+    }
+
+    #[tool(name = "note_add", description = "Write down one thing learned (what works here, a trap, how the user wants something) so every later conversation finds it with guide_search. The same topic and title replaces the old note. Do it right after finding a way around a problem or being corrected.", annotations(destructive_hint = false, open_world_hint = false))]
+    fn note_add(&self, Parameters(p): Parameters<NoteAdd>) -> CallToolResult {
+        match crate::learn::note(&p.topic, &p.title, &p.text) {
+            Ok(v) => text(v),
+            Err(e) => fail(e),
+        }
+    }
+
+    #[tool(name = "workspace_look", description = "See the drawing in a hidden Revit (full or LT). Plain screenshots always show its drawing area blank, because Revit draws it with the GPU; this has Revit render the visible part itself and returns the whole workspace picture with the drawing in place, sharp and in workspace pixels, so you can click what you see. With x, y, width, height it returns that part enlarged, to read small text or check a corner. Takes 2-4 s, changes nothing in the model, never touches the user's screen. Works inside a sketch too (boundary lines show in magenta) and keeps the selection; close dialogs and half-drawn elements first.", annotations(read_only_hint = true, open_world_hint = false))]
+    fn workspace_look(&self, Parameters(p): Parameters<LookParams>) -> CallToolResult {
+        if let Some(b) = self.guard() {
+            return b;
+        }
+        let region = match (p.x, p.y, p.width, p.height) {
+            (Some(x), Some(y), Some(width), Some(height)) => Some(crate::look::Region { x, y, width, height }),
+            (None, None, None, None) => None,
+            _ => return fail("to enlarge a part give x, y, width and height"),
+        };
+        match crate::look::look(&id_of(&p.id), &p.window, region, p.max_width, p.output_path) {
+            Ok(l) => {
+                let mut v = shot_meta(&l.shot);
+                v["look"] = l.detail;
+                with_images(v, std::slice::from_ref(&l.shot), true)
+            }
+            Err(e) => fail(e),
+        }
+    }
+
     #[tool(name = "guide_read", description = "Read a guide (its SKILL.md) or one of its files, such as references/bulk-tools.md. When a guide says 'read references/x.md', read it with this tool.", annotations(read_only_hint = true, open_world_hint = false))]
     fn guide_read(&self, Parameters(p): Parameters<GuideRead>) -> CallToolResult {
         match crate::guides::read(&p.name, p.file.as_deref()) {
@@ -1245,8 +1318,16 @@ impl Server {
             Ok(mut out) => {
                 if let Value::Object(o) = &mut out.report {
                     o.insert("events_since".into(), json!(seq_before));
+                }
+                let kept = crate::learn::record(&id, p.goal.as_deref(), seq_before, &out.report);
+                if let Value::Object(o) = &mut out.report {
+                    if let Some(k) = &kept {
+                        o.insert("recorded".into(), k.clone());
+                    }
                     o.insert("screenshots".into(), json!(out.shots.iter().map(shot_meta).collect::<Vec<_>>()));
-                    if out.ok {
+                    if !out.ok {
+                        o.insert("next".into(), json!("Find another way: guide_search with the goal, look again, then try another route (shortcut, dialog, properties, schedule). Note what worked with note_add."));
+                    } else if kept.is_none() {
                         o.insert("save_hint".into(), json!(format!("If this is a job the user may ask for again, save it: recipe_save with from_events_since={seq_before} and {{{{params}}}} for the values that change.")));
                     }
                 }
@@ -2127,7 +2208,7 @@ fn action_catalog() -> Value {
 
 #[tool_handler(
     name = "agent-workspace-windows",
-    instructions = "First, in every conversation: call guide_list and read (guide_read) the guide that fits the user's request; follow it, it was written for this user and computer (a guide's references/x.md files are read with guide_read name+file). Hidden Windows desktop for the agent: apps run there, never on the user's screen, and the user's mouse and keyboard stay theirs. Start with workspace_doctor and recipe_list. workspace_start (acknowledge_hidden_workspace=true), workspace_launch_app (software_render=true for WPF apps such as Revit), then work in rounds: workspace_observe once, plan several steps, run them with workspace_batch, look at the one screenshot it returns. workspace_click works on what the screenshot shows (divide image coordinates by its scale), ribbons included; classic controls also take key/type. In large WPF windows such as Revit click by position: finding a control by name (workspace_ui_invoke, ui_find, ui_tree) can take half a minute the first time. Web pages: workspace_open_browser, then workspace_browser_snapshot/navigate/click/type/screenshot (DevTools; works without the window painting). Text goes in with workspace_paste_text; the Windows clipboard is the user's, so never send Ctrl+C/Ctrl+V; the workspace has its own clipboard (workspace_set_clipboard/get_clipboard). Console commands: workspace_run_app; interactive CLI/TUI programs: workspace_run_in_terminal, then workspace_terminal_read/terminal_input (text, no screenshots); app output: workspace_read_app_log. Typed text is logged only as its size unless a batch has recordable=true. workspace_guardrails lists the rules. mcp_agent_context orients in one call; profile_list and workspace_open_profile start saved setups. After a job that worked and may be asked for again, save it with recipe_save (from_events_since from the batch result) using {{params}}; next time use recipe_run. Repair a recipe that failed. Not a sandbox: apps act as the user. Respect mcp_control_state: when the user pauses, stop acting."
+    instructions = "First, in every conversation: call guide_list and read (guide_read) the guide that fits the user's request; follow it, it was written for this user and computer (a guide's references/x.md files are read with guide_read name+file). Hidden Windows desktop for the agent: apps run there, never on the user's screen, and the user's mouse and keyboard stay theirs. Start with workspace_doctor and recipe_list. guide_search finds the section for the task at hand; use it before each kind of task and when something fails. Revit: its drawing area is blank in screenshots, so see it with workspace_look (or a look step at the end of a batch) and use keyboard shortcuts through keys steps before ribbon clicks. Give every batch a goal: one that works is kept as a recipe by itself. note_add keeps what you learned. workspace_start (acknowledge_hidden_workspace=true), workspace_launch_app (software_render=true for WPF apps such as Revit), then work in rounds: workspace_observe once, plan several steps, run them with workspace_batch, look at the one screenshot it returns. workspace_click works on what the screenshot shows (divide image coordinates by its scale), ribbons included; classic controls also take key/type. In large WPF windows such as Revit click by position: finding a control by name (workspace_ui_invoke, ui_find, ui_tree) can take half a minute the first time. Web pages: workspace_open_browser, then workspace_browser_snapshot/navigate/click/type/screenshot (DevTools; works without the window painting). Text goes in with workspace_paste_text; the Windows clipboard is the user's, so never send Ctrl+C/Ctrl+V; the workspace has its own clipboard (workspace_set_clipboard/get_clipboard). Console commands: workspace_run_app; interactive CLI/TUI programs: workspace_run_in_terminal, then workspace_terminal_read/terminal_input (text, no screenshots); app output: workspace_read_app_log. Typed text is logged only as its size unless a batch has recordable=true. workspace_guardrails lists the rules. mcp_agent_context orients in one call; profile_list and workspace_open_profile start saved setups. After a job that worked and may be asked for again, save it with recipe_save (from_events_since from the batch result) using {{params}}; next time use recipe_run. Repair a recipe that failed. Not a sandbox: apps act as the user. Respect mcp_control_state: when the user pauses, stop acting."
 )]
 impl ServerHandler for Server {}
 

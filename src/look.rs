@@ -1,0 +1,251 @@
+//! See the drawing area of a program that draws it with the GPU.
+//!
+//! Direct3D presents nothing on a desktop nobody looks at, so Revit's drawing area is blank in
+//! every kind of window capture. Revit can still draw it: Export Image renders the visible part
+//! of the window to a file, at the size asked for. look() runs that export in the hidden Revit
+//! and puts the picture back where the drawing area is, so one image shows the ribbon, the
+//! palettes and the drawing, all in workspace pixels.
+
+use crate::win::{self, WinInfo};
+use crate::ws;
+use anyhow::{anyhow, bail, Result};
+use serde_json::{json, Value};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+use windows_sys::Win32::Foundation::HWND;
+
+/// A picture to paint over one window's drawing area while the workspace is composed.
+pub struct Fill {
+    pub window_id: i64,
+    pub x: i32,
+    pub y: i32,
+    pub image: image::RgbaImage,
+}
+
+/// Part of the drawing area to enlarge, in workspace pixels.
+#[derive(Clone, Copy, Debug)]
+pub struct Region {
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+}
+
+pub struct Looked {
+    pub shot: ws::Shot,
+    pub detail: Value,
+}
+
+// Control ids of Revit's Export Image dialog; the same in every language.
+const NAME: i32 = 2539;
+const VISIBLE_PART: i32 = 2541;
+const FIT_TO: i32 = 2543;
+const PIXELS: i32 = 2549;
+const HORIZONTAL: i32 = 2588;
+const SHADED_FORMAT: i32 = 2546;
+const LINE_FORMAT: i32 = 2547;
+const HIDE: [i32; 3] = [2550, 2551, 2552]; // reference planes, crop boundaries, scope boxes
+const OK: i32 = 1;
+const CANCEL: i32 = 2;
+
+const EXPORT_COMMAND: &str = "ID_FILE_PRINT_TO_IMAGE";
+const MAX_PIXELS: i32 = 7_000;
+
+/// The drawing area of a Revit main window: its largest visible canvas.
+pub fn canvas_of(top: HWND) -> Option<HWND> {
+    win::children(top)
+        .into_iter()
+        .filter(|h| win::class(*h).starts_with("AfxFrameOrView") && win::shown(*h))
+        .max_by_key(|h| {
+            let r = win::client_rect(*h);
+            (r.2 as i64) * (r.3 as i64)
+        })
+        .filter(|h| {
+            let r = win::client_rect(*h);
+            r.2 > 200 && r.3 > 150
+        })
+}
+
+pub fn is_revit(w: &WinInfo) -> bool {
+    w.title.starts_with("Autodesk Revit") && w.class.starts_with("HwndWrapper[")
+}
+
+/// "Autodesk Revit LT 2027.3 - [house - Floor Plan: 1]" -> "Autodesk Revit LT 2027", the name of its settings folder.
+pub fn product_of(title: &str) -> Option<String> {
+    let head = title.split(" - ").next()?;
+    let at = head.find(|c: char| c.is_ascii_digit())?;
+    let year: String = head[at..].chars().take_while(|c| c.is_ascii_digit()).collect();
+    (year.len() == 4).then(|| format!("{}{}", &head[..at], year))
+}
+
+/// The first shortcut of a command in Revit's KeyboardShortcuts.xml.
+pub fn shortcut_in(xml: &str, command: &str) -> Option<String> {
+    let needle = format!("CommandId=\"{command}\"");
+    let item = xml.split("<ShortcutItem ").find(|i| i.contains(&needle))?;
+    let item = item.split("/>").next()?;
+    let v = item.split("Shortcuts=\"").nth(1)?.split('"').next()?;
+    v.split('#').map(str::trim).find(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric())).map(String::from)
+}
+
+fn shortcuts_file(title: &str) -> Option<PathBuf> {
+    let base = PathBuf::from(std::env::var("APPDATA").ok()?).join("Autodesk").join("Revit");
+    Some(base.join(product_of(title)?).join("KeyboardShortcuts.xml"))
+}
+
+fn export_shortcut(title: &str) -> Result<String> {
+    let f = shortcuts_file(title).ok_or_else(|| anyhow!("cannot tell the Revit version from the window title {title:?}"))?;
+    std::fs::read_to_string(&f)
+        .ok()
+        .and_then(|x| shortcut_in(&x, EXPORT_COMMAND))
+        .ok_or_else(|| anyhow!("Revit has no keyboard shortcut for File > Export > Images and Animations > Image. Give it one (command {EXPORT_COMMAND}) in {} while Revit is closed, or in View > User Interface > Keyboard Shortcuts, then look again", f.display()))
+}
+
+fn wait_for<T>(ms: u64, mut f: impl FnMut() -> Option<T>) -> Option<T> {
+    let t0 = Instant::now();
+    loop {
+        if let Some(v) = f() {
+            return Some(v);
+        }
+        if t0.elapsed() > Duration::from_millis(ms) {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+fn dialogs(d: &win::Desktop, pid: u32) -> Vec<WinInfo> {
+    win::list_windows(d, false).into_iter().filter(|w| w.pid == pid && w.class == "#32770").collect()
+}
+
+fn newest_picture(dir: &Path, stem: &str) -> Option<PathBuf> {
+    std::fs::read_dir(dir).ok()?.flatten().map(|e| e.path()).find(|p| {
+        p.file_name().and_then(|n| n.to_str()).map(|n| n.starts_with(stem)).unwrap_or(false)
+            && p.extension().and_then(|x| x.to_str()).map(|x| matches!(x.to_ascii_lowercase().as_str(), "jpg" | "jpeg" | "png")).unwrap_or(false)
+    })
+}
+
+/// Have Revit draw its visible drawing area to a picture of the given width.
+fn export(id: &str, d: &win::Desktop, w: &WinInfo, canvas: HWND, width: i32) -> Result<image::RgbaImage> {
+    let top = win::hwnd(w.window_id);
+    if !win::enabled(top) {
+        let open: Vec<String> = dialogs(d, w.pid).into_iter().map(|x| x.title).collect();
+        bail!("Revit is waiting on a dialog ({}); a screenshot shows it. Finish or close it, then look again", open.join(", "));
+    }
+    let keys = export_shortcut(&w.title)?;
+    let dir = ws::dir(id).join("looks");
+    std::fs::create_dir_all(&dir)?;
+    let stem = format!("look-{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|t| t.as_millis()).unwrap_or(0));
+    let before: Vec<i64> = dialogs(d, w.pid).iter().map(|x| x.window_id).collect();
+    win::post_chars(canvas, &keys);
+    let dlg = wait_for(8_000, || dialogs(d, w.pid).into_iter().find(|x| !before.contains(&x.window_id)))
+        .ok_or_else(|| anyhow!("Revit did not open its Export Image dialog for the shortcut {keys}. A half-drawn element or an open menu can hold the keys: press Escape once, then look again. If nothing is open, the shortcut was added after this Revit started: restart it"))?;
+    let h = win::hwnd(dlg.window_id);
+    if win::dlg_item(h, VISIBLE_PART).is_none() || win::dlg_item(h, NAME).is_none() {
+        bail!("Revit opened {:?} instead of the Export Image dialog; read it with a screenshot", dlg.title);
+    }
+    let press = |c: i32| win::dlg_item(h, c).map(win::send_click).is_some();
+    press(VISIBLE_PART);
+    press(FIT_TO);
+    press(HORIZONTAL);
+    for c in HIDE {
+        if let Some(b) = win::dlg_item(h, c) {
+            if win::checked(b) {
+                win::send_click(b);
+            }
+        }
+    }
+    for c in [SHADED_FORMAT, LINE_FORMAT] {
+        if let Some(b) = win::dlg_item(h, c) {
+            let now = win::get_text(b);
+            if !(now.starts_with("JPEG") || now.starts_with("PNG")) {
+                win::choose(h, b, c, "JPEG (lossless)");
+            }
+        }
+    }
+    let field = |c: i32, v: &str| win::dlg_item(h, c).map(|b| win::set_text(b, v)).unwrap_or(false);
+    if !field(PIXELS, &width.to_string()) || !field(NAME, &dir.join(&stem).to_string_lossy()) {
+        press(CANCEL);
+        bail!("the Export Image dialog did not take the size or the file name");
+    }
+    win::dlg_item(h, OK).map(win::press_button).ok_or_else(|| anyhow!("the Export Image dialog has no OK button"))?;
+    let picture = wait_for(60_000, || {
+        if win::is_window(h) && win::shown(h) {
+            return None;
+        }
+        let p = newest_picture(&dir, &stem)?;
+        let img = image::open(&p).ok()?;
+        Some((p, img.to_rgba8()))
+    });
+    let (p, img) = picture.ok_or_else(|| {
+        let open: Vec<String> = dialogs(d, w.pid).into_iter().map(|x| x.title).collect();
+        anyhow!("Revit made no picture within 60 s{}", if open.is_empty() { String::new() } else { format!("; it shows: {}", open.join(", ")) })
+    })?;
+    let _ = std::fs::remove_file(p);
+    Ok(img)
+}
+
+/// Picture of the workspace with Revit's drawing in it, or of a part of the drawing enlarged.
+pub fn look(id: &str, wm: &ws::WindowMatch, region: Option<Region>, max_width: Option<u32>, output_path: Option<String>) -> Result<Looked> {
+    let t0 = Instant::now();
+    let (m, d) = ws::open(id)?;
+    let w = ws::find_windows(&m, &d, wm)
+        .into_iter()
+        .find(is_revit)
+        .ok_or_else(|| anyhow!("no Revit window in workspace {id}; other programs show up in workspace_screenshot"))?;
+    if w.minimized {
+        bail!("the Revit window is minimized; show it with workspace_show_window first");
+    }
+    let canvas = canvas_of(win::hwnd(w.window_id)).ok_or_else(|| anyhow!("Revit shows no drawing area (its Home page, or a schedule view); use workspace_screenshot"))?;
+    let (cx, cy, cw, ch) = win::client_rect(canvas);
+    let view = w.title.split_once(" - [").map(|(_, v)| v.trim_end_matches(']').to_string()).unwrap_or_default();
+
+    if let Some(r) = region {
+        let (x0, y0) = (r.x.max(cx), r.y.max(cy));
+        let (x1, y1) = ((r.x + r.width).min(cx + cw), (r.y + r.height).min(cy + ch));
+        if x1 - x0 < 20 || y1 - y0 < 20 {
+            bail!("the part to enlarge must lie in the drawing area: x {cx}..{}, y {cy}..{}", cx + cw, cy + ch);
+        }
+        let zoom = (1600.0 / (x1 - x0) as f64).clamp(1.0, 8.0).min(MAX_PIXELS as f64 / cw as f64);
+        let img = export(id, &d, &w, canvas, (cw as f64 * zoom).round() as i32)?;
+        let k = img.width() as f64 / cw as f64;
+        let px = |v: i32| (v as f64 * k).round() as u32;
+        let (ix, iy) = (px(x0 - cx).min(img.width() - 1), px(y0 - cy).min(img.height() - 1));
+        let part = image::imageops::crop_imm(&img, ix, iy, px(x1 - x0).min(img.width() - ix), px(y1 - y0).min(img.height() - iy)).to_image();
+        let shot = ws::save_shot(id, part, (x0, y0), k, vec![], max_width, output_path)?;
+        let detail = json!({"view": view, "enlarged": {"x": x0, "y": y0, "width": x1 - x0, "height": y1 - y0}, "to_workspace": format!("x = {x0} + image_x / scale, y = {y0} + image_y / scale"), "ms": t0.elapsed().as_millis() as u64});
+        return Ok(Looked { shot, detail });
+    }
+
+    let mut img = export(id, &d, &w, canvas, cw)?;
+    if (img.width() as i32, img.height() as i32) != (cw, ch) && (img.width() as i32 - cw).abs() + (img.height() as i32 - ch).abs() > 4 {
+        img = image::imageops::resize(&img, cw as u32, ch as u32, image::imageops::FilterType::Triangle);
+    }
+    let fill = Fill { window_id: w.window_id, x: cx, y: cy, image: img };
+    let shot = ws::screenshot_with(id, None, max_width, output_path, Some(&fill))?;
+    let detail = json!({"view": view, "drawing_area": {"x": cx, "y": cy, "width": cw, "height": ch}, "ms": t0.elapsed().as_millis() as u64});
+    Ok(Looked { shot, detail })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_folder_comes_from_the_title() {
+        assert_eq!(product_of("Autodesk Revit LT 2027.3 - [house - Floor Plan: 1]").as_deref(), Some("Autodesk Revit LT 2027"));
+        assert_eq!(product_of("Autodesk Revit 2026 - [a.rvt - 3D View: {3D}]").as_deref(), Some("Autodesk Revit 2026"));
+        assert_eq!(product_of("Export Image"), None);
+    }
+
+    #[test]
+    fn shortcut_is_read_from_the_command_s_own_item() {
+        let xml = r#"<Shortcuts>
+  <ShortcutItem CommandName="Modify" CommandId="ID_BUTTON_SELECT" Shortcuts="MD" Paths="x" />
+  <ShortcutItem CommandName="Image" CommandId="ID_FILE_PRINT_TO_IMAGE" Shortcuts="Ctrl+9#JI#XI" Paths="y" />
+  <ShortcutItem CommandName="PDF" CommandId="ID_EXPORT_PDF" Paths="z" />
+</Shortcuts>"#;
+        assert_eq!(shortcut_in(xml, EXPORT_COMMAND).as_deref(), Some("JI"));
+        assert_eq!(shortcut_in(xml, "ID_EXPORT_PDF"), None);
+        assert_eq!(shortcut_in(xml, "ID_EXPORT"), None);
+    }
+}

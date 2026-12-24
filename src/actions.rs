@@ -15,6 +15,9 @@ pub struct Ctx {
     pub last_window: Option<i64>,
     /// Last control clicked, used as the keyboard target when nothing inside the window has focus.
     pub last_control: Option<i64>,
+    /// last_window is what this batch knows, also when it is None. A fresh context knows nothing
+    /// and leaves the daemon its own memory.
+    pub window_known: bool,
     /// Program started last in this batch, until a step names a window: what wait_ready waits for.
     pub launched: Option<u32>,
     pub shots: Vec<Shot>,
@@ -336,10 +339,12 @@ pub fn run(id: &str, step: &Value, ctx: &mut Ctx, perms: &Permissions) -> Result
             let mut tgt = keyboard_target(&_m, &w, ctx)? as isize;
             // A chord such as Ctrl+S is lost without a word when nothing inside Revit's main window
             // has the keyboard, or its "export complete" notice has it: give it to the drawing.
+            // Its ribbon fields have no window of their own and look the same from here, so plain
+            // keys and the chords of text editing stay where they are.
             let top = win::hwnd(w.window_id);
             let outside = tgt == top as isize || (win::root_of(tgt as _) != top && !win::is_text_input(tgt as _));
-            if outside && crate::look::is_revit(&w) && win::enabled(top) {
-                if let Some(raw) = crate::look::canvases(top).first().map(|h| *h as isize) {
+            if outside && program_chord(key, &mods) && crate::look::is_revit(&w) && win::enabled(top) {
+                if let Some(raw) = drawing_of(top) {
                     win::on_desktop(&_m.desktop, move || win::focus_control(raw as _))?;
                     tgt = raw;
                 }
@@ -361,7 +366,7 @@ pub fn run(id: &str, step: &Value, ctx: &mut Ctx, perms: &Permissions) -> Result
             let revit = crate::look::is_revit(&w);
             // One to three letters for Revit's main window are a command: they go to the drawing,
             // whatever has the keyboard, and may be logged. Text for a field goes in with "type".
-            let drawing = crate::look::canvases(win::hwnd(w.window_id)).first().map(|h| *h as isize);
+            let drawing = drawing_of(win::hwnd(w.window_id));
             let shortcut = revit && drawing.is_some() && seq.len() <= 3 && seq.chars().all(|c| c.is_ascii_alphanumeric());
             if let (true, Some(raw)) = (shortcut, drawing) {
                 win::on_desktop(&_m.desktop, move || win::focus_control(raw as _))?;
@@ -419,7 +424,8 @@ pub fn run(id: &str, step: &Value, ctx: &mut Ctx, perms: &Permissions) -> Result
                     if wm.is_empty() {
                         match last.filter(|w| win::is_window(win::hwnd(*w))) {
                             Some(w) => wm.window_id = Some(w),
-                            None => wm.pid = launched,
+                            // a starter that has handed over and ended owns no window
+                            None => wm.pid = launched.filter(|p| matches!(win::wait_pid(*p, 0), Ok(None))),
                         }
                     }
                     found = ws::find_windows(&m, &d, &wm).into_iter().next();
@@ -496,6 +502,7 @@ pub fn run(id: &str, step: &Value, ctx: &mut Ctx, perms: &Permissions) -> Result
             let args: Vec<String> = step.get("args").and_then(|a| a.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
             let app = ws::launch(id, cmd, &args, s(step, "cwd"), s(step, "name").map(String::from), b(step, "software_render").unwrap_or(false), perms, &env_of(step))?;
             ctx.last_window = None;
+            ctx.window_known = true;
             ctx.launched = Some(app.pid);
             json!({"app": app})
         }
@@ -570,8 +577,9 @@ pub fn run(id: &str, step: &Value, ctx: &mut Ctx, perms: &Permissions) -> Result
             // same command by the user's own shortcut takes none. Shortcuts need a drawing view.
             let cmd = s(step, "automation_id").filter(|a| action == "ui_invoke" && a.starts_with("ID_") && crate::look::is_revit(&w));
             let known = cmd.map(|c| crate::look::command(&w.title, c, true));
-            if let (Some(c), Some(Ok(_))) = (cmd, &known) {
-                if !crate::look::canvases(win::hwnd(w.window_id)).is_empty() {
+            if let (Some(c), Some(Ok(k))) = (cmd, &known) {
+                // Keys that also start another command are no way to press exactly this button.
+                if k.also.is_empty() && drawing_of(win::hwnd(w.window_id)).is_some() {
                     return run_command(&m, &w, c, true, ctx);
                 }
             }
@@ -637,6 +645,28 @@ fn chord(raw: &str) -> Result<(&str, u16, Vec<u16>)> {
     Ok((key, win::vk(key).ok_or_else(|| anyhow!("unknown key {key:?}"))?, mods))
 }
 
+/// A chord or function key that is a command of the program, also while a text field has the
+/// keyboard. Undo and the like belong to the field.
+fn program_chord(key: &str, mods: &[u16]) -> bool {
+    let k = key.trim().to_ascii_lowercase();
+    if k.len() > 1 && k.strip_prefix('f').is_some_and(|n| n.parse::<u8>().is_ok()) {
+        return true;
+    }
+    let ctrl = win::vk("ctrl").is_some_and(|v| mods.contains(&v));
+    ctrl && k.len() == 1 && !matches!(k.as_str(), "z" | "y" | "a" | "b" | "i" | "u" | "c" | "x" | "v")
+}
+
+/// Revit's drawing area: the one with the keyboard when several views are tiled, else the largest.
+fn drawing_of(top: windows_sys::Win32::Foundation::HWND) -> Option<isize> {
+    let all = crate::look::canvases(top);
+    all.iter().find(|h| in_drawing(**h)).or(all.first()).map(|h| *h as isize)
+}
+
+fn in_drawing(canvas: windows_sys::Win32::Foundation::HWND) -> bool {
+    let focus = win::focus_of(win::root_of(canvas));
+    focus == canvas || win::children(canvas).contains(&focus)
+}
+
 /// Press plain keys one after another.
 fn press_letters(tgt: windows_sys::Win32::Foundation::HWND, seq: &str, revit: bool) -> Result<()> {
     for c in seq.chars() {
@@ -676,8 +706,11 @@ fn run_command(m: &ws::Manifest, w: &win::WinInfo, what: &str, exact: bool, ctx:
     }
     let c = crate::look::command(&w.title, what, exact)?;
     let keys = c.keys.ok_or_else(|| anyhow!("no keyboard shortcut is set for {}", c.name))?;
-    let canvas = crate::look::canvases(win::hwnd(w.window_id)).first().map(|h| *h as isize).ok_or_else(|| anyhow!("Revit shows no drawing now (a schedule, or its Home page), and shortcuts go to the drawing: open a drawing view first, or press the button with ui_invoke"))?;
+    let canvas = drawing_of(win::hwnd(w.window_id)).ok_or_else(|| anyhow!("Revit shows no drawing now (a schedule, or its Home page), and shortcuts go to the drawing: open a drawing view first, or press the button with ui_invoke"))?;
     win::on_desktop(&m.desktop, move || win::focus_control(canvas as _))?;
+    if !in_drawing(canvas as _) {
+        bail!("the drawing did not take the keyboard, so nothing was sent; click an empty place in it and try again");
+    }
     if keys.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit()) {
         press_letters(canvas as _, &keys, true)?;
     } else {
@@ -868,9 +901,14 @@ pub fn via_daemon(id: &str, step: &Value) -> Result<Value> {
 fn in_daemon(id: &str, step: &Value, ctx: &mut Ctx) -> Result<Value> {
     let (m, _d) = ws::open(id)?;
     crate::daemon::ensure(&m)?;
-    let r = crate::daemon::call(id, &json!({"step": step, "last_window": ctx.last_window}), Duration::from_secs(2))?;
-    if let Some(w) = r["last_window"].as_i64() {
-        ctx.last_window = Some(w);
+    let mut req = json!({"step": step});
+    if ctx.window_known || ctx.last_window.is_some() {
+        req["last_window"] = json!(ctx.last_window);
+    }
+    let r = crate::daemon::call(id, &req, Duration::from_secs(2))?;
+    if let Some(w) = r.get("last_window") {
+        ctx.last_window = w.as_i64();
+        ctx.window_known = true;
     }
     if r["ok"] == true {
         Ok(r["detail"].clone())
@@ -997,6 +1035,14 @@ mod tests {
         assert_eq!(wm.app.as_deref(), Some("form"));
         let nested = window_match(&json!({"action": "key", "window": {"class_contains": "Edit"}, "class_contains": "Other"}));
         assert_eq!(nested.class_contains.as_deref(), Some("Edit"));
+    }
+
+    #[test]
+    fn only_program_chords_leave_a_field() {
+        let ctrl = win::vk("ctrl").unwrap();
+        for (key, mods, leaves) in [("s", vec![ctrl], true), ("o", vec![ctrl], true), ("f7", vec![], true), ("z", vec![ctrl], false), ("a", vec![ctrl], false), ("enter", vec![], false), ("delete", vec![], false), ("f", vec![], false)] {
+            assert_eq!(program_chord(key, &mods), leaves, "{key}");
+        }
     }
 
     #[test]

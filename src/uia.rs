@@ -535,13 +535,18 @@ pub fn invoke(desktop: &str, hwnd: i64, sel: Selector, max_depth: usize) -> Resu
                 }
             }
         }
-        // An entry of a classic list box says it can be invoked and then does nothing: the dialog
-        // went on with the entry selected before.
-        let in_list_box = n.control_type == "ListItem" && auto.get_control_view_walker().and_then(|w| w.get_parent(&e)).and_then(|p| p.get_classname()).is_ok_and(|c| c.to_ascii_lowercase().contains("listbox"));
-        let how = match e.get_pattern::<UISelectionItemPattern>() {
-            Ok(p) if in_list_box => p.select().map(|_| "select").map_err(|err| anyhow!("{err}"))?,
-            _ => press(&e, &n)?,
-        };
+        // An entry of a classic list box says it can be invoked and then does nothing, and UIA's
+        // Select is not taken by a list that allows several: the dialog went on with what was
+        // selected before. The list's own messages are.
+        let list = (n.control_type == "ListItem").then(|| auto.get_control_view_walker().and_then(|w| w.get_parent(&e)).ok()).flatten().filter(|p| p.get_classname().is_ok_and(|c| c.to_ascii_lowercase().contains("listbox")));
+        if let Some(list) = list {
+            let h: isize = list.get_native_window_handle().map(Into::into).unwrap_or(0);
+            if h == 0 || !win::list_entry(h as _, &n.name).is_some_and(|at| win::select_entry(h as _, at)) {
+                bail!("the list did not select {:?}; click it instead ({}, {})", n.name, n.x + n.width / 2, n.y + n.height / 2);
+            }
+            return Ok(json!({"done": "select", "element": n, "find_ms": find_ms}));
+        }
+        let how = press(&e, &n)?;
         Ok(json!({"done": how, "element": n, "find_ms": find_ms, "total_ms": t0.elapsed().as_millis() as u64}))
     })
 }

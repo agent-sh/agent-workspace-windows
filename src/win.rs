@@ -504,6 +504,45 @@ pub fn wait_ready(quiet_ms: u64, timeout_ms: u64, mut find: impl FnMut() -> Resu
     }
 }
 
+/// The place of an entry in a classic list box by its text; None when no entry or several have it.
+pub fn list_entry(list: HWND, text: &str) -> Option<usize> {
+    const LB_FINDSTRINGEXACT_MSG: u32 = 0x01A2;
+    let w = wide(text);
+    let find = |after: isize| unsafe { ask(list, LB_FINDSTRINGEXACT_MSG, after as WPARAM, w.as_ptr() as LPARAM) }.filter(|i| (*i as i32) >= 0);
+    // The search starts after the given entry and goes round: the same entry again means one only.
+    let first = find(-1)?;
+    (find(first as isize) == Some(first)).then_some(first)
+}
+
+/// Select one entry of a classic list box, bring it into view and tell the dialog, as a click
+/// does. False when the list did not take it.
+pub fn select_entry(list: HWND, index: usize) -> bool {
+    const SETSEL: u32 = 0x0185;
+    const SETCURSEL: u32 = 0x0186;
+    const GETSEL: u32 = 0x0187;
+    const GETCURSEL: u32 = 0x0188;
+    const SETTOPINDEX: u32 = 0x0197;
+    const SELCHANGE: usize = 1;
+    const SEVERAL: i32 = 0x0008 | 0x0800; // LBS_MULTIPLESEL, LBS_EXTENDEDSEL
+    unsafe {
+        let several = GetWindowLongW(list, GWL_STYLE) & SEVERAL != 0;
+        ask(list, SETTOPINDEX, index, 0);
+        let took = if several {
+            ask(list, SETSEL, 0, -1);
+            ask(list, SETSEL, 1, index as LPARAM);
+            ask(list, GETSEL, index, 0).is_some_and(|s| s as i32 > 0)
+        } else {
+            ask(list, SETCURSEL, index, 0);
+            ask(list, GETCURSEL, 0, 0) == Some(index)
+        };
+        if took {
+            let id = GetDlgCtrlID(list) as u32 as usize & 0xFFFF;
+            ask(GetParent(list), WM_COMMAND, id | (SELCHANGE << 16), list as LPARAM);
+        }
+        took
+    }
+}
+
 pub fn checked(h: HWND) -> bool {
     unsafe { ask(h, 0x00F0, 0, 0) == Some(1) } // BM_GETCHECK
 }

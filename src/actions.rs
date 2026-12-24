@@ -788,6 +788,9 @@ pub fn run_logged(id: &str, step: &Value, ctx: &mut Ctx, perms: &Permissions) ->
     let ok = r.is_ok();
     let logged = !matches!(action.as_str(), "screenshot" | "browser_screenshot" | "browser_snapshot" | "browser_targets" | "browser_search_results" | "active_window" | "terminal_read");
     if logged {
+        // An optional step that failed is part of the job (it may repeat a dropped key), so a
+        // recipe made from these events keeps it. A refusal is not.
+        let passed_over = !ok && step["optional"] == true && !r.as_ref().err().map(|e| e.is::<crate::Refused>()).unwrap_or(false);
         // Typed, pasted and set text stays out of the log unless the batch is recordable;
         // the step keeps only its size, and recipe_save turns it into a {{text_N}} parameter.
         let mut shown = step.clone();
@@ -798,16 +801,39 @@ pub fn run_logged(id: &str, step: &Value, ctx: &mut Ctx, perms: &Permissions) ->
             }
         }
         let shortcut = action == "keys" && r.as_ref().map(|d| d["shortcut"] == true).unwrap_or(false);
-        if !ctx.recordable && !shortcut {
-            if let Some(f) = private_field(&action) {
-                if let Some(t) = step.get(f).and_then(|t| t.as_str()) {
-                    shown[f] = json!({"redacted": true, "chars": t.chars().count()});
-                }
-            }
+        if !shortcut {
+            hide_text(&mut shown, &action, ctx.recordable);
         }
-        ws::event(id, "step", json!({"ok": ok, "ms": ms, "step": shown, "recordable": ctx.recordable, "error": r.as_ref().err().map(|e| e.to_string())}));
+        let mut detail = json!({"ok": ok, "ms": ms, "step": shown, "recordable": ctx.recordable, "error": r.as_ref().err().map(|e| e.to_string())});
+        if passed_over {
+            detail["passed_over"] = json!(true);
+        }
+        ws::event(id, "step", detail);
     }
     r
+}
+
+/// Log a step that was skipped because its unless_window was open: a recipe made from these
+/// events keeps it, for the day the window is not there yet.
+pub fn log_skipped(id: &str, step: &Value, recordable: bool) {
+    let mut shown = step.clone();
+    let action = s(step, "action").unwrap_or("").to_ascii_lowercase();
+    if shown.get_mut("window").filter(|w| !w.is_null()).map(|w| ws::plain_window(w).is_err()).unwrap_or(false) {
+        return;
+    }
+    hide_text(&mut shown, &action, recordable);
+    ws::event(id, "step", json!({"ok": true, "skipped": true, "step": shown, "recordable": recordable}));
+}
+
+fn hide_text(shown: &mut Value, action: &str, recordable: bool) {
+    if recordable {
+        return;
+    }
+    if let Some(f) = private_field(action) {
+        if let Some(t) = shown.get(f).and_then(|t| t.as_str()).map(|t| t.chars().count()) {
+            shown[f] = json!({"redacted": true, "chars": t});
+        }
+    }
 }
 
 #[cfg(test)]

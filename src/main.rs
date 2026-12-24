@@ -42,6 +42,18 @@ use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
 
 /// Spawn-time ceiling: when a permissions file lists apps, only those programs may be launched.
+/// The server's own rules said no. A batch never passes over this, not even for an optional step.
+#[derive(Debug)]
+pub struct Refused(pub String);
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Refused {}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Permissions {
     pub configured: bool,
@@ -73,7 +85,7 @@ impl Permissions {
         if self.apps.iter().any(|a| a == &base || a == &exe.to_lowercase()) {
             Ok(())
         } else {
-            bail!("{base} is not in the app allowlist ({:?}) this server was started with", self.apps)
+            Err(Refused(format!("{base} is not in the app allowlist ({:?}) this server was started with", self.apps)).into())
         }
     }
 }

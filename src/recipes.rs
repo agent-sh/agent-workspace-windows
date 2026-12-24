@@ -20,6 +20,56 @@ pub struct BatchOut {
     pub ok: bool,
 }
 
+/// Why no further step may run now: live control is not active, or the workspace was stopped.
+fn halted(id: &str) -> Option<String> {
+    let mode = crate::server::control_mode();
+    if mode != "active" {
+        return Some(format!("the user set live control to {mode}"));
+    }
+    match ws::load(id) {
+        Ok(m) if m.stopped => Some(ws::stopped_message(&m)),
+        Ok(_) => None,
+        Err(e) => Some(e.to_string()),
+    }
+}
+
+/// What a step says about its own running.
+#[derive(Debug, Default)]
+struct Rules {
+    optional: bool,
+    unless_window: Option<ws::WindowMatch>,
+}
+
+fn rules_of(step: &Value) -> Result<Rules> {
+    let optional = match step.get("optional").filter(|v| !v.is_null()) {
+        Some(v) => v.as_bool().ok_or_else(|| anyhow!("optional must be true or false"))?,
+        None => false,
+    };
+    let Some(mut w) = step.get("unless_window").filter(|v| !v.is_null()).cloned() else {
+        return Ok(Rules { optional, unless_window: None });
+    };
+    let name = |e: anyhow::Error| anyhow!("unless_window: {e}");
+    ws::plain_window(&mut w).map_err(name)?;
+    let blank = w.as_object().map(|o| o.values().any(|v| v.as_str().map(|t| t.trim().is_empty()).unwrap_or(false))).unwrap_or(true);
+    let wm: ws::WindowMatch = serde_json::from_value(w).map_err(|e| name(e.into()))?;
+    // An empty match fits every window, and the step would never run.
+    if blank || wm.is_empty() {
+        bail!("unless_window is blank; name the window, for example {{\"title_contains\": \"New Project\"}}");
+    }
+    Ok(Rules { optional, unless_window: Some(wm) })
+}
+
+/// The open window that fits, if any. A window of an app this workspace never started is not open.
+fn open_window(id: &str, wm: &ws::WindowMatch) -> Result<Option<crate::win::WinInfo>> {
+    let (m, d) = ws::open(id)?;
+    if let Some(a) = &wm.app {
+        if !m.apps.iter().any(|x| &x.app_id == a || x.name.as_ref() == Some(a)) {
+            return Ok(None);
+        }
+    }
+    Ok(ws::find_windows(&m, &d, wm).into_iter().next())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn batch(id: &str, steps: &[Value], stop_on_error: bool, screenshot_at_end: bool, max_width: Option<u32>, perms: &Permissions, recordable: bool) -> Result<BatchOut> {
     if steps.is_empty() {
@@ -28,35 +78,48 @@ pub fn batch(id: &str, steps: &[Value], stop_on_error: bool, screenshot_at_end: 
     if steps.len() > 200 {
         bail!("at most 200 steps per batch");
     }
+    // A step with a bad condition is refused before anything runs.
+    let rules = steps.iter().enumerate().map(|(n, s)| rules_of(s).map_err(|e| anyhow!("step {n}: {e}"))).collect::<Result<Vec<_>>>()?;
     let mut ctx = Ctx { recordable, ..Default::default() };
     let mut results = vec![];
     let mut all_ok = true;
+    let mut skipped = 0;
     let t0 = Instant::now();
-    for (n, step) in steps.iter().enumerate() {
-        // Live control is checked again before every step: a pause stops the batch here.
-        let mode = crate::server::control_mode();
-        if mode != "active" {
+    for (n, (step, rule)) in steps.iter().zip(&rules).enumerate() {
+        // Live control and the user's Stop are checked again before every step.
+        if let Some(why) = halted(id) {
             all_ok = false;
-            results.push(json!({"index": n, "ok": false, "error": format!("stopped before this step: the user set live control to {mode}")}));
+            results.push(json!({"index": n, "ok": false, "error": format!("stopped before this step: {why}")}));
             break;
         }
-        if let Some(open) = step.get("unless_window").filter(|w| w.is_object()) {
-            let (m, d) = ws::open(id)?;
-            if let Some(w) = ws::find_windows(&m, &d, &actions::window_match(&json!({"window": open}))).first() {
-                // The next step without a window means this one, as after any step on it.
-                ctx.last_window = Some(w.window_id);
-                results.push(json!({"index": n, "ok": true, "skipped": format!("{:?} is open", w.title)}));
-                continue;
+        if let Some(wm) = &rule.unless_window {
+            match open_window(id, wm) {
+                Ok(Some(w)) => {
+                    // The next step without a window means this one, as after any step on it.
+                    ctx.last_window = Some(w.window_id);
+                    skipped += 1;
+                    actions::log_skipped(id, step, recordable);
+                    results.push(json!({"index": n, "ok": true, "skipped": format!("{:?} is open", w.title)}));
+                    continue;
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    all_ok = false;
+                    results.push(json!({"index": n, "ok": false, "error": e.to_string(), "step": step}));
+                    break;
+                }
             }
         }
-        let optional = step.get("optional").and_then(Value::as_bool).unwrap_or(false);
         let ts = Instant::now();
         ctx.looked = false;
         let r = actions::run_logged(id, step, &mut ctx, perms);
         let ms = ts.elapsed().as_millis() as u64;
         match r {
             Ok(d) => results.push(json!({"index": n, "ok": true, "ms": ms, "detail": d})),
-            Err(e) if optional => results.push(json!({"index": n, "ok": false, "optional": true, "ms": ms, "error": e.to_string()})),
+            // A pause, a stop or a refusal by the server's own rules is never passed over.
+            Err(e) if rule.optional && !e.is::<crate::Refused>() && halted(id).is_none() => {
+                results.push(json!({"index": n, "ok": false, "optional": true, "ms": ms, "error": e.to_string(), "step": step}));
+            }
             Err(e) => {
                 all_ok = false;
                 results.push(json!({"index": n, "ok": false, "ms": ms, "error": e.to_string(), "step": step}));
@@ -73,10 +136,10 @@ pub fn batch(id: &str, steps: &[Value], stop_on_error: bool, screenshot_at_end: 
             Err(e) => results.push(json!({"screenshot_error": e.to_string()})),
         }
     }
-    let ran = results.iter().filter(|r| r.get("index").is_some()).count();
+    let ran = results.iter().filter(|r| r.get("index").is_some()).count() - skipped;
     Ok(BatchOut {
         ok: all_ok,
-        report: json!({"ok": all_ok, "steps_total": steps.len(), "steps_run": ran, "ms": t0.elapsed().as_millis() as u64, "text_recorded": recordable, "results": results}),
+        report: json!({"ok": all_ok, "steps_total": steps.len(), "steps_run": ran, "steps_skipped": skipped, "ms": t0.elapsed().as_millis() as u64, "text_recorded": recordable, "results": results}),
         shots: ctx.shots,
     })
 }
@@ -197,7 +260,7 @@ pub fn draft(id: &str, goal: &str, since: u64) -> Result<Kept> {
     }
     let now = ws::now();
     let old = get_one(&drafts(&dir), &name).ok();
-    let by_position = steps.iter().any(|s| !s["x"].is_null());
+    let by_position = steps.iter().any(|s| ["x", "x1", "from_x"].iter().any(|k| !s[*k].is_null()));
     let r = Recipe {
         name: name.clone(),
         use_when: goal.to_string(),
@@ -270,14 +333,15 @@ pub fn delete(dir: &std::path::Path, name: &str) -> Result<bool> {
     Ok(fs::remove_file(path_of(dir, name)?).is_ok() || draft)
 }
 
-/// Steps that ran successfully in a workspace since an event sequence number. Text the log
+/// Steps that ran successfully in a workspace since an event sequence number, with the skipped
+/// ones and the optional ones that failed in their places: they repeat what an app may miss. Text the log
 /// left out (not recordable) becomes a required parameter {{text_1}}, {{text_2}}, ...
 pub fn steps_from_events(id: &str, since: u64) -> Result<(Vec<Value>, Vec<String>)> {
     let ev = ws::events(id, since, 100_000)?;
     let mut params = vec![];
     let steps = ev
         .into_iter()
-        .filter(|e| e["kind"] == "step" && e["detail"]["ok"] == true)
+        .filter(|e| e["kind"] == "step" && (e["detail"]["ok"] == true || e["detail"]["passed_over"] == true))
         .map(|e| {
             let mut st = e["detail"]["step"].clone();
             let action = st["action"].as_str().unwrap_or("").to_ascii_lowercase();
@@ -391,6 +455,11 @@ const POINTER_ACTIONS: &[&str] = &["click", "double_click", "right_click", "move
 /// another window (or, for pointer steps, click at workspace coordinates) next time.
 pub fn check_lasting_targets(steps: &[Value]) -> Result<()> {
     for (index, step) in steps.iter().enumerate() {
+        if let Some(w) = step.get("unless_window").filter(|w| !w.is_null()) {
+            if session_only_target(&json!({"window": w})) {
+                bail!("step {index}: unless_window names its window only by window_id, pid or app id, which a new workspace will not have; use title_contains, class_contains or app (the launch name)");
+            }
+        }
         if !session_only_target(step) {
             continue;
         }
@@ -420,9 +489,11 @@ pub fn strip_session_ids(step: &mut Value) -> bool {
             }
         }
     };
-    if let Some(o) = step.get_mut("window").and_then(|w| w.as_object_mut()) {
-        clean(o);
-        o.retain(|_, v| !v.is_null());
+    for k in ["window", "unless_window"] {
+        if let Some(o) = step.get_mut(k).and_then(|w| w.as_object_mut()) {
+            clean(o);
+            o.retain(|_, v| !v.is_null());
+        }
     }
     if let Some(o) = step.as_object_mut() {
         clean(o);
@@ -448,8 +519,13 @@ pub fn save(id: Option<&str>, dir: &std::path::Path, mut r: Recipe, from_events_
     if r.steps.iter().any(|s| s.get("action").and_then(|a| a.as_str()).map(|a| a.trim().is_empty()).unwrap_or(true)) {
         bail!("every step must be an object with an \"action\"");
     }
-    for w in r.steps.iter_mut().filter_map(|s| s.get_mut("window")).filter(|w| !w.is_null()) {
-        ws::plain_window(w)?;
+    for (n, s) in r.steps.iter_mut().enumerate() {
+        for k in ["window", "unless_window"] {
+            if let Some(w) = s.get_mut(k).filter(|w| !w.is_null()) {
+                ws::plain_window(w)?;
+            }
+        }
+        rules_of(s).map_err(|e| anyhow!("step {n}: {e}"))?;
     }
     check_lasting_targets(&r.steps)?;
     let mut stripped = false;
@@ -479,6 +555,30 @@ pub fn save(id: Option<&str>, dir: &std::path::Path, mut r: Recipe, from_events_
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_condition_that_fits_every_window_is_refused() {
+        let rules = |w: Value| rules_of(&json!({"action": "key", "unless_window": w}));
+        for bad in [json!({}), json!(""), json!({"title_contains": " "}), json!({"title": ""}), json!({"titel": "x"}), json!({"title_contains": "x", "pid": "5"})] {
+            assert!(rules(bad.clone()).is_err(), "{bad}");
+        }
+        for good in [json!("New Project"), json!({"title": "New Project"}), json!({"title_contains": "New Project"})] {
+            assert_eq!(rules(good).unwrap().unless_window.unwrap().title_contains.as_deref(), Some("New Project"));
+        }
+        assert!(rules(Value::Null).unwrap().unless_window.is_none());
+        assert!(rules_of(&json!({"action": "key", "optional": "yes"})).is_err());
+        assert!(rules_of(&json!({"action": "key", "optional": true})).unwrap().optional);
+    }
+
+    #[test]
+    fn a_condition_must_last_too() {
+        assert!(check_lasting_targets(&[json!({"action": "key", "unless_window": {"window_id": 7}})]).is_err());
+        assert!(check_lasting_targets(&[json!({"action": "key", "unless_window": {"app": "app-3"}})]).is_err());
+        let mut s = json!({"action": "key", "unless_window": {"window_id": 7, "title_contains": "doc", "pid": null}});
+        assert!(check_lasting_targets(std::slice::from_ref(&s)).is_ok());
+        assert!(strip_session_ids(&mut s));
+        assert_eq!(s, json!({"action": "key", "unless_window": {"title_contains": "doc"}}));
+    }
 
     #[test]
     fn session_only_targets_are_found() {

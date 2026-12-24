@@ -99,7 +99,7 @@ fn update<T>(id: &str, change: impl FnOnce(&mut Manifest) -> T) -> Result<(Manif
     Ok((m, out))
 }
 
-fn stopped_message(m: &Manifest) -> String {
+pub fn stopped_message(m: &Manifest) -> String {
     if m.stopped_by_user {
         format!("the user stopped workspace {:?} from its window. Do not start it again by yourself: ask what they want, and pass user_agreed=true to workspace_start only after they say to go on", m.id)
     } else {

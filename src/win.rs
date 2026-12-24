@@ -895,6 +895,15 @@ pub fn focus_control(h: HWND) -> bool {
     }
 }
 
+/// True while the program shows a text caret in this window: letters sent there become text.
+pub fn has_caret(h: HWND) -> bool {
+    unsafe {
+        let mut g: GUITHREADINFO = std::mem::zeroed();
+        g.cbSize = std::mem::size_of::<GUITHREADINFO>() as u32;
+        GetGUIThreadInfo(GetWindowThreadProcessId(h, null_mut()), &mut g) != 0 && g.hwndCaret == h
+    }
+}
+
 /// Root (top-level) window of a control.
 pub fn root_of(h: HWND) -> HWND {
     unsafe { GetAncestor(h, GA_ROOT) }

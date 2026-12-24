@@ -375,6 +375,9 @@ pub fn run(id: &str, step: &Value, ctx: &mut Ctx, perms: &Permissions) -> Result
             }
             let shortcut = short && drawing.is_some() && seq.chars().all(|c| c.is_ascii_alphanumeric());
             if let (true, Some(raw)) = (shortcut, drawing) {
+                if win::has_caret(raw as _) {
+                    bail!("a text note is open for typing: click an empty place in the drawing first, or add to the text with \"type\"");
+                }
                 win::on_desktop(&_m.desktop, move || win::focus_control(raw as _))?;
                 tgt = raw as _;
             }
@@ -731,6 +734,9 @@ fn run_command(m: &ws::Manifest, w: &win::WinInfo, what: &str, exact: bool, ctx:
     win::on_desktop(&m.desktop, move || win::focus_control(canvas as _))?;
     if !in_drawing(canvas as _) {
         bail!("the drawing did not take the keyboard, so nothing was sent; click an empty place in it and try again");
+    }
+    if win::has_caret(canvas as _) {
+        bail!("a text note is open for typing, and the letters of {} would go into it: click an empty place in the drawing first", c.name);
     }
     if keys.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit()) {
         press_letters(canvas as _, &keys, true)?;

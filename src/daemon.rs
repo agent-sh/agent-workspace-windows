@@ -65,8 +65,8 @@ pub fn serve(id: &str) -> Result<()> {
                 Ok(req) if req.get("ping").is_some() => json!({"ok": true, "pid": std::process::id(), "desktop": win::input_desktop_name()}),
                 // A panic in one step must not end the daemon (it owns the workspace's terminals).
                 Ok(req) => {
-                    if let Some(w) = req["last_window"].as_i64() {
-                        ctx.last_window = Some(w);
+                    if let Some(w) = req.get("last_window") {
+                        ctx.last_window = w.as_i64();
                     }
                     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| actions::run(id, &req["step"], &mut ctx, &perms))) {
                         Ok(Ok(v)) => json!({"ok": true, "detail": v}),

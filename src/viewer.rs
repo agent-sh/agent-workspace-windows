@@ -1,32 +1,86 @@
-//! A small window on the user's own screen that mirrors a workspace, with Pause, Resume and
-//! Stop. It is the user's handle on what the agent does: P pauses (agent actions are refused),
-//! R resumes, S stops the workspace after a confirmation.
+//! A small window on the user's own screen that mirrors a workspace, with Pause and Stop. It
+//! opens with the workspace, in a corner, without taking the keyboard; it remembers where the
+//! user put it and goes away with the workspace. Keys: P pause, R resume, S stop.
 
-use crate::{server, win, ws};
+use crate::{look, server, win, ws};
 use anyhow::{bail, Result};
 use std::ptr::{null, null_mut};
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::*;
+use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
+use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 struct Frame {
     w: i32,
     h: i32,
     bgra: Vec<u8>,
-    status: String,
 }
 
 static FRAME: Mutex<Option<Frame>> = Mutex::new(None);
+static STATUS: Mutex<String> = Mutex::new(String::new());
 static ID: Mutex<String> = Mutex::new(String::new());
 
+const NEW_FRAME: u32 = WM_APP + 1;
+const BAR: i32 = 40; // height of the button bar, before scaling
+
+/// What the window says, in the user's Windows language where we have it.
+struct Words {
+    rtl: bool,
+    title: &'static str,
+    working: &'static str,
+    paused: &'static str,
+    looking: &'static str,
+    pause: &'static str,
+    resume: &'static str,
+    stop: &'static str,
+    confirm: &'static str,
+}
+
+const ENGLISH: Words = Words {
+    rtl: false,
+    title: "Agent at work",
+    working: "Working",
+    paused: "Paused",
+    looking: "Looking only",
+    pause: "Pause",
+    resume: "Continue",
+    stop: "Stop",
+    confirm: "Stop the agent's work here? Its programs close, and what it has not saved is lost.",
+};
+
+const HEBREW: Words = Words {
+    rtl: true,
+    title: "העוזר עובד כאן",
+    working: "עובד",
+    paused: "בהשהיה",
+    looking: "רק מסתכל",
+    pause: "השהיה",
+    resume: "המשך",
+    stop: "עצירה",
+    confirm: "לעצור את העבודה של העוזר? התוכנות שלו ייסגרו, ומה שלא נשמר יימחק.",
+};
+
+fn words() -> &'static Words {
+    const LANG_HEBREW: u16 = 0x0d;
+    match unsafe { windows_sys::Win32::Globalization::GetUserDefaultUILanguage() } & 0x3ff {
+        LANG_HEBREW => &HEBREW,
+        _ => &ENGLISH,
+    }
+}
+
+/// Open the viewer of a workspace, or find the one that is already open.
 pub fn spawn(id: &str) -> Result<u32> {
-    let exe = std::env::current_exe()?;
     ws::load(id)?;
+    if let Some(pid) = registry(Some(id)).into_iter().find(|(_, v)| v["running"] == true).and_then(|(_, v)| v["pid"].as_u64()) {
+        return Ok(pid as u32);
+    }
+    let exe = std::env::current_exe()?;
     use std::os::windows::process::CommandExt;
-    let child = std::process::Command::new(exe)
+    let child = std::process::Command::new(&exe)
         .arg("viewer")
         .arg(id)
         .stdin(std::process::Stdio::null())
@@ -34,11 +88,14 @@ pub fn spawn(id: &str) -> Result<u32> {
         .stderr(std::process::Stdio::null())
         .creation_flags(0x0000_0008) // DETACHED_PROCESS
         .spawn()?;
-    let reg = ws::root().join("viewers");
-    let _ = std::fs::create_dir_all(&reg);
-    let exe = std::env::current_exe()?.display().to_string();
-    let _ = std::fs::write(reg.join(format!("{id}-{}.json", child.id())), serde_json::json!({"id": id, "pid": child.id(), "exe": exe, "started": ws::now()}).to_string());
+    let row = registry_row(id, child.id());
+    let _ = std::fs::create_dir_all(ws::root().join("viewers"));
+    let _ = std::fs::write(row, serde_json::json!({"id": id, "pid": child.id(), "exe": exe.display().to_string(), "started": ws::now()}).to_string());
     Ok(child.id())
+}
+
+fn registry_row(id: &str, pid: u32) -> std::path::PathBuf {
+    ws::root().join("viewers").join(format!("{id}-{pid}.json"))
 }
 
 /// Registered viewers (started by this program), with whether each still runs. A pid counts as
@@ -85,24 +142,43 @@ pub fn close(id: Option<&str>, all: bool, dry_run: bool) -> anyhow::Result<serde
     Ok(out)
 }
 
-fn refresh() {
-    let id = ID.lock().unwrap().clone();
-    let mode = server_mode();
-    let frame = match ws::composite(&id, None) {
-        Ok((img, _, _)) => {
-            let (w, h) = (img.width() as i32, img.height() as i32);
-            let mut bgra = img.into_raw();
-            for px in bgra.as_chunks_mut::<4>().0 {
-                px.swap(0, 2);
-            }
-            Frame { w, h, bgra, status: format!("{id}: {mode}   P pause  R resume  S stop") }
-        }
-        Err(e) => Frame { w: 1, h: 1, bgra: vec![40, 36, 32, 255], status: format!("{id}: {e}") },
-    };
-    *FRAME.lock().unwrap() = Some(frame);
+/// The workspace as it looks now, with the last picture of Revit's drawing in its place.
+fn capture(id: &str, drawing: &mut look::Drawing) -> Result<Frame> {
+    let (_, d) = ws::open(id)?;
+    let revit = win::list_windows(&d, false).into_iter().find(|w| look::is_revit(w) && !w.minimized);
+    let fill = revit.and_then(|w| drawing.fill(id, &w));
+    let (img, _, _) = ws::composite_with(id, None, fill)?;
+    let (w, h) = (img.width() as i32, img.height() as i32);
+    let mut bgra = img.into_raw();
+    for px in bgra.as_chunks_mut::<4>().0 {
+        px.swap(0, 2);
+    }
+    Ok(Frame { w, h, bgra })
 }
 
-fn server_mode() -> String {
+/// Captures on a thread of its own: a busy program answers late, and the window must not hang
+/// with it. Ends the window when the workspace is stopped or gone.
+fn watch(id: String, h: isize) {
+    let h = h as HWND;
+    let mut drawing = look::Drawing::default();
+    while unsafe { IsWindow(h) } != 0 {
+        if ws::load(&id).map(|m| m.stopped).unwrap_or(true) {
+            unsafe { PostMessageW(h, WM_CLOSE, 0, 0) };
+            return;
+        }
+        let t0 = Instant::now();
+        if unsafe { IsIconic(h) } == 0 {
+            if let Ok(f) = capture(&id, &mut drawing) {
+                *FRAME.lock().unwrap() = Some(f);
+            }
+            unsafe { PostMessageW(h, NEW_FRAME, 0, 0) };
+        }
+        // Stay a small load next to the work itself.
+        std::thread::sleep((t0.elapsed() * 4).clamp(Duration::from_millis(800), Duration::from_secs(5)));
+    }
+}
+
+fn mode() -> String {
     std::fs::read_to_string(ws::root().join("control.json"))
         .ok()
         .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
@@ -110,70 +186,188 @@ fn server_mode() -> String {
         .unwrap_or_else(|| "active".into())
 }
 
-unsafe extern "system" fn proc_(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    match msg {
-        WM_TIMER => {
-            refresh();
-            InvalidateRect(h, null(), 0);
-            0
+fn update_status() {
+    let w = words();
+    let state = match mode().as_str() {
+        "paused" => w.paused,
+        "read_only" => w.looking,
+        _ => w.working,
+    };
+    let purpose = ws::load(&ID.lock().unwrap()).ok().and_then(|m| m.purpose).unwrap_or_default();
+    *STATUS.lock().unwrap() = if purpose.is_empty() { state.to_string() } else { format!("{state}: {purpose}") };
+}
+
+fn px(h: HWND, v: i32) -> i32 {
+    v * unsafe { GetDpiForWindow(h) }.max(96) as i32 / 96
+}
+
+/// The pause and stop buttons, and what is left of the bar for the status.
+fn layout(h: HWND) -> (RECT, RECT, RECT) {
+    let mut rc: RECT = unsafe { std::mem::zeroed() };
+    unsafe { GetClientRect(h, &mut rc) };
+    let (gap, bw) = (px(h, 6), px(h, 84));
+    let (top, bottom) = (rc.bottom - px(h, BAR) + gap, rc.bottom - gap);
+    let at = |x: i32| RECT { left: x, top, right: x + bw, bottom };
+    if words().rtl {
+        (at(gap), at(2 * gap + bw), RECT { left: 4 * gap + 2 * bw, top, right: rc.right - 2 * gap, bottom })
+    } else {
+        (at(rc.right - 2 * (gap + bw)), at(rc.right - gap - bw), RECT { left: 2 * gap, top, right: rc.right - 4 * gap - 2 * bw, bottom })
+    }
+}
+
+fn toggle_pause(to_paused: bool) {
+    let _ = if to_paused { server::set_control("paused", Some("paused from the viewer".into())) } else { server::set_control("active", Some("resumed from the viewer".into())) };
+}
+
+fn ask_stop(h: HWND) {
+    let w = words();
+    let (t, c) = (win::wide(w.confirm), win::wide(w.title));
+    let style = MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2 | if w.rtl { MB_RTLREADING | MB_RIGHT } else { 0 };
+    if unsafe { MessageBoxW(h, t.as_ptr(), c.as_ptr(), style) } == IDOK {
+        let id = ID.lock().unwrap().clone();
+        let _ = ws::stop(&id, false);
+    }
+}
+
+const fn rgb(r: u32, g: u32, b: u32) -> COLORREF {
+    r | (g << 8) | (b << 16)
+}
+
+const GROUND: COLORREF = rgb(0x20, 0x24, 0x2c);
+const BUTTON: COLORREF = rgb(0x3a, 0x41, 0x4d);
+const INK: COLORREF = rgb(0xec, 0xee, 0xf2);
+const WAITING: COLORREF = rgb(0xf2, 0xc1, 0x4e);
+
+unsafe fn fill_rect(dc: HDC, r: &RECT, color: COLORREF) {
+    let b = CreateSolidBrush(color);
+    FillRect(dc, r, b);
+    DeleteObject(b);
+}
+
+unsafe fn text(dc: HDC, r: &RECT, s: &str, color: COLORREF, align: u32) {
+    let (t, mut r) = (win::wide(s), *r);
+    SetTextColor(dc, color);
+    let rtl = if words().rtl { DT_RTLREADING } else { 0 };
+    DrawTextW(dc, t.as_ptr(), -1, &mut r, align | rtl | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+}
+
+unsafe fn paint(h: HWND, dc: HDC, rc: &RECT) {
+    fill_rect(dc, rc, GROUND);
+    let (cw, ch) = (rc.right, rc.bottom - px(h, BAR));
+    if let Some(f) = FRAME.lock().unwrap().as_ref().filter(|_| cw > 0 && ch > 0) {
+        let mut bmi: BITMAPINFO = std::mem::zeroed();
+        bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+        bmi.bmiHeader.biWidth = f.w;
+        bmi.bmiHeader.biHeight = -f.h;
+        bmi.bmiHeader.biPlanes = 1;
+        bmi.bmiHeader.biBitCount = 32;
+        bmi.bmiHeader.biCompression = BI_RGB;
+        let s = (cw as f64 / f.w as f64).min(ch as f64 / f.h as f64);
+        let (dw, dh) = ((f.w as f64 * s) as i32, (f.h as f64 * s) as i32);
+        SetStretchBltMode(dc, HALFTONE);
+        StretchDIBits(dc, (cw - dw) / 2, (ch - dh) / 2, dw, dh, 0, 0, f.w, f.h, f.bgra.as_ptr() as *const _, &bmi, DIB_RGB_COLORS, SRCCOPY);
+    }
+    let w = words();
+    let face = win::wide("Segoe UI");
+    let font = CreateFontW(-px(h, 13), 0, 0, 0, FW_SEMIBOLD as i32, 0, 0, 0, DEFAULT_CHARSET as u32, OUT_DEFAULT_PRECIS as u32, CLIP_DEFAULT_PRECIS as u32, CLEARTYPE_QUALITY as u32, 0, face.as_ptr());
+    let before = SelectObject(dc, font);
+    SetBkMode(dc, TRANSPARENT as i32);
+    let (pause, stop, status) = layout(h);
+    let paused = mode() != "active";
+    for (r, label) in [(&pause, if paused { w.resume } else { w.pause }), (&stop, w.stop)] {
+        let b = CreateSolidBrush(BUTTON);
+        let (old_brush, old_pen) = (SelectObject(dc, b), SelectObject(dc, GetStockObject(NULL_PEN)));
+        RoundRect(dc, r.left, r.top, r.right, r.bottom, px(h, 8), px(h, 8));
+        SelectObject(dc, old_brush);
+        SelectObject(dc, old_pen);
+        DeleteObject(b);
+        text(dc, r, label, INK, DT_CENTER);
+    }
+    let line = STATUS.lock().unwrap().clone();
+    text(dc, &status, &line, if paused { WAITING } else { INK }, if w.rtl { DT_RIGHT } else { DT_LEFT });
+    SelectObject(dc, before);
+    DeleteObject(font);
+}
+
+fn place_file() -> std::path::PathBuf {
+    ws::root().join("viewer-place.json")
+}
+
+/// Where the user last left the window, when that is still on a screen; else the lower corner
+/// of the main screen.
+fn place() -> (i32, i32, i32, i32) {
+    let saved = std::fs::read_to_string(place_file()).ok().and_then(|s| serde_json::from_str::<[i32; 4]>(&s).ok());
+    unsafe {
+        if let Some([x, y, w, h]) = saved {
+            let r = RECT { left: x, top: y, right: x + w, bottom: y + h };
+            if w >= 200 && h >= 150 && !MonitorFromRect(&r, MONITOR_DEFAULTTONULL).is_null() {
+                return (x, y, w, h);
+            }
         }
+        let mut area: RECT = std::mem::zeroed();
+        SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut area as *mut _ as *mut _, 0);
+        let dpi = windows_sys::Win32::UI::HiDpi::GetDpiForSystem() as i32;
+        let (w, h, gap) = (520 * dpi / 96, 365 * dpi / 96, 16 * dpi / 96);
+        (area.right - w - gap, area.bottom - h - gap, w, h)
+    }
+}
+
+unsafe extern "system" fn proc_(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let redraw = || {
+        update_status();
+        InvalidateRect(h, null(), 0);
+    };
+    match msg {
+        NEW_FRAME | WM_SIZE => redraw(),
+        WM_ERASEBKGND => return 1,
         WM_KEYDOWN => {
-            let id = ID.lock().unwrap().clone();
-            match wp as u16 {
-                k if k == b'P' as u16 => {
-                    let _ = server::set_control("paused", Some("paused from the viewer".into()));
-                }
-                k if k == b'R' as u16 => {
-                    let _ = server::set_control("active", Some("resumed from the viewer".into()));
-                }
-                k if k == b'S' as u16 => {
-                    let t = win::wide(&format!("Stop workspace {id}? Every app in it will close."));
-                    let c = win::wide("Agent workspace");
-                    if MessageBoxW(h, t.as_ptr(), c.as_ptr(), MB_OKCANCEL | MB_ICONWARNING) == IDOK {
-                        let _ = server::set_control("paused", Some("stopped from the viewer".into()));
-                        let _ = ws::stop(&id, false);
-                    }
-                }
+            match wp as u8 {
+                b'P' => toggle_pause(true),
+                b'R' => toggle_pause(false),
+                b'S' => ask_stop(h),
                 _ => {}
             }
-            refresh();
-            InvalidateRect(h, null(), 0);
-            0
+            redraw();
+        }
+        WM_LBUTTONUP => {
+            let p = POINT { x: (lp & 0xffff) as i16 as i32, y: ((lp >> 16) & 0xffff) as i16 as i32 };
+            let (pause, stop, _) = layout(h);
+            if PtInRect(&pause, p) != 0 {
+                toggle_pause(mode() == "active");
+            } else if PtInRect(&stop, p) != 0 {
+                ask_stop(h);
+            }
+            redraw();
+        }
+        WM_GETMINMAXINFO => {
+            let m = &mut *(lp as *mut MINMAXINFO);
+            m.ptMinTrackSize = POINT { x: px(h, 320), y: px(h, 230) };
+        }
+        WM_EXITSIZEMOVE => {
+            let mut r: RECT = std::mem::zeroed();
+            GetWindowRect(h, &mut r);
+            let _ = std::fs::write(place_file(), serde_json::json!([r.left, r.top, r.right - r.left, r.bottom - r.top]).to_string());
         }
         WM_PAINT => {
             let mut ps: PAINTSTRUCT = std::mem::zeroed();
             let dc = BeginPaint(h, &mut ps);
             let mut rc: RECT = std::mem::zeroed();
             GetClientRect(h, &mut rc);
-            let (cw, ch) = (rc.right, rc.bottom - 24);
-            if let Some(f) = FRAME.lock().unwrap().as_ref() {
-                let mut bmi: BITMAPINFO = std::mem::zeroed();
-                bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
-                bmi.bmiHeader.biWidth = f.w;
-                bmi.bmiHeader.biHeight = -f.h;
-                bmi.bmiHeader.biPlanes = 1;
-                bmi.bmiHeader.biBitCount = 32;
-                bmi.bmiHeader.biCompression = BI_RGB;
-                // keep aspect ratio
-                let s = (cw as f64 / f.w as f64).min(ch as f64 / f.h as f64);
-                let (dw, dh) = ((f.w as f64 * s) as i32, (f.h as f64 * s) as i32);
-                SetStretchBltMode(dc, HALFTONE);
-                StretchDIBits(dc, 0, 0, dw, dh, 0, 0, f.w, f.h, f.bgra.as_ptr() as *const _, &bmi, DIB_RGB_COLORS, SRCCOPY);
-                let mut bar = RECT { left: 0, top: ch, right: rc.right, bottom: rc.bottom };
-                FillRect(dc, &bar, GetStockObject(WHITE_BRUSH) as HBRUSH);
-                let t = win::wide(&f.status);
-                bar.left = 8;
-                DrawTextW(dc, t.as_ptr(), -1, &mut bar, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-            }
+            // Drawn off screen first, so a new picture does not flicker.
+            let mem = CreateCompatibleDC(dc);
+            let bmp = CreateCompatibleBitmap(dc, rc.right.max(1), rc.bottom.max(1));
+            let before = SelectObject(mem, bmp);
+            paint(h, mem, &rc);
+            BitBlt(dc, 0, 0, rc.right, rc.bottom, mem, 0, 0, SRCCOPY);
+            SelectObject(mem, before);
+            DeleteObject(bmp);
+            DeleteDC(mem);
             EndPaint(h, &ps);
-            0
         }
-        WM_DESTROY => {
-            PostQuitMessage(0);
-            0
-        }
-        _ => DefWindowProcW(h, msg, wp, lp),
+        WM_DESTROY => PostQuitMessage(0),
+        _ => return DefWindowProcW(h, msg, wp, lp),
     }
+    0
 }
 
 pub fn run(id: &str) -> Result<()> {
@@ -187,22 +381,28 @@ pub fn run(id: &str) -> Result<()> {
         wc.hInstance = inst;
         wc.lpszClassName = cls.as_ptr();
         wc.hCursor = LoadCursorW(null_mut(), IDC_ARROW);
-        wc.hbrBackground = GetStockObject(BLACK_BRUSH) as HBRUSH;
         RegisterClassW(&wc);
-        let title = win::wide(&format!("Agent workspace: {id}"));
-        let px = |v: i32| v * windows_sys::Win32::UI::HiDpi::GetDpiForSystem() as i32 / 96;
-        let h = CreateWindowExW(WS_EX_TOPMOST, cls.as_ptr(), title.as_ptr(), WS_OVERLAPPEDWINDOW | WS_VISIBLE, CW_USEDEFAULT, CW_USEDEFAULT, px(640), px(400), null_mut(), null_mut(), inst, null());
+        let w = words();
+        let title = win::wide(w.title);
+        let (x, y, cx, cy) = place();
+        let ex = WS_EX_TOPMOST | if w.rtl { WS_EX_RTLREADING } else { 0 };
+        let h = CreateWindowExW(ex, cls.as_ptr(), title.as_ptr(), WS_OVERLAPPEDWINDOW, x, y, cx, cy, null_mut(), null_mut(), inst, null());
         if h.is_null() {
             bail!("could not create the viewer window");
         }
-        refresh();
-        SetTimer(h, 1, 700, None);
+        let dark = 1i32;
+        const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
+        DwmSetWindowAttribute(h, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark as *const _ as *const _, 4);
+        // The user may be typing: show it, but leave the keyboard where it is.
+        ShowWindow(h, SW_SHOWNOACTIVATE);
+        let (id_, raw) = (id.to_string(), h as isize);
+        std::thread::spawn(move || watch(id_, raw));
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
     }
-    let _ = VK_ESCAPE;
+    let _ = std::fs::remove_file(registry_row(id, std::process::id()));
     Ok(())
 }

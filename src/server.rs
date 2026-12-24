@@ -122,7 +122,8 @@ pub struct StartParams {
     /// Workspace size in pixels; defaults to the main screen size.
     pub width: Option<i32>,
     pub height: Option<i32>,
-    /// Open the viewer on the user's screen so they can watch, pause or stop (default false).
+    /// The small viewer window on the user's screen, where they watch, pause or stop. Opens by
+    /// itself with a new workspace; false leaves it out, true opens it again after the user closed it.
     pub open_viewer: Option<bool>,
 }
 
@@ -1093,7 +1094,7 @@ impl Server {
                     Err(e) => json!(format!("not started: {e}")),
                 };
                 let mut viewer = Value::Null;
-                if p.open_viewer.unwrap_or(false) {
+                if p.open_viewer.unwrap_or(!reused) {
                     viewer = match crate::viewer::spawn(&id) {
                         Ok(pid) => json!({"pid": pid}),
                         Err(e) => json!({"error": e.to_string()}),
@@ -1421,7 +1422,7 @@ impl Server {
         }
     }
 
-    #[tool(name = "workspace_open_viewer", description = "Open a small window on the user's own screen that shows the workspace live, with Pause, Resume and Stop. The user can watch the agent work without it touching their mouse.", annotations(destructive_hint = false, open_world_hint = true))]
+    #[tool(name = "workspace_open_viewer", description = "Open the small window on the user's own screen that shows the workspace live, with Pause and Stop (it opens by itself with a new workspace; use this when the user closed it and wants it back). The user can watch the agent work without it touching their mouse.", annotations(destructive_hint = false, open_world_hint = true))]
     fn workspace_open_viewer(&self, Parameters(p): Parameters<IdOnly>) -> CallToolResult {
         match crate::viewer::spawn(&id_of(&p.id)) {
             Ok(pid) => text(json!({"viewer_pid": pid})),
@@ -2078,7 +2079,7 @@ impl Server {
             Ok(()) => json!("running"),
             Err(e) => json!(format!("not started: {e}")),
         };
-        if p.open_viewer.unwrap_or(false) {
+        if p.open_viewer.unwrap_or(!reused) {
             let _ = crate::viewer::spawn(id);
         }
         ws::event(id, "open_profile", json!({"profile": prof.id}));
@@ -2215,7 +2216,7 @@ fn action_catalog() -> Value {
 
 #[tool_handler(
     name = "agent-workspace-windows",
-    instructions = "First, in every conversation: call guide_list and read (guide_read) the guide that fits the user's request; follow it, it was written for this user and computer (a guide's references/x.md files are read with guide_read name+file). Hidden Windows desktop for the agent: apps run there, never on the user's screen, and the user's mouse and keyboard stay theirs. Start with workspace_doctor and recipe_list. guide_search finds the section for the task at hand; use it before each kind of task and when something fails. Revit: its drawing area is blank in screenshots, so see it with workspace_look (or a look step at the end of a batch) and use keyboard shortcuts through keys steps before ribbon clicks. Give every batch a goal: one that works is kept as a recipe by itself. note_add keeps what you learned. workspace_start (acknowledge_hidden_workspace=true), workspace_launch_app (software_render=true for WPF apps such as Revit), then work in rounds: workspace_observe once, plan several steps, run them with workspace_batch, look at the one screenshot it returns. workspace_click works on what the screenshot shows (divide image coordinates by its scale), ribbons included; classic controls also take key/type. In large WPF windows such as Revit click by position: finding a control by name (workspace_ui_invoke, ui_find, ui_tree) can take half a minute the first time. Web pages: workspace_open_browser, then workspace_browser_snapshot/navigate/click/type/screenshot (DevTools; works without the window painting). Text goes in with workspace_paste_text; the Windows clipboard is the user's, so never send Ctrl+C/Ctrl+V; the workspace has its own clipboard (workspace_set_clipboard/get_clipboard). Console commands: workspace_run_app; interactive CLI/TUI programs: workspace_run_in_terminal, then workspace_terminal_read/terminal_input (text, no screenshots); app output: workspace_read_app_log. Typed text is logged only as its size unless a batch has recordable=true. workspace_guardrails lists the rules. mcp_agent_context orients in one call; profile_list and workspace_open_profile start saved setups. After a job that worked and may be asked for again, save it with recipe_save (from_events_since from the batch result) using {{params}}; next time use recipe_run. Repair a recipe that failed. Not a sandbox: apps act as the user. Respect mcp_control_state: when the user pauses, stop acting."
+    instructions = "First, in every conversation: call guide_list and read (guide_read) the guide that fits the user's request; follow it, it was written for this user and computer (a guide's references/x.md files are read with guide_read name+file). A Windows desktop of the agent's own: apps run there, and the user's mouse and keyboard stay theirs. The user watches it in a small window that opens with the workspace and has Pause and Stop; give workspace_start a purpose in the user's language, it is shown there. Start with workspace_doctor and recipe_list. guide_search finds the section for the task at hand; use it before each kind of task and when something fails. Revit: its drawing area is blank in screenshots, so see it with workspace_look (or a look step at the end of a batch) and use keyboard shortcuts through keys steps before ribbon clicks. Give every batch a goal: one that works is kept as a recipe by itself. note_add keeps what you learned. workspace_start (acknowledge_hidden_workspace=true), workspace_launch_app (software_render=true for WPF apps such as Revit), then work in rounds: workspace_observe once, plan several steps, run them with workspace_batch, look at the one screenshot it returns. workspace_click works on what the screenshot shows (divide image coordinates by its scale), ribbons included; classic controls also take key/type. In large WPF windows such as Revit click by position: finding a control by name (workspace_ui_invoke, ui_find, ui_tree) can take half a minute the first time. Web pages: workspace_open_browser, then workspace_browser_snapshot/navigate/click/type/screenshot (DevTools; works without the window painting). Text goes in with workspace_paste_text; the Windows clipboard is the user's, so never send Ctrl+C/Ctrl+V; the workspace has its own clipboard (workspace_set_clipboard/get_clipboard). Console commands: workspace_run_app; interactive CLI/TUI programs: workspace_run_in_terminal, then workspace_terminal_read/terminal_input (text, no screenshots); app output: workspace_read_app_log. Typed text is logged only as its size unless a batch has recordable=true. workspace_guardrails lists the rules. mcp_agent_context orients in one call; profile_list and workspace_open_profile start saved setups. After a job that worked and may be asked for again, save it with recipe_save (from_events_since from the batch result) using {{params}}; next time use recipe_run. Repair a recipe that failed. Not a sandbox: apps act as the user. Respect mcp_control_state: when the user pauses, stop acting."
 )]
 impl ServerHandler for Server {}
 

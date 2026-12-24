@@ -5,12 +5,12 @@ description: Use when a task needs a Windows app driven in the background withou
 
 # agent-workspace-windows
 
-A hidden desktop of your own on the user's PC. Apps you launch there never appear on their screen and your input never moves their mouse. It is not a sandbox: apps act as the user.
+A desktop of your own on the user's PC. Apps you launch there stay off their screen, except for one small window that shows your work live, and your input never moves their mouse. It is not a sandbox: apps act as the user.
 
 ## Start of a task
 
 1. `workspace_doctor` once per session; `mcp_agent_context` to see control mode, workspaces, apps, windows and browser pages in one call; `recipe_list` every task. A recipe whose `use_when` fits turns the job into one `recipe_run`. `profile_list`: a saved profile starts everything with one `workspace_open_profile`.
-2. `workspace_start` with `acknowledge_hidden_workspace=true` and a short purpose. Offer the viewer (`open_viewer=true`) when the user wants to watch.
+2. `workspace_start` with `acknowledge_hidden_workspace=true` and a short purpose in the user's language. A small window opens on their screen and shows your work live, with that purpose and Pause and Stop buttons; `open_viewer=false` only when they do not want it. In Revit it shows the drawing as of your last look, so end a batch with a look.
 3. `workspace_launch_app` with the full path of a classic program. WPF apps (Revit and its ribbon) need `software_render=true`, or their windows capture blank.
 
 ## Work in rounds, not single actions

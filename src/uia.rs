@@ -375,7 +375,7 @@ fn pick(auto: &UIAutomation, hwnd: i64, sel: &Selector, max_depth: usize) -> Res
     // The panes are searched whole, so a pick with a depth of its own goes the long way.
     if i == 0 && sel.automation_id.is_some() && max_depth >= WHOLE {
         if let Some(hit) = in_panes(auto, hwnd, sel) {
-            keep_place(key, &hit.1);
+            keep_place(auto, key, &hit);
             return Ok(hit);
         }
     }
@@ -388,15 +388,13 @@ fn pick(auto: &UIAutomation, hwnd: i64, sel: &Selector, max_depth: usize) -> Res
     let n = found.len();
     let hit = found.into_iter().nth(i).ok_or_else(|| anyhow!("no element matches {what} (found {n})"))?;
     if place_tells {
-        keep_place(key, &hit.1);
+        keep_place(auto, key, &hit);
     }
     Ok(hit)
 }
 
-fn keep_place(key: String, n: &Node) {
-    // Entries move when their list scrolls, and another one that fits the words may stand there.
-    let moves = matches!(n.control_type.as_str(), "ListItem" | "TreeItem" | "DataItem");
-    if moves || n.width <= 0 || n.height <= 0 {
+fn keep_place(auto: &UIAutomation, key: String, (e, n): &(UIElement, Node)) {
+    if n.width <= 0 || n.height <= 0 || in_row(auto, e, n) {
         return;
     }
     if let Ok(mut g) = PLACES.lock() {
@@ -406,6 +404,24 @@ fn keep_place(key: String, n: &Node) {
         }
         m.insert(key, (n.x + n.width / 2, n.y + n.height / 2));
     }
+}
+
+/// Entries move when their list scrolls, with the buttons in them, and another one that fits the
+/// words may stand there next time.
+fn in_row(auto: &UIAutomation, e: &UIElement, n: &Node) -> bool {
+    if matches!(n.control_type.as_str(), "ListItem" | "TreeItem" | "DataItem") {
+        return true;
+    }
+    let Ok(walker) = auto.get_control_view_walker() else { return true };
+    let mut up = walker.get_parent(e).ok();
+    for _ in 0..3 {
+        let Some(p) = up else { return false };
+        if p.get_control_type().is_ok_and(|t| matches!(t, ControlType::ListItem | ControlType::TreeItem | ControlType::DataItem)) {
+            return true;
+        }
+        up = walker.get_parent(&p).ok();
+    }
+    false
 }
 
 /// An automation id looked up in the docked panes only. A docked WPF pane has a window of its

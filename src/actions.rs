@@ -328,7 +328,7 @@ pub fn run(id: &str, step: &Value, ctx: &mut Ctx, perms: &Permissions) -> Result
         "terminal_read" => crate::term::read(id, step)?,
         "terminal_input" => crate::term::input(id, step)?,
         // "keys" with a chord such as "ctrl+w" is one key press, not a run of letters.
-        act @ ("key" | "keys") if act == "key" || s(step, "keys").is_some_and(|k| k.len() > 1 && k.contains('+') && chord(k).is_ok()) => {
+        act @ ("key" | "keys") if act == "key" || s(step, "keys").is_some_and(is_chord) => {
             let (_m, _d, w) = target(id, step, ctx)?;
             let raw = s(step, act).ok_or_else(|| anyhow!("key needs \"key\""))?;
             let (key, code, mut mods) = chord(raw)?;
@@ -369,7 +369,11 @@ pub fn run(id: &str, step: &Value, ctx: &mut Ctx, perms: &Permissions) -> Result
             // One to three letters for Revit's main window are a command: they go to the drawing,
             // whatever has the keyboard, and may be logged. Text for a field goes in with "type".
             let drawing = drawing_of(win::hwnd(w.window_id));
-            let shortcut = revit && drawing.is_some() && seq.len() <= 3 && seq.chars().all(|c| c.is_ascii_alphanumeric());
+            let short = revit && seq.len() <= 3;
+            if short && drawing.is_none() && seq.len() > 1 && seq.chars().all(|c| c.is_ascii_uppercase()) && !crate::look::canvases(win::hwnd(w.window_id)).is_empty() && !win::is_text_input(win::focus_of(tgt)) {
+                bail!("a schedule is open, and Revit loses shortcuts there: open a drawing view first");
+            }
+            let shortcut = short && drawing.is_some() && seq.chars().all(|c| c.is_ascii_alphanumeric());
             if let (true, Some(raw)) = (shortcut, drawing) {
                 win::on_desktop(&_m.desktop, move || win::focus_control(raw as _))?;
                 tgt = raw as _;
@@ -641,10 +645,19 @@ pub fn run(id: &str, step: &Value, ctx: &mut Ctx, perms: &Permissions) -> Result
 /// A chord such as "ctrl+shift+s" as its key, key code and modifiers.
 fn chord(raw: &str) -> Result<(&str, u16, Vec<u16>)> {
     let (key, mods) = match raw.rsplit_once('+') {
-        Some((m, k)) if !k.is_empty() && raw.len() > 1 => (k, m.split('+').map(|x| win::vk(x).ok_or_else(|| anyhow!("unknown modifier {x:?}"))).collect::<Result<Vec<u16>>>()?),
+        Some((m, k)) if !k.is_empty() && raw.len() > 1 => (k, m.split('+').map(|x| win::vk(x).filter(|_| is_modifier(x)).ok_or_else(|| anyhow!("unknown modifier {x:?}"))).collect::<Result<Vec<u16>>>()?),
         _ => (raw, vec![]),
     };
     Ok((key, win::vk(key).ok_or_else(|| anyhow!("unknown key {key:?}"))?, mods))
+}
+
+fn is_modifier(name: &str) -> bool {
+    matches!(name.trim().to_ascii_lowercase().as_str(), "ctrl" | "control" | "shift" | "alt" | "menu" | "win" | "meta")
+}
+
+/// "keys" that are one chord, such as "ctrl+w", and not a run of letters.
+fn is_chord(keys: &str) -> bool {
+    keys.len() > 1 && keys.contains('+') && chord(keys).is_ok()
 }
 
 /// A chord or function key that is a command of the program, also while a text field has the
@@ -673,6 +686,10 @@ fn in_drawing(canvas: windows_sys::Win32::Foundation::HWND) -> bool {
 
 /// Press plain keys one after another.
 fn press_letters(tgt: windows_sys::Win32::Foundation::HWND, seq: &str, revit: bool) -> Result<()> {
+    // all or nothing: the first letters of "ctrl+/" would start commands
+    if let Some(c) = seq.chars().find(|c| win::vk(&c.to_string()).is_none()) {
+        bail!("cannot press {c:?} as a key; use type, or key with modifiers for a chord");
+    }
     for c in seq.chars() {
         let code = win::vk(&c.to_string()).ok_or_else(|| anyhow!("cannot press {c:?} as a key; use type"))?;
         // Revit reads its shortcuts as characters and would miss them without a word
@@ -962,7 +979,7 @@ pub fn run_logged(id: &str, step: &Value, ctx: &mut Ctx, perms: &Permissions) ->
                 add_lasting_target(&mut shown, &lasting_target(&w, &others));
             }
         }
-        let shortcut = action == "keys" && r.as_ref().map(|d| d["shortcut"] == true).unwrap_or(false);
+        let shortcut = action == "keys" && (r.as_ref().map(|d| d["shortcut"] == true).unwrap_or(false) || s(step, "keys").is_some_and(is_chord));
         if !shortcut {
             hide_text(&mut shown, &action, ctx.recordable);
         }
@@ -1039,6 +1056,13 @@ mod tests {
         assert_eq!(wm.app.as_deref(), Some("form"));
         let nested = window_match(&json!({"action": "key", "window": {"class_contains": "Edit"}, "class_contains": "Other"}));
         assert_eq!(nested.class_contains.as_deref(), Some("Edit"));
+    }
+
+    #[test]
+    fn a_plus_between_letters_is_no_chord() {
+        for (keys, yes) in [("ctrl+w", true), ("ctrl+shift+s", true), ("1+2", false), ("a+b", false), ("+", false), ("VG", false), ("ctrl+/", false)] {
+            assert_eq!(is_chord(keys), yes, "{keys}");
+        }
     }
 
     #[test]

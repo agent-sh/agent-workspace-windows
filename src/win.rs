@@ -633,17 +633,33 @@ fn make_lparam(x: i32, y: i32) -> LPARAM {
 /// A group box lies over the fields it frames and lets the mouse through; pressed itself, it tells
 /// the dialog about a button nobody has, which has crashed Revit.
 pub fn deepest_child_at(top: HWND, sx: i32, sy: i32) -> HWND {
-    let mut cur = top;
-    loop {
-        let mut next = unsafe { GetWindow(cur, GW_CHILD) };
-        while !next.is_null() && !takes_mouse(next, sx, sy) {
-            next = unsafe { GetWindow(next, GW_HWNDNEXT) };
-        }
-        if next.is_null() {
-            return cur;
-        }
-        cur = next;
+    child_at(top, sx, sy).unwrap_or(top)
+}
+
+fn child_at(parent: HWND, sx: i32, sy: i32) -> Option<HWND> {
+    // Children under a caption, a menu or a scroll bar of their parent are cut off there.
+    if !client_holds(parent, sx, sy) {
+        return None;
     }
+    let mut h = unsafe { GetWindow(parent, GW_CHILD) };
+    while !h.is_null() {
+        if takes_mouse(h, sx, sy) {
+            // A group box may also own its fields: only its empty places are passed over.
+            let inner = child_at(h, sx, sy);
+            let style = unsafe { GetWindowLongW(h, GWL_STYLE) } as u32;
+            if inner.is_some() || !is_group_box(&class(h), style) {
+                return inner.or(Some(h));
+            }
+        }
+        h = unsafe { GetWindow(h, GW_HWNDNEXT) };
+    }
+    None
+}
+
+fn client_holds(h: HWND, sx: i32, sy: i32) -> bool {
+    let mut p = POINT { x: sx, y: sy };
+    let mut r: RECT = unsafe { std::mem::zeroed() };
+    unsafe { ScreenToClient(h, &mut p) != 0 && GetClientRect(h, &mut r) != 0 && PtInRect(&r, p) != 0 }
 }
 
 fn takes_mouse(h: HWND, sx: i32, sy: i32) -> bool {
@@ -653,7 +669,18 @@ fn takes_mouse(h: HWND, sx: i32, sy: i32) -> bool {
     }
     let style = unsafe { GetWindowLongW(h, GWL_STYLE) } as u32;
     let see_through = unsafe { GetWindowLongW(h, GWL_EXSTYLE) } as u32 & WS_EX_TRANSPARENT != 0;
-    style & WS_VISIBLE != 0 && style & WS_DISABLED == 0 && !see_through && !is_group_box(&class(h), style)
+    style & WS_VISIBLE != 0 && style & WS_DISABLED == 0 && !see_through && in_shape(h, sx - r.left, sy - r.top)
+}
+
+/// False in the cut-away parts of a window that was given a shape.
+fn in_shape(h: HWND, x: i32, y: i32) -> bool {
+    unsafe {
+        let shape = CreateRectRgn(0, 0, 0, 0);
+        let given = GetWindowRgn(h, shape) != 0;
+        let inside = !given || PtInRegion(shape, x, y) != 0;
+        DeleteObject(shape as _);
+        inside
+    }
 }
 
 fn is_group_box(class: &str, style: u32) -> bool {

@@ -284,11 +284,22 @@ pub fn run(id: &str, step: &Value, ctx: &mut Ctx, perms: &Permissions) -> Result
             }
         }
         "drag" => {
-            let (_m, d) = ws::open(id)?;
+            let (m, d) = ws::open(id)?;
             let g = |k: &str, alt: &str| i(step, k).or_else(|| i(step, alt)).map(|v| v as i32).ok_or_else(|| anyhow!("drag needs {k}"));
             let (ox, oy) = window_origin(id, step, ctx)?;
             let (from, to) = ((g("x", "from_x")? + ox, g("y", "from_y")? + oy), (g("to_x", "to_x")? + ox, g("to_y", "to_y")? + oy));
-            win::post_drag(&d, from, to, i(step, "steps").unwrap_or(12) as u32)?;
+            let (wid, steps) = (id.to_string(), i(step, "steps").unwrap_or(12) as u32);
+            win::on_desktop(&m.desktop, move || ws::open(&wid).and_then(|(_, d)| win::post_drag(&d, from, to, steps)))??;
+            // as after a click: the keys that follow a box selection belong to the drawing
+            if let Some(top) = win::top_window_at(&d, from.0, from.1) {
+                let t = win::target_at(top, from.0, from.1);
+                ctx.last_window = Some(top as isize as i64);
+                ctx.last_control = Some(t as isize as i64);
+                if win::class(t).starts_with("AfxFrameOrView") {
+                    let raw = t as isize;
+                    win::on_desktop(&m.desktop, move || win::focus_control(raw as _))?;
+                }
+            }
             ws::set_pointer(id, to.0, to.1);
             json!({"dragged": [from, to]})
         }
@@ -336,9 +347,16 @@ pub fn run(id: &str, step: &Value, ctx: &mut Ctx, perms: &Permissions) -> Result
         }
         "keys" => {
             // A run of plain keys, such as a Revit shortcut "VG" or "ZF".
-            let (_m, _d, w) = target(id, step, ctx)?;
-            let mut tgt = keyboard_target(&_m, &w, ctx)?;
+            let (_m, _d, mut w) = target(id, step, ctx)?;
             let seq = s(step, "keys").ok_or_else(|| anyhow!("keys needs \"keys\""))?;
+            // After a click in a floating panel (Revit's Project Browser) the shortcut is still
+            // meant for the program itself.
+            if w.title.is_empty() && window_match(step).is_empty() {
+                if let Some(o) = win::list_windows(&_d, false).into_iter().find(|o| o.pid == w.pid && crate::look::is_revit(o)) {
+                    w = o;
+                }
+            }
+            let mut tgt = keyboard_target(&_m, &w, ctx)?;
             let revit = crate::look::is_revit(&w);
             // One to three letters for Revit's main window are a command: they go to the drawing,
             // whatever has the keyboard, and may be logged. Text for a field goes in with "type".

@@ -251,7 +251,7 @@ fn listed(c: &[&Command]) -> String {
 /// The command of the Revit with this window title.
 pub fn command(title: &str, what: &str, exact: bool) -> Result<Command> {
     let f = shortcuts_file(title).ok_or_else(|| anyhow!("cannot tell the Revit version from the window title {title:?}"))?;
-    let xml = std::fs::read_to_string(&f).map_err(|e| anyhow!("Revit's keyboard settings are not readable ({}): {e}", f.display()))?;
+    let xml = std::fs::read_to_string(&f).map_err(|e| anyhow!("Revit's keyboard settings are not readable ({}): {e}. Revit writes that file the first time shortcuts are changed: View > User Interface > Keyboard Shortcuts, assign one, OK", f.display()))?;
     command_in(&xml, what, exact)
 }
 

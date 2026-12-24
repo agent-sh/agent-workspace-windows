@@ -331,6 +331,10 @@ pub struct WindowMatch {
 /// is class_contains, "id" is window_id) and refuse any other: a target that is silently
 /// ignored sends input to whatever window is on top.
 pub fn plain_window(window: &mut Value) -> Result<()> {
+    // "window": "Filter" reads as part of the title
+    if let Some(t) = window.as_str().map(str::to_string) {
+        *window = json!({"title_contains": t});
+    }
     let o = window.as_object_mut().ok_or_else(|| anyhow!("window must be an object such as {{\"title_contains\": \"...\"}}"))?;
     for (other, own) in [("id", "window_id"), ("title", "title_contains"), ("class", "class_contains"), ("class_name", "class_contains")] {
         if let Some(v) = o.remove(other) {
@@ -840,6 +844,8 @@ mod tests {
         let nested: Params = serde_json::from_value(json!({"window": {"title": "Options", "class_name": "#32770"}})).unwrap();
         assert_eq!(nested.window.title_contains.as_deref(), Some("Options"));
         assert_eq!(nested.window.class_contains.as_deref(), Some("#32770"));
+        let plain: Params = serde_json::from_value(json!({"window": "Filter"})).unwrap();
+        assert_eq!(plain.window.title_contains.as_deref(), Some("Filter"));
         assert!(serde_json::from_value::<Params>(json!({"window": {"titel": "Options"}})).is_err());
         let none: Params = serde_json::from_value(json!({})).unwrap();
         assert!(none.window.is_empty());

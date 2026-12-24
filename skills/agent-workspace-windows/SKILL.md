@@ -28,6 +28,7 @@ Pick the fastest route per control:
 
 - See the drawing with `workspace_look` or a `{"action":"look"}` step at the end of a batch: plain screenshots show the drawing area blank. Pass `x`, `y`, `width`, `height` to enlarge a part. What you see there you can click.
 - Prefer shortcuts (`{"action":"keys","keys":"WA"}`) to ribbon clicks. Views open with a `double_click` in the Project Browser.
+- Select many things with a `drag` across the drawing (left to right takes what is wholly inside, right to left everything it touches), then the ribbon's Filter: `workspace_ui_tree` lists its categories with their positions. `delete` and `ctrl+z` go to the drawing after a click or a drag there.
 - Look after every change. The picture does not highlight the selection: read it from the ribbon tab (Modify | Walls) and Properties.
 
 Never put deleting, overwriting files, or anything the user must approve into a batch.

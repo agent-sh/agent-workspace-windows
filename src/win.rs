@@ -582,15 +582,37 @@ pub fn post_drag(d: &Desktop, from: (i32, i32), to: (i32, i32), steps: u32) -> R
         unsafe { ScreenToClient(target, &mut p) };
         make_lparam(p.x, p.y)
     };
+    // Drawing apps ask GetKeyState whether the button is still down, so the shared key state says
+    // so for the length of the drag, and the moves arrive at a hand's pace instead of in one burst.
+    let (_, ttid) = window_pid(target);
+    let me = unsafe { GetCurrentThreadId() };
+    let pause = |ms: u64| std::thread::sleep(std::time::Duration::from_millis(ms));
+    let mut saved = [0u8; 256];
     unsafe {
+        PostMessageW(target, WM_MOUSEMOVE, 0, client(from.0, from.1));
+        let attached = AttachThreadInput(me, ttid, 1) != 0;
+        if attached {
+            GetKeyboardState(saved.as_mut_ptr());
+            let mut st = saved;
+            st[VK_LBUTTON as usize] |= 0x80;
+            SetKeyboardState(st.as_ptr());
+        }
         PostMessageW(target, WM_LBUTTONDOWN, MK_LBUTTON as WPARAM, client(from.0, from.1));
+        pause(120);
         let n = steps.max(1) as i32;
         for i in 1..=n {
             let x = from.0 + (to.0 - from.0) * i / n;
             let y = from.1 + (to.1 - from.1) * i / n;
             PostMessageW(target, WM_MOUSEMOVE, MK_LBUTTON as WPARAM, client(x, y));
+            pause(12);
         }
+        pause(120);
         PostMessageW(target, WM_LBUTTONUP, 0, client(to.0, to.1));
+        if attached {
+            pause(60);
+            SetKeyboardState(saved.as_ptr());
+            AttachThreadInput(me, ttid, 0);
+        }
     }
     Ok(())
 }
@@ -599,9 +621,14 @@ pub fn post_drag(d: &Desktop, from: (i32, i32), to: (i32, i32), steps: u32) -> R
 pub fn post_scroll(d: &Desktop, sx: i32, sy: i32, clicks: i32, horizontal: bool) -> Result<()> {
     let top = top_window_at(d, sx, sy).ok_or_else(|| anyhow!("no window at {sx},{sy}"))?;
     let target = target_at(top, sx, sy);
-    let delta = (clicks * 120) as i16 as u16 as usize;
     let msg = if horizontal { WM_MOUSEHWHEEL } else { WM_MOUSEWHEEL };
-    unsafe { PostMessageW(target, msg, delta << 16, make_lparam(sx, sy)) };
+    // One message per notch, as a real wheel sends: web panels move one step per message however
+    // large its delta is.
+    let delta = (120 * clicks.signum()) as i16 as u16 as usize;
+    for _ in 0..clicks.unsigned_abs().min(300) {
+        unsafe { PostMessageW(target, msg, delta << 16, make_lparam(sx, sy)) };
+        std::thread::sleep(std::time::Duration::from_millis(8));
+    }
     Ok(())
 }
 
@@ -767,7 +794,8 @@ pub fn post_key(window: HWND, key: u16, mods: &[u16], repeat: u32) -> Result<HWN
             PostMessageW(target, up_msg, m as WPARAM, key_lparam(m, true, alt));
         }
         if attached {
-            std::thread::sleep(std::time::Duration::from_millis(60));
+            // long enough for a busy app to read the accelerator while the modifier is still down
+            std::thread::sleep(std::time::Duration::from_millis(220));
             SetKeyboardState(saved.as_ptr());
             AttachThreadInput(me, ttid, 0);
         }

@@ -504,14 +504,10 @@ pub fn wait_ready(quiet_ms: u64, timeout_ms: u64, mut find: impl FnMut() -> Resu
     }
 }
 
-/// The place of an entry in a classic list box by its text; None when no entry or several have it.
-pub fn list_entry(list: HWND, text: &str) -> Option<usize> {
-    const LB_FINDSTRINGEXACT_MSG: u32 = 0x01A2;
-    let w = wide(text);
-    let find = |after: isize| unsafe { ask(list, LB_FINDSTRINGEXACT_MSG, after as WPARAM, w.as_ptr() as LPARAM) }.filter(|i| (*i as i32) >= 0);
-    // The search starts after the given entry and goes round: the same entry again means one only.
-    let first = find(-1)?;
-    (find(first as isize) == Some(first)).then_some(first)
+/// How many entries a classic list box has; 0 for a control that only calls itself one.
+pub fn list_length(list: HWND) -> usize {
+    const GETCOUNT: u32 = 0x018B;
+    unsafe { ask(list, GETCOUNT, 0, 0) }.filter(|n| (*n as i32) > 0).unwrap_or(0)
 }
 
 /// Select one entry of a classic list box, bring it into view and tell the dialog, as a click
@@ -521,12 +517,12 @@ pub fn select_entry(list: HWND, index: usize) -> bool {
     const SETCURSEL: u32 = 0x0186;
     const GETSEL: u32 = 0x0187;
     const GETCURSEL: u32 = 0x0188;
-    const SETTOPINDEX: u32 = 0x0197;
     const SELCHANGE: usize = 1;
+    const NOTIFY: i32 = 0x0001; // LBS_NOTIFY
     const SEVERAL: i32 = 0x0008 | 0x0800; // LBS_MULTIPLESEL, LBS_EXTENDEDSEL
     unsafe {
-        let several = GetWindowLongW(list, GWL_STYLE) & SEVERAL != 0;
-        ask(list, SETTOPINDEX, index, 0);
+        let style = GetWindowLongW(list, GWL_STYLE);
+        let several = style & SEVERAL != 0;
         let took = if several {
             ask(list, SETSEL, 0, -1);
             ask(list, SETSEL, 1, index as LPARAM);
@@ -535,7 +531,7 @@ pub fn select_entry(list: HWND, index: usize) -> bool {
             ask(list, SETCURSEL, index, 0);
             ask(list, GETCURSEL, 0, 0) == Some(index)
         };
-        if took {
+        if took && style & NOTIFY != 0 {
             let id = GetDlgCtrlID(list) as u32 as usize & 0xFFFF;
             ask(GetParent(list), WM_COMMAND, id | (SELCHANGE << 16), list as LPARAM);
         }

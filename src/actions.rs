@@ -327,9 +327,10 @@ pub fn run(id: &str, step: &Value, ctx: &mut Ctx, perms: &Permissions) -> Result
         "run_in_terminal" | "terminal_run" => crate::term::run(id, step)?,
         "terminal_read" => crate::term::read(id, step)?,
         "terminal_input" => crate::term::input(id, step)?,
-        "key" => {
+        // "keys" with a chord such as "ctrl+w" is one key press, not a run of letters.
+        act @ ("key" | "keys") if act == "key" || s(step, "keys").is_some_and(|k| k.len() > 1 && k.contains('+') && chord(k).is_ok()) => {
             let (_m, _d, w) = target(id, step, ctx)?;
-            let raw = s(step, "key").ok_or_else(|| anyhow!("key needs \"key\""))?;
+            let raw = s(step, act).ok_or_else(|| anyhow!("key needs \"key\""))?;
             let (key, code, mut mods) = chord(raw)?;
             mods.extend(modifiers(step)?);
             // Copy, cut and paste chords never reach the app: they would use the user's clipboard.
@@ -344,7 +345,8 @@ pub fn run(id: &str, step: &Value, ctx: &mut Ctx, perms: &Permissions) -> Result
             let top = win::hwnd(w.window_id);
             let outside = tgt == top as isize || (win::root_of(tgt as _) != top && !win::is_text_input(tgt as _));
             if outside && program_chord(key, &mods) && crate::look::is_revit(&w) && win::enabled(top) {
-                if let Some(raw) = drawing_of(top) {
+                // a schedule takes chords as well as a drawing does
+                if let Some(raw) = drawing_of(top).or_else(|| crate::look::canvases(top).first().map(|h| *h as isize)) {
                     win::on_desktop(&_m.desktop, move || win::focus_control(raw as _))?;
                     tgt = raw;
                 }
@@ -657,8 +659,10 @@ fn program_chord(key: &str, mods: &[u16]) -> bool {
 }
 
 /// Revit's drawing area: the one with the keyboard when several views are tiled, else the largest.
+/// A schedule sits in the same kind of window with a grid in it, and letters sent there are lost.
 fn drawing_of(top: windows_sys::Win32::Foundation::HWND) -> Option<isize> {
-    let all = crate::look::canvases(top);
+    let mut all = crate::look::canvases(top);
+    all.retain(|h| !win::children(*h).iter().any(|c| win::class(*c) == "GXWND"));
     all.iter().find(|h| in_drawing(**h)).or(all.first()).map(|h| *h as isize)
 }
 

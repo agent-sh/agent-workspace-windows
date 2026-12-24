@@ -393,7 +393,7 @@ pub struct LookParams {
     pub id: Option<String>,
     #[serde(flatten)]
     pub window: WindowMatch,
-    /// Give x, y, width and height (workspace pixels inside the drawing area) to enlarge that part, up to 8 times.
+    /// Give x, y, width and height (workspace pixels inside the drawing area) to enlarge that part, as far as a 7000 pixel wide picture of the view allows.
     pub x: Option<i32>,
     pub y: Option<i32>,
     pub width: Option<i32>,
@@ -1007,13 +1007,16 @@ impl Server {
 
     #[tool(name = "note_add", description = "Write down one thing learned (what works here, a trap, how the user wants something) so every later conversation finds it with guide_search. The same topic and title replaces the old note. Do it right after finding a way around a problem or being corrected.", annotations(destructive_hint = false, open_world_hint = false))]
     fn note_add(&self, Parameters(p): Parameters<NoteAdd>) -> CallToolResult {
+        if let Some(b) = self.guard() {
+            return b;
+        }
         match crate::learn::note(&p.topic, &p.title, &p.text) {
             Ok(v) => text(v),
             Err(e) => fail(e),
         }
     }
 
-    #[tool(name = "workspace_look", description = "See the drawing in a hidden Revit (full or LT). Plain screenshots always show its drawing area blank, because Revit draws it with the GPU; this has Revit render the visible part itself and returns the whole workspace picture with the drawing in place, sharp and in workspace pixels, so you can click what you see. With x, y, width, height it returns that part enlarged, to read small text or check a corner. Takes 2-4 s, changes nothing in the model, never touches the user's screen. Works inside a sketch too (boundary lines show in magenta) and keeps the selection; close dialogs and half-drawn elements first.", annotations(read_only_hint = true, open_world_hint = false))]
+    #[tool(name = "workspace_look", description = "See the drawing in a hidden Revit (full or LT). Plain screenshots always show its drawing area blank, because Revit draws it with the GPU; this has Revit render the visible part itself and returns the whole workspace picture with the drawing in place, sharp and in workspace pixels, so you can click what you see. With x, y, width, height it returns that part enlarged, to read small text or check a corner. Takes 2-4 s, changes nothing in the model, never touches the user's screen. Works inside a sketch too (boundary lines show in magenta) and keeps the selection; close dialogs and half-drawn elements first.", annotations(read_only_hint = false, destructive_hint = false, open_world_hint = false))]
     fn workspace_look(&self, Parameters(p): Parameters<LookParams>) -> CallToolResult {
         if let Some(b) = self.guard() {
             return b;
@@ -1035,7 +1038,11 @@ impl Server {
 
     #[tool(name = "guide_read", description = "Read a guide (its SKILL.md) or one of its files, such as references/bulk-tools.md. When a guide says 'read references/x.md', read it with this tool.", annotations(read_only_hint = true, open_world_hint = false))]
     fn guide_read(&self, Parameters(p): Parameters<GuideRead>) -> CallToolResult {
-        match crate::guides::read(&p.name, p.file.as_deref()) {
+        let read = match (p.name.as_str(), p.file.as_deref()) {
+            ("learned", Some(f)) => crate::learn::read(f),
+            (name, file) => crate::guides::read(name, file),
+        };
+        match read {
             Ok(s) => CallToolResult::success(vec![ContentBlock::text(s)]),
             Err(e) => fail(e),
         }
@@ -1319,7 +1326,7 @@ impl Server {
                 if let Value::Object(o) = &mut out.report {
                     o.insert("events_since".into(), json!(seq_before));
                 }
-                let kept = crate::learn::record(&id, p.goal.as_deref(), seq_before, &out.report);
+                let kept = crate::learn::record(&id, p.goal.as_deref(), seq_before, &out.report, p.recordable.unwrap_or(false));
                 if let Value::Object(o) = &mut out.report {
                     if let Some(k) = &kept {
                         o.insert("recorded".into(), k.clone());

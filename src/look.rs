@@ -51,19 +51,28 @@ const CANCEL: i32 = 2;
 const EXPORT_COMMAND: &str = "ID_FILE_PRINT_TO_IMAGE";
 const MAX_PIXELS: i32 = 7_000;
 
-/// The drawing area of a Revit main window: its largest visible canvas.
-pub fn canvas_of(top: HWND) -> Option<HWND> {
-    win::children(top)
+/// The drawing areas a Revit main window shows, largest first; several when views are tiled.
+pub fn canvases(top: HWND) -> Vec<HWND> {
+    let area = |h: &HWND| {
+        let r = win::client_rect(*h);
+        (r.2 as i64) * (r.3 as i64)
+    };
+    let mut all: Vec<HWND> = win::children(top)
         .into_iter()
         .filter(|h| win::class(*h).starts_with("AfxFrameOrView") && win::shown(*h))
-        .max_by_key(|h| {
-            let r = win::client_rect(*h);
-            (r.2 as i64) * (r.3 as i64)
-        })
         .filter(|h| {
             let r = win::client_rect(*h);
             r.2 > 200 && r.3 > 150
         })
+        .collect();
+    all.sort_by_key(|h| std::cmp::Reverse(area(h)));
+    all
+}
+
+/// Revit draws the active view: a picture of another shape belongs to another drawing area.
+fn same_shape(img: (u32, u32), area: (i32, i32)) -> bool {
+    let (a, b) = (img.0 as f64 / img.1.max(1) as f64, area.0 as f64 / area.1.max(1) as f64);
+    (a / b - 1.0).abs() < 0.02
 }
 
 pub fn is_revit(w: &WinInfo) -> bool {
@@ -173,6 +182,12 @@ fn export(id: &str, d: &win::Desktop, w: &WinInfo, canvas: HWND, width: i32) -> 
             return None;
         }
         let p = newest_picture(&dir, &stem)?;
+        // A file still being written decodes with its lower part missing.
+        let size = std::fs::metadata(&p).ok()?.len();
+        std::thread::sleep(Duration::from_millis(40));
+        if size == 0 || std::fs::metadata(&p).ok()?.len() != size {
+            return None;
+        }
         let img = image::open(&p).ok()?;
         Some((p, img.to_rgba8()))
     });
@@ -195,8 +210,16 @@ pub fn look(id: &str, wm: &ws::WindowMatch, region: Option<Region>, max_width: O
     if w.minimized {
         bail!("the Revit window is minimized; show it with workspace_show_window first");
     }
-    let canvas = canvas_of(win::hwnd(w.window_id)).ok_or_else(|| anyhow!("Revit shows no drawing area (its Home page, or a schedule view); use workspace_screenshot"))?;
-    let (cx, cy, cw, ch) = win::client_rect(canvas);
+    let areas = canvases(win::hwnd(w.window_id));
+    // A part to enlarge says which of several tiled views is meant.
+    let middle = region.map(|r| (r.x + r.width / 2, r.y + r.height / 2));
+    let inside = |h: &&HWND| {
+        let (x, y, cw, ch) = win::client_rect(**h);
+        middle.map(|(mx, my)| mx >= x && mx < x + cw && my >= y && my < y + ch).unwrap_or(true)
+    };
+    let mut canvas = *areas.iter().find(inside).or(areas.first()).ok_or_else(|| anyhow!("Revit shows no drawing area (its Home page, or a schedule view); use workspace_screenshot"))?;
+    let (mut cx, mut cy, mut cw, mut ch) = win::client_rect(canvas);
+    const TILED: &str = "Revit's picture is of another view than the one asked for, because several views are tiled; click the view you want or maximize it, then look again";
     let view = w.title.split_once(" - [").map(|(_, v)| v.trim_end_matches(']').to_string()).unwrap_or_default();
 
     if let Some(r) = region {
@@ -207,6 +230,9 @@ pub fn look(id: &str, wm: &ws::WindowMatch, region: Option<Region>, max_width: O
         }
         let zoom = (1600.0 / (x1 - x0) as f64).clamp(1.0, 8.0).min(MAX_PIXELS as f64 / cw as f64);
         let img = export(id, &d, &w, canvas, (cw as f64 * zoom).round() as i32)?;
+        if !same_shape(img.dimensions(), (cw, ch)) {
+            bail!(TILED);
+        }
         let k = img.width() as f64 / cw as f64;
         let px = |v: i32| (v as f64 * k).round() as u32;
         let (ix, iy) = (px(x0 - cx).min(img.width() - 1), px(y0 - cy).min(img.height() - 1));
@@ -217,12 +243,22 @@ pub fn look(id: &str, wm: &ws::WindowMatch, region: Option<Region>, max_width: O
     }
 
     let mut img = export(id, &d, &w, canvas, cw)?;
+    if !same_shape(img.dimensions(), (cw, ch)) {
+        canvas = *areas.iter().find(|h| {
+            let r = win::client_rect(**h);
+            same_shape(img.dimensions(), (r.2, r.3))
+        }).ok_or_else(|| anyhow!(TILED))?;
+        (cx, cy, cw, ch) = win::client_rect(canvas);
+    }
     if (img.width() as i32, img.height() as i32) != (cw, ch) && (img.width() as i32 - cw).abs() + (img.height() as i32 - ch).abs() > 4 {
         img = image::imageops::resize(&img, cw as u32, ch as u32, image::imageops::FilterType::Triangle);
     }
     let fill = Fill { window_id: w.window_id, x: cx, y: cy, image: img };
     let shot = ws::screenshot_with(id, None, max_width, output_path, Some(&fill))?;
-    let detail = json!({"view": view, "drawing_area": {"x": cx, "y": cy, "width": cw, "height": ch}, "ms": t0.elapsed().as_millis() as u64});
+    let mut detail = json!({"view": view, "drawing_area": {"x": cx, "y": cy, "width": cw, "height": ch}, "ms": t0.elapsed().as_millis() as u64});
+    if areas.len() > 1 {
+        detail["note"] = json!("several views are tiled; only the active one is drawn, the others stay blank");
+    }
     Ok(Looked { shot, detail })
 }
 
@@ -235,6 +271,12 @@ mod tests {
         assert_eq!(product_of("Autodesk Revit LT 2027.3 - [house - Floor Plan: 1]").as_deref(), Some("Autodesk Revit LT 2027"));
         assert_eq!(product_of("Autodesk Revit 2026 - [a.rvt - 3D View: {3D}]").as_deref(), Some("Autodesk Revit 2026"));
         assert_eq!(product_of("Export Image"), None);
+    }
+
+    #[test]
+    fn a_picture_of_another_view_is_noticed() {
+        assert!(same_shape((3318, 1699), (3319, 1700)));
+        assert!(!same_shape((3318, 1699), (1600, 1700)));
     }
 
     #[test]

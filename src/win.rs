@@ -388,21 +388,27 @@ pub fn dlg_item(dialog: HWND, id: i32) -> Option<HWND> {
 /// Click a classic button, radio button or check box and wait until the dialog has handled it.
 pub fn send_click(h: HWND) {
     unsafe {
-        SendMessageW(root_of(h), WM_ACTIVATE, WA_ACTIVE as WPARAM, 0);
-        SendMessageW(h, 0x00F5, 0, 0); // BM_CLICK
+        ask(root_of(h), WM_ACTIVATE, WA_ACTIVE as WPARAM, 0);
+        ask(h, 0x00F5, 0, 0); // BM_CLICK
     }
 }
 
+/// SendMessage that gives up on a program that hangs, instead of hanging with it.
+unsafe fn ask(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<usize> {
+    let mut out: usize = 0;
+    (SendMessageTimeoutW(h, msg, wp, lp, SMTO_ABORTIFHUNG, 5_000, &mut out) != 0).then_some(out)
+}
+
 pub fn checked(h: HWND) -> bool {
-    unsafe { SendMessageW(h, 0x00F0, 0, 0) == 1 } // BM_GETCHECK
+    unsafe { ask(h, 0x00F0, 0, 0) == Some(1) } // BM_GETCHECK
 }
 
 /// Pick a combo box entry by the start of its text and tell the dialog.
 pub fn choose(dialog: HWND, combo: HWND, id: i32, text: &str) -> bool {
     let t = wide(text);
     unsafe {
-        let ok = SendMessageW(combo, 0x014D, usize::MAX, t.as_ptr() as LPARAM) >= 0; // CB_SELECTSTRING
-        SendMessageW(dialog, WM_COMMAND, ((1u32 << 16) | (id as u32 & 0xffff)) as WPARAM, combo as LPARAM); // CBN_SELCHANGE
+        let ok = ask(combo, 0x014D, usize::MAX, t.as_ptr() as LPARAM).map(|n| n as isize >= 0).unwrap_or(false); // CB_SELECTSTRING
+        ask(dialog, WM_COMMAND, ((1u32 << 16) | (id as u32 & 0xffff)) as WPARAM, combo as LPARAM); // CBN_SELCHANGE
         ok
     }
 }
@@ -416,7 +422,8 @@ pub fn key_types(h: HWND, c: char) -> bool {
         return false;
     }
     let k = unsafe { VkKeyScanExW(c.to_ascii_lowercase() as u16, layout) };
-    k != -1 && (k & 0xff) as u16 == c.to_ascii_uppercase() as u16
+    // The high byte is the shift state the character needs.
+    k == c.to_ascii_uppercase() as i16
 }
 
 pub fn is_window(h: HWND) -> bool {
@@ -650,8 +657,7 @@ pub fn is_text_input(h: HWND) -> bool {
 /// Press a classic Win32 button (push, check box or radio) without UI Automation.
 pub fn press_button(h: HWND) -> bool {
     unsafe {
-        let root = root_of(h);
-        SendMessageW(root, WM_ACTIVATE, WA_ACTIVE as WPARAM, 0);
+        ask(root_of(h), WM_ACTIVATE, WA_ACTIVE as WPARAM, 0);
         PostMessageW(h, 0x00F5, 0, 0) != 0 // BM_CLICK
     }
 }
@@ -772,14 +778,14 @@ pub fn post_key(window: HWND, key: u16, mods: &[u16], repeat: u32) -> Result<HWN
 /// Send WM_SETTEXT to a control (exact, no keyboard involved).
 pub fn set_text(h: HWND, text: &str) -> bool {
     let w = wide(text);
-    unsafe { SendMessageW(h, WM_SETTEXT, 0, w.as_ptr() as LPARAM) != 0 }
+    unsafe { ask(h, WM_SETTEXT, 0, w.as_ptr() as LPARAM).unwrap_or(0) != 0 }
 }
 
 pub fn get_text(h: HWND) -> String {
     unsafe {
-        let n = SendMessageW(h, WM_GETTEXTLENGTH, 0, 0) as usize;
+        let n = ask(h, WM_GETTEXTLENGTH, 0, 0).unwrap_or(0);
         let mut buf = vec![0u16; n + 1];
-        let got = SendMessageW(h, WM_GETTEXT, (n + 1) as WPARAM, buf.as_mut_ptr() as LPARAM) as usize;
+        let got = ask(h, WM_GETTEXT, (n + 1) as WPARAM, buf.as_mut_ptr() as LPARAM).unwrap_or(0);
         String::from_utf16_lossy(&buf[..got.min(n)])
     }
 }

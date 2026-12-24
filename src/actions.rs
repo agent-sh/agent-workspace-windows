@@ -165,7 +165,7 @@ fn b(v: &Value, k: &str) -> Option<bool> {
 }
 
 pub fn window_match(step: &Value) -> WindowMatch {
-    let mut wm: WindowMatch = step.get("window").filter(|w| w.is_object()).and_then(|w| serde_json::from_value(json!({ "window": w })).ok()).unwrap_or_default();
+    let mut wm: WindowMatch = step.get("window").filter(|w| w.is_object()).and_then(|w| serde_json::from_value(w.clone()).ok()).unwrap_or_default();
     if wm.window_id.is_none() {
         wm.window_id = i(step, "window_id");
     }
@@ -273,7 +273,9 @@ pub fn run(id: &str, step: &Value, ctx: &mut Ctx, perms: &Permissions) -> Result
                     ctx.last_window = Some(top as isize as i64);
                 }
                 ctx.last_control = Some(t as isize as i64);
-                if win::is_text_input(t) {
+                // A real click gives the drawing the keyboard; a posted one leaves it where it was,
+                // in Properties or the Project Browser, and the next keys would go there.
+                if win::is_text_input(t) || win::class(t).starts_with("AfxFrameOrView") {
                     std::thread::sleep(Duration::from_millis(30));
                     let raw = t as isize;
                     win::on_desktop(&m.desktop, move || win::focus_control(raw as _))?;
@@ -335,13 +337,22 @@ pub fn run(id: &str, step: &Value, ctx: &mut Ctx, perms: &Permissions) -> Result
         "keys" => {
             // A run of plain keys, such as a Revit shortcut "VG" or "ZF".
             let (_m, _d, w) = target(id, step, ctx)?;
-            let tgt = keyboard_target(&_m, &w, ctx)?;
+            let mut tgt = keyboard_target(&_m, &w, ctx)?;
             let seq = s(step, "keys").ok_or_else(|| anyhow!("keys needs \"keys\""))?;
+            let revit = crate::look::is_revit(&w);
+            // One to three letters for Revit's main window are a command: they go to the drawing,
+            // whatever has the keyboard, and may be logged. Text for a field goes in with "type".
+            let drawing = crate::look::canvases(win::hwnd(w.window_id)).first().map(|h| *h as isize);
+            let shortcut = revit && drawing.is_some() && seq.len() <= 3 && seq.chars().all(|c| c.is_ascii_alphanumeric());
+            if let (true, Some(raw)) = (shortcut, drawing) {
+                win::on_desktop(&_m.desktop, move || win::focus_control(raw as _))?;
+                tgt = raw as _;
+            }
             for c in seq.chars() {
                 let code = win::vk(&c.to_string()).ok_or_else(|| anyhow!("cannot press {c:?} as a key; use type"))?;
-                // Where the key would not become this letter, send the letter itself: Revit
-                // reads its shortcuts as characters and would miss them without a word.
-                if win::key_types(win::focus_of(tgt), c) {
+                // Revit reads its shortcuts as characters and would miss them without a word
+                // where the key does not become this letter: send it the letter itself.
+                if !revit || win::key_types(win::focus_of(tgt), c) {
                     win::post_key(tgt, code, &[], 1)?;
                 } else {
                     win::post_chars(win::focus_of(tgt), &c.to_string());
@@ -349,13 +360,25 @@ pub fn run(id: &str, step: &Value, ctx: &mut Ctx, perms: &Permissions) -> Result
                 std::thread::sleep(Duration::from_millis(30));
             }
             ctx.last_window = Some(w.window_id);
-            json!({"keys": seq, "window": w.title})
+            json!({"keys": seq, "window": w.title, "shortcut": shortcut})
         }
         "type" | "type_text" => {
             let (_m, _d, w) = target(id, step, ctx)?;
             let text = s(step, "text").ok_or_else(|| anyhow!("type needs \"text\""))?;
             let t = win::focus_of(keyboard_target(&_m, &w, ctx)?);
-            win::post_chars(t, text);
+            // The first digit typed over Revit's drawing opens a small box for the length, and the
+            // rest belongs in that box.
+            let first = text.chars().next().filter(|c| c.is_ascii_digit() && text.len() > 1 && win::class(t).starts_with("AfxFrameOrView"));
+            if let Some(c) = first {
+                win::post_chars(t, &c.to_string());
+                let t0 = Instant::now();
+                while win::focus_of(t) == t && t0.elapsed() < Duration::from_millis(1_000) {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                win::post_chars(win::focus_of(t), &text[1..]);
+            } else {
+                win::post_chars(t, text);
+            }
             ctx.last_window = Some(w.window_id);
             json!({"typed_chars": text.chars().count(), "to_class": win::class(t)})
         }
@@ -527,7 +550,8 @@ pub fn run(id: &str, step: &Value, ctx: &mut Ctx, perms: &Permissions) -> Result
             d["path"] = json!(l.shot.path);
             d["scale"] = json!(l.shot.scale);
             ctx.shots.push(l.shot);
-            ctx.looked = true;
+            // An enlarged part does not show the workspace; the closing screenshot still does.
+            ctx.looked = region.is_none();
             d
         }
         "screenshot" => {
@@ -720,6 +744,13 @@ pub fn via_daemon(id: &str, step: &Value) -> Result<Value> {
 /// workspace event log, so a run that worked can be saved as a recipe.
 pub fn run_logged(id: &str, step: &Value, ctx: &mut Ctx, perms: &Permissions) -> Result<Value> {
     let t0 = Instant::now();
+    let mut step = step.clone();
+    match step.get_mut("window") {
+        Some(w) if w.is_null() => {}
+        Some(w) => ws::plain_window(w)?,
+        None => {}
+    }
+    let step = &step;
     let action = s(step, "action").unwrap_or("").to_ascii_lowercase();
     // The daemon runs with no allowlist of its own: check terminal programs here.
     if matches!(action.as_str(), "run_in_terminal" | "terminal_run") {
@@ -747,8 +778,7 @@ pub fn run_logged(id: &str, step: &Value, ctx: &mut Ctx, perms: &Permissions) ->
                 add_lasting_target(&mut shown, &lasting_target(&w, &others));
             }
         }
-        // Letters pressed in Revit's main window are command shortcuts, not text.
-        let shortcut = action == "keys" && r.as_ref().map(|d| d["window"].as_str().unwrap_or("").starts_with("Autodesk Revit")).unwrap_or(false);
+        let shortcut = action == "keys" && r.as_ref().map(|d| d["shortcut"] == true).unwrap_or(false);
         if !ctx.recordable && !shortcut {
             if let Some(f) = private_field(&action) {
                 if let Some(t) = step.get(f).and_then(|t| t.as_str()) {

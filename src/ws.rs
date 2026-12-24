@@ -129,6 +129,8 @@ pub fn start(id: &str, purpose: Option<String>, width: Option<i32>, height: Opti
     let desktop = win::create_desktop(&desk_name)?;
     let job = win::create_job(&job_name)?;
     let (sw, sh) = win::screen_size();
+    // The event log outlives a stopped workspace, so its numbers go on: "since" never reaches back.
+    let last_event = events(id, 0, 1)?.first().and_then(|e| e["sequence"].as_u64()).unwrap_or(0).max(existing.as_ref().map(|m| m.event_seq).unwrap_or(0));
     let mut m = match existing {
         Some(m) if reused => m,
         _ => Manifest {
@@ -142,7 +144,7 @@ pub fn start(id: &str, purpose: Option<String>, width: Option<i32>, height: Opti
             stopped: false,
             apps: vec![],
             next_app: 1,
-            event_seq: 0,
+            event_seq: last_event,
             session_id: format!("{id}-{}-{}", now(), std::process::id()),
         },
     };
@@ -310,11 +312,10 @@ pub fn kill_app(id: &str, target: &str, dry_run: bool) -> Result<Value> {
 
 // ---------------------------------------------------------------- window targeting
 
-/// The fields may also come inside a "window" object, as in batch steps, where "title" and
-/// "class_name" are understood too: a target that is silently ignored sends input to the top window.
+/// The fields may also come inside a "window" object, as in batch steps (see lasting_names).
 #[derive(Debug, Clone, Default, Deserialize, Serialize, schemars::JsonSchema)]
-#[serde(from = "MatchInput")]
-#[schemars(!from)]
+#[serde(try_from = "MatchInput")]
+#[schemars(!try_from)]
 pub struct WindowMatch {
     /// Window handle from workspace_list_windows.
     pub window_id: Option<i64>,
@@ -326,17 +327,23 @@ pub struct WindowMatch {
     pub app: Option<String>,
 }
 
-#[derive(Default, Deserialize)]
-struct NestedMatch {
-    #[serde(alias = "id")]
-    window_id: Option<i64>,
-    #[serde(alias = "title")]
-    title_contains: Option<String>,
-    #[serde(alias = "class", alias = "class_name")]
-    class_contains: Option<String>,
-    pid: Option<u32>,
-    #[serde(alias = "app_id")]
-    app: Option<String>,
+/// Give the fields of a "window" object their own names ("title" is title_contains, "class_name"
+/// is class_contains, "id" is window_id) and refuse any other: a target that is silently
+/// ignored sends input to whatever window is on top.
+pub fn plain_window(window: &mut Value) -> Result<()> {
+    let o = window.as_object_mut().ok_or_else(|| anyhow!("window must be an object such as {{\"title_contains\": \"...\"}}"))?;
+    for (other, own) in [("id", "window_id"), ("title", "title_contains"), ("class", "class_contains"), ("class_name", "class_contains")] {
+        if let Some(v) = o.remove(other) {
+            if o.get(own).map(|x| x.is_null()).unwrap_or(true) {
+                o.insert(own.into(), v);
+            }
+        }
+    }
+    const KNOWN: [&str; 6] = ["window_id", "title_contains", "class_contains", "pid", "app", "app_id"];
+    if let Some(k) = o.keys().find(|k| !KNOWN.contains(&k.as_str())) {
+        bail!("window has no field {k:?}; it takes {}", KNOWN.join(", "));
+    }
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -347,19 +354,27 @@ struct MatchInput {
     pid: Option<u32>,
     #[serde(alias = "app_id")]
     app: Option<String>,
-    window: Option<NestedMatch>,
+    window: Option<Value>,
 }
 
-impl From<MatchInput> for WindowMatch {
-    fn from(m: MatchInput) -> Self {
-        let n = m.window.unwrap_or_default();
-        WindowMatch {
+impl TryFrom<MatchInput> for WindowMatch {
+    type Error = anyhow::Error;
+
+    fn try_from(m: MatchInput) -> Result<Self> {
+        let n = match m.window.filter(|w| !w.is_null()) {
+            Some(mut w) => {
+                plain_window(&mut w)?;
+                serde_json::from_value(w).map_err(|e| anyhow!("window: {e}"))?
+            }
+            None => WindowMatch::default(),
+        };
+        Ok(WindowMatch {
             window_id: m.window_id.or(n.window_id),
             title_contains: m.title_contains.or(n.title_contains),
             class_contains: m.class_contains.or(n.class_contains),
             pid: m.pid.or(n.pid),
             app: m.app.or(n.app),
-        }
+        })
     }
 }
 
@@ -469,7 +484,7 @@ fn composite_with(id: &str, only: Option<&WindowMatch>, fill: Option<&crate::loo
                 }
                 match fill {
                     Some(f) if f.window_id == w.window_id => image::imageops::replace(&mut canvas, &f.image, (f.x - ox) as i64, (f.y - oy) as i64),
-                    _ if crate::look::is_revit(w) && crate::look::canvas_of(h).is_some() => {
+                    _ if crate::look::is_revit(w) && !crate::look::canvases(h).is_empty() => {
                         notes.push("Revit's drawing area is always blank in this picture; that says nothing about the drawing. See it with workspace_look, or a {\"action\":\"look\"} step at the end of a batch".into());
                     }
                     _ => {}
@@ -497,8 +512,9 @@ pub fn save_shot(id: &str, canvas: image::RgbaImage, (ox, oy): (i32, i32), scale
     let mut scale = scale;
     if let Some(mw) = max_width {
         if img.width() > mw && mw >= 200 {
-            scale *= mw as f64 / img.width() as f64;
-            let nh = (img.height() as f64 * scale).round() as u32;
+            let shrink = mw as f64 / img.width() as f64;
+            let nh = (img.height() as f64 * shrink).round() as u32;
+            scale *= shrink;
             img = img.resize_exact(mw, nh.max(1), image::imageops::FilterType::Triangle);
         }
     }
@@ -824,6 +840,7 @@ mod tests {
         let nested: Params = serde_json::from_value(json!({"window": {"title": "Options", "class_name": "#32770"}})).unwrap();
         assert_eq!(nested.window.title_contains.as_deref(), Some("Options"));
         assert_eq!(nested.window.class_contains.as_deref(), Some("#32770"));
+        assert!(serde_json::from_value::<Params>(json!({"window": {"titel": "Options"}})).is_err());
         let none: Params = serde_json::from_value(json!({})).unwrap();
         assert!(none.window.is_empty());
     }

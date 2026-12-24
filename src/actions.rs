@@ -405,7 +405,7 @@ pub fn run(id: &str, step: &Value, ctx: &mut Ctx, perms: &Permissions) -> Result
             let (_m, _d, w) = target(id, step, ctx)?;
             let text = s(step, "text").ok_or_else(|| anyhow!("set_text needs \"text\""))?;
             let t = win::focus_of(keyboard_target(&_m, &w, ctx)?);
-            if !win::set_text(t, text) {
+            if !win::enter_text(t, text) {
                 bail!("the focused control ({}) did not take WM_SETTEXT; use ui_set_value or type", win::class(t));
             }
             json!({"set_text": true, "now": win::get_text(t)})
@@ -414,6 +414,19 @@ pub fn run(id: &str, step: &Value, ctx: &mut Ctx, perms: &Permissions) -> Result
             let ms = i(step, "ms").unwrap_or(500).clamp(0, 60_000) as u64;
             std::thread::sleep(Duration::from_millis(ms));
             json!({"waited_ms": ms})
+        }
+        "wait_ready" => {
+            let (_m, _d, w) = target(id, step, ctx)?;
+            let quiet = i(step, "quiet_ms").unwrap_or(400).clamp(100, 10_000) as u64;
+            let timeout = i(step, "timeout_ms").unwrap_or(30_000).clamp(0, 600_000) as u64;
+            let ms = win::wait_ready(win::hwnd(w.window_id), quiet, timeout)?;
+            ctx.last_window = Some(w.window_id);
+            json!({"ready_after_ms": ms, "window": w.title})
+        }
+        "command" => {
+            let (_m, _d, w) = target(id, step, ctx)?;
+            let what = s(step, "name").or_else(|| s(step, "id")).ok_or_else(|| anyhow!("command needs \"name\", for example \"Project Information\" or \"ID_EXPORT_PDF\""))?;
+            run_command(id, &w, what, ctx, perms)?
         }
         "wait_window" => {
             let w = ws::wait_window(id, &window_match(step), i(step, "timeout_ms").unwrap_or(10_000) as u64)?;
@@ -535,8 +548,21 @@ pub fn run(id: &str, step: &Value, ctx: &mut Ctx, perms: &Permissions) -> Result
             let (m, _d, w) = target(id, step, ctx)?;
             let depth = i(step, "max_depth").unwrap_or(30) as usize;
             ctx.last_window = Some(w.window_id);
+            // Finding a ribbon button by its id takes a minute or two in a large project. The
+            // same command by the user's own shortcut takes none.
+            if let ("ui_invoke", Some(cmd), true) = (action.as_str(), s(step, "automation_id").filter(|a| a.starts_with("ID_")), crate::look::is_revit(&w)) {
+                if crate::look::command(&w.title, cmd).is_ok_and(|c| c.id == cmd) {
+                    return run_command(id, &w, cmd, ctx, perms);
+                }
+            }
             match action.as_str() {
-                "ui_invoke" => uia::invoke(&m.desktop, w.window_id, selector(step), depth)?,
+                "ui_invoke" => uia::invoke(&m.desktop, w.window_id, selector(step), depth).map_err(|e| match s(step, "automation_id").filter(|a| a.starts_with("ID_") && crate::look::is_revit(&w)) {
+                    Some(cmd) => match crate::look::command(&w.title, cmd) {
+                        Err(hint) => anyhow!("{e}. {hint}"),
+                        Ok(_) => e,
+                    },
+                    None => e,
+                })?,
                 "ui_set_value" => uia::set_value(&m.desktop, w.window_id, selector(step), s(step, "value").unwrap_or("").to_string(), depth)?,
                 "ui_read" => uia::read(&m.desktop, w.window_id, selector(step), depth)?,
                 "ui_focus" => uia::focus(&m.desktop, w.window_id, selector(step), depth)?,
@@ -583,6 +609,22 @@ pub fn run(id: &str, step: &Value, ctx: &mut Ctx, perms: &Permissions) -> Result
         other => bail!("unknown action {other:?}"),
     };
     Ok(out)
+}
+
+/// Start a command of Revit by the shortcut the user's own keyboard settings give it.
+fn run_command(id: &str, w: &win::WinInfo, what: &str, ctx: &mut Ctx, perms: &Permissions) -> Result<Value> {
+    if !crate::look::is_revit(w) {
+        bail!("command works on Revit's main window, and this is {:?}", w.title);
+    }
+    if !win::enabled(win::hwnd(w.window_id)) {
+        bail!("a dialog is open in Revit; answer it first");
+    }
+    let c = crate::look::command(&w.title, what)?;
+    let keys = c.keys.clone().ok_or_else(|| anyhow!("no keyboard shortcut is set for {}", c.name))?;
+    let mut d = run(id, &json!({"action": "keys", "keys": keys, "window_id": w.window_id}), ctx, perms)?;
+    d["command"] = json!(c.name);
+    d["command_id"] = json!(c.id);
+    Ok(d)
 }
 
 /// Environment overrides from a step: [{"name","value"}] or {"NAME": "value"}.

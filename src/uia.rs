@@ -543,11 +543,11 @@ pub fn invoke(desktop: &str, hwnd: i64, sel: Selector, max_depth: usize) -> Resu
 pub fn set_value(desktop: &str, hwnd: i64, sel: Selector, value: String, max_depth: usize) -> Result<Value> {
     on_desktop(desktop, move |auto| {
         let (e, n) = pick(auto, hwnd, &sel, max_depth)?;
-        // Classic Win32 edit boxes: WM_SETTEXT is instant; UIA SetValue waits on the dialog.
+        // Classic Win32 edit boxes: window messages are instant; UIA SetValue waits on the dialog.
         if n.class_name.to_ascii_lowercase().contains("edit") {
             if let Ok(h) = e.get_native_window_handle() {
                 let raw: isize = h.into();
-                if raw != 0 && win::set_text(raw as _, &value) {
+                if raw != 0 && win::enter_text(raw as _, &value) {
                     return Ok(json!({"done": "settext", "element": n, "value_now": win::get_text(raw as _)}));
                 }
             }
@@ -559,7 +559,7 @@ pub fn set_value(desktop: &str, hwnd: i64, sel: Selector, value: String, max_dep
         }
         if let Ok(h) = e.get_native_window_handle() {
             let raw: isize = h.into();
-            if raw != 0 && win::set_text(raw as _, &value) {
+            if raw != 0 && win::enter_text(raw as _, &value) {
                 return Ok(json!({"done": "settext", "element": n}));
             }
         }

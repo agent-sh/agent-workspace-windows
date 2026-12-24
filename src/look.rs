@@ -153,6 +153,82 @@ fn shortcuts_file(title: &str) -> Option<PathBuf> {
     Some(base.join(product_of(title)?).join("KeyboardShortcuts.xml"))
 }
 
+/// A command of Revit with the keys that start it, from the user's own keyboard settings.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Command {
+    pub id: String,
+    pub name: String,
+    pub keys: Option<String>,
+}
+
+fn plain(xml: &str) -> String {
+    let s = xml.replace("&#xA;", " ").replace("&#xD;", " ").replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&apos;", "'").replace("&amp;", "&");
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn commands_in(xml: &str) -> Vec<Command> {
+    xml.split("<ShortcutItem ")
+        .skip(1)
+        .filter_map(|item| {
+            let item = item.split("/>").next()?;
+            let get = |k: &str| item.split(&format!("{k}=\"")).nth(1).and_then(|v| v.split('"').next()).map(plain);
+            let id = get("CommandId")?;
+            Some(Command { name: get("CommandName").unwrap_or_default(), keys: shortcut_in(&format!("<ShortcutItem {item}/>"), &id), id })
+        })
+        .collect()
+}
+
+/// The one command meant by an id ("ID_EXPORT_PDF"), a name ("Project Information") or words
+/// that are all in its name or id ("export pdf").
+fn command_in(xml: &str, what: &str) -> Result<Command> {
+    let all = commands_in(xml);
+    let words = |s: &str| -> Vec<String> { s.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(String::from).collect() };
+    let want = words(what);
+    if want.is_empty() {
+        bail!("command needs a name or an id");
+    }
+    // One command can carry several names: "3D View; Default 3D View", "Schedules:Sheet List".
+    let named = |c: &Command| c.name.split(';').any(|n| words(n) == want || n.rsplit(':').next().is_some_and(|last| words(last) == want));
+    let has_words = |c: &Command| {
+        let have = words(&format!("{} {}", c.name, c.id));
+        want.iter().all(|w| have.contains(w))
+    };
+    let mut fits: Vec<&Command> = all.iter().filter(|c| c.id.eq_ignore_ascii_case(what.trim())).collect();
+    let by_id = what.trim().starts_with("ID_");
+    if fits.is_empty() && !by_id {
+        fits = all.iter().filter(|c| named(c)).collect();
+    }
+    if fits.is_empty() && !by_id {
+        fits = all.iter().filter(|c| has_words(c)).collect();
+    }
+    let with_keys: Vec<&Command> = fits.iter().copied().filter(|c| c.keys.is_some()).collect();
+    match (with_keys.as_slice(), fits.as_slice()) {
+        ([c], _) => Ok((*c).clone()),
+        ([c, rest @ ..], _) if rest.iter().all(|r| r.keys == c.keys) => Ok((*c).clone()),
+        ([_, ..], _) => bail!("{what:?} fits several commands: {}. Give the id", listed(&with_keys)),
+        ([], []) => {
+            let near: Vec<&Command> = all.iter().filter(|c| c.keys.is_some() && words(&format!("{} {}", c.name, c.id)).iter().any(|w| w.len() > 3 && want.contains(w))).collect();
+            if near.is_empty() {
+                bail!("Revit has no command named {what:?}")
+            }
+            bail!("Revit has no command named {what:?}. Close to it: {}", listed(&near))
+        }
+        ([], some) => bail!("no keyboard shortcut is set for {}. Press its button by position, or set one in View > User Interface > Keyboard Shortcuts", listed(some)),
+    }
+}
+
+fn listed(c: &[&Command]) -> String {
+    let more = if c.len() > 12 { format!(", and {} more", c.len() - 12) } else { String::new() };
+    c.iter().take(12).map(|c| format!("{} ({}{})", c.name, c.id, c.keys.as_ref().map(|k| format!(", {k}")).unwrap_or_default())).collect::<Vec<_>>().join(", ") + &more
+}
+
+/// The command of the Revit with this window title.
+pub fn command(title: &str, what: &str) -> Result<Command> {
+    let f = shortcuts_file(title).ok_or_else(|| anyhow!("cannot tell the Revit version from the window title {title:?}"))?;
+    let xml = std::fs::read_to_string(&f).map_err(|e| anyhow!("Revit's keyboard settings are not readable ({}): {e}", f.display()))?;
+    command_in(&xml, what)
+}
+
 fn export_shortcut(title: &str) -> Result<String> {
     let f = shortcuts_file(title).ok_or_else(|| anyhow!("cannot tell the Revit version from the window title {title:?}"))?;
     std::fs::read_to_string(&f)
@@ -343,5 +419,28 @@ mod tests {
         assert_eq!(shortcut_in(xml, EXPORT_COMMAND).as_deref(), Some("JI"));
         assert_eq!(shortcut_in(xml, "ID_EXPORT_PDF"), None);
         assert_eq!(shortcut_in(xml, "ID_EXPORT"), None);
+    }
+
+    #[test]
+    fn a_command_is_found_by_id_name_or_words_and_never_guessed() {
+        let xml = r#"<Shortcuts>
+  <ShortcutItem CommandName="PDF" CommandId="ID_EXPORT_PDF" Shortcuts="JP" Paths="Application Menu&gt; Export" />
+  <ShortcutItem CommandName="Link &#xA;PDF" CommandId="ID_LINK_PDF" Shortcuts="JJ" Paths="x" />
+  <ShortcutItem CommandName="Wall; Wall:Wall: Architectural" CommandId="ID_OBJECTS_WALL" Shortcuts="WA" Paths="x" />
+  <ShortcutItem CommandName="Schedules:Sheet List" CommandId="ID_VIEW_NEW_DRAWING_LIST" Shortcuts="NL" Paths="x" />
+  <ShortcutItem CommandName="Split Face" CommandId="ID_SPLIT_FACE" Shortcuts="SF" Paths="x" />
+  <ShortcutItem CommandName="Split Face" CommandId="ID_SPLIT_FACE_IN_NEW_FAMILIES" Shortcuts="SF" Paths="x" />
+  <ShortcutItem CommandName="Unload" CommandId="ID_UNLOAD_A" Shortcuts="U1" Paths="x" />
+  <ShortcutItem CommandName="Unload" CommandId="ID_UNLOAD_B" Shortcuts="U2" Paths="x" />
+  <ShortcutItem CommandName="Filter" CommandId="ID_BTN_FILTER_SELECTION" Paths="x" />
+</Shortcuts>"#;
+        let keys = |w: &str| command_in(xml, w).map(|c| c.keys.unwrap());
+        for (what, want) in [("ID_EXPORT_PDF", "JP"), ("export pdf", "JP"), ("Link PDF", "JJ"), ("pdf", "JP"), ("wall", "WA"), ("Sheet List", "NL"), ("split face", "SF")] {
+            assert_eq!(keys(what).unwrap(), want, "{what}");
+        }
+        for (what, says) in [("unload", "several"), ("filter", "no keyboard shortcut"), ("import wall", "Close to it: Wall"), ("ID_EXPORT", "no command"), (" ", "needs")] {
+            let e = keys(what).unwrap_err().to_string();
+            assert!(e.contains(says), "{what}: {e}");
+        }
     }
 }

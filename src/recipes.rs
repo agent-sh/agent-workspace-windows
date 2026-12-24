@@ -40,12 +40,23 @@ pub fn batch(id: &str, steps: &[Value], stop_on_error: bool, screenshot_at_end: 
             results.push(json!({"index": n, "ok": false, "error": format!("stopped before this step: the user set live control to {mode}")}));
             break;
         }
+        if let Some(open) = step.get("unless_window").filter(|w| w.is_object()) {
+            let (m, d) = ws::open(id)?;
+            if let Some(w) = ws::find_windows(&m, &d, &actions::window_match(&json!({"window": open}))).first() {
+                // The next step without a window means this one, as after any step on it.
+                ctx.last_window = Some(w.window_id);
+                results.push(json!({"index": n, "ok": true, "skipped": format!("{:?} is open", w.title)}));
+                continue;
+            }
+        }
+        let optional = step.get("optional").and_then(Value::as_bool).unwrap_or(false);
         let ts = Instant::now();
         ctx.looked = false;
         let r = actions::run_logged(id, step, &mut ctx, perms);
         let ms = ts.elapsed().as_millis() as u64;
         match r {
             Ok(d) => results.push(json!({"index": n, "ok": true, "ms": ms, "detail": d})),
+            Err(e) if optional => results.push(json!({"index": n, "ok": false, "optional": true, "ms": ms, "error": e.to_string()})),
             Err(e) => {
                 all_ok = false;
                 results.push(json!({"index": n, "ok": false, "ms": ms, "error": e.to_string(), "step": step}));

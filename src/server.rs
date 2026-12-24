@@ -294,6 +294,8 @@ pub struct BatchParams {
     /// direction (up/down/left/right) with amount; key takes a chord such as "ctrl+s".
     /// Steps that target a window accept "window": {"title_contains": "..."} or "window_id"; without one they use the
     /// window of the previous step, else the top window.
+    /// Any step may carry "optional": true (its failure does not stop the batch) and "unless_window": {"title_contains": "..."}
+    /// (skipped when that window is open): together they repeat a key an app may have missed, without pressing it twice.
     pub steps: Vec<Value>,
     /// What these steps do, in a few words the user would use ("tag all doors on this sheet"). A batch
     /// that works is then kept by itself as a draft recipe under this name. Always give it.

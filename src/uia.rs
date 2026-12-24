@@ -394,7 +394,9 @@ fn pick(auto: &UIAutomation, hwnd: i64, sel: &Selector, max_depth: usize) -> Res
 }
 
 fn keep_place(key: String, n: &Node) {
-    if n.width <= 0 || n.height <= 0 {
+    // Entries move when their list scrolls, and another one that fits the words may stand there.
+    let moves = matches!(n.control_type.as_str(), "ListItem" | "TreeItem" | "DataItem");
+    if moves || n.width <= 0 || n.height <= 0 {
         return;
     }
     if let Ok(mut g) = PLACES.lock() {

@@ -5,6 +5,7 @@ use anyhow::{anyhow, bail, Result};
 use serde::Serialize;
 use std::ffi::c_void;
 use std::ptr::{null, null_mut};
+use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS};
@@ -446,6 +447,56 @@ unsafe fn ask(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<usize> {
     (SendMessageTimeoutW(h, msg, wp, lp, SMTO_ABORTIFHUNG, 5_000, &mut out) != 0).then_some(out)
 }
 
+/// Processor time a process has used, in milliseconds.
+fn cpu_ms(pid: u32) -> Option<u64> {
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if h.is_null() {
+            return None;
+        }
+        let mut t: [FILETIME; 4] = std::mem::zeroed();
+        let [made, exit, kernel, user] = &mut t;
+        let ok = GetProcessTimes(h, made, exit, kernel, user) != 0;
+        CloseHandle(h);
+        let ms = |f: &FILETIME| ((u64::from(f.dwHighDateTime) << 32) | u64::from(f.dwLowDateTime)) / 10_000;
+        ok.then(|| ms(kernel) + ms(user))
+    }
+}
+
+/// Wait until a program has finished what it was told: its window answers at once and its
+/// process has been quiet for quiet_ms. Returns how long that took.
+pub fn wait_ready(h: HWND, quiet_ms: u64, timeout_ms: u64) -> Result<u64> {
+    const TICK: u64 = 100;
+    let (pid, _) = window_pid(h);
+    let t0 = Instant::now();
+    let mut quiet = Instant::now();
+    let mut seen = (Instant::now(), cpu_ms(pid));
+    loop {
+        std::thread::sleep(Duration::from_millis(TICK));
+        if !is_window(h) {
+            bail!("the window closed while waiting for it");
+        }
+        let asked = Instant::now();
+        let mut out: usize = 0;
+        let answers = unsafe { SendMessageTimeoutW(h, WM_NULL, 0, 0, SMTO_ABORTIFHUNG, 1_000, &mut out) != 0 } && asked.elapsed() < Duration::from_millis(TICK);
+        let now = (Instant::now(), cpu_ms(pid));
+        // Under a third of one core is a program at rest; Revit never goes to nothing.
+        let idle = match (seen.1, now.1) {
+            (Some(a), Some(b)) => u128::from(b.saturating_sub(a)) * 3 < now.0.duration_since(seen.0).as_millis(),
+            _ => true,
+        };
+        seen = now;
+        if !(answers && idle) {
+            quiet = Instant::now();
+        } else if quiet.elapsed() >= Duration::from_millis(quiet_ms) {
+            return Ok(t0.elapsed().as_millis() as u64);
+        }
+        if t0.elapsed() > Duration::from_millis(timeout_ms) {
+            bail!("still working after {timeout_ms} ms");
+        }
+    }
+}
+
 pub fn checked(h: HWND) -> bool {
     unsafe { ask(h, 0x00F0, 0, 0) == Some(1) } // BM_GETCHECK
 }
@@ -885,6 +936,23 @@ pub fn post_key(window: HWND, key: u16, mods: &[u16], repeat: u32) -> Result<HWN
 pub fn set_text(h: HWND, text: &str) -> bool {
     let w = wide(text);
     unsafe { ask(h, WM_SETTEXT, 0, w.as_ptr() as LPARAM).unwrap_or(0) != 0 }
+}
+
+/// Put text in an edit box the way a user does: select all, replace. WM_SETTEXT alone shows the
+/// text, but a dialog that listens for edits keeps the old value; Revit's Save As then saved
+/// under the name before.
+pub fn enter_text(h: HWND, text: &str) -> bool {
+    if class(h).to_ascii_lowercase().contains("edit") {
+        let w = wide(text);
+        unsafe {
+            ask(h, 0x00B1, 0, -1); // EM_SETSEL
+            ask(h, 0x00C2, 1, w.as_ptr() as LPARAM); // EM_REPLACESEL
+        }
+        if get_text(h) == text {
+            return true;
+        }
+    }
+    set_text(h, text)
 }
 
 pub fn get_text(h: HWND) -> String {

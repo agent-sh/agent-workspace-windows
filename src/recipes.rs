@@ -251,7 +251,7 @@ pub fn draft(id: &str, goal: &str, since: u64) -> Result<Kept> {
         return Ok(Kept::InBook(name));
     }
     let (mut steps, text_params) = steps_from_events(id, since)?;
-    let work = steps.iter().filter(|s| !matches!(s["action"].as_str().unwrap_or(""), "wait" | "wait_window" | "look" | "screenshot")).count();
+    let work = steps.iter().filter(|s| !matches!(s["action"].as_str().unwrap_or(""), "wait" | "wait_ready" | "wait_window" | "look" | "screenshot")).count();
     if work < 2 || steps.len() > 80 || steps.iter().any(may_hold_secrets) || check_lasting_targets(&steps).is_err() {
         return Ok(Kept::Nothing);
     }

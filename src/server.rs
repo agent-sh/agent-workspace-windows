@@ -286,12 +286,16 @@ pub struct BatchParams {
     /// {"action":"type","text":"..."}, {"action":"wait_window","title_contains":"Visibility","timeout_ms":5000},
     /// {"action":"ui_invoke","name":"OK","control_type":"Button"}, {"action":"ui_set_value","automation_id":"...","value":"..."},
     /// {"action":"wait","ms":300}, {"action":"screenshot"}. Actions: click, double_click, right_click, move, drag, scroll,
-    /// key, keys, type, set_text, wait, wait_window, wait_window_gone, focus_window, move_window, maximize_window,
+    /// key, keys, type, set_text, command, wait_ready, wait, wait_window, wait_window_gone, focus_window, move_window, maximize_window,
     /// close_window, launch, ui_invoke, ui_set_value, ui_read, ui_focus, ui_find, ui_wait, screenshot, paste, set_clipboard,
     /// raise_window, minimize_window, show_window, resize_window, run_app, run_in_terminal, terminal_input, terminal_read,
     /// browser_open, browser_navigate, browser_click, browser_type, browser_snapshot, browser_search_results,
     /// browser_screenshot, look (Revit's drawing, optional x, y, width, height to enlarge a part; best as the last step). Pointer steps with a window use window-relative coordinates; scroll takes clicks or
     /// direction (up/down/left/right) with amount; key takes a chord such as "ctrl+s".
+    /// {"action":"command","name":"Project Information"} starts any Revit command by its name or id, with the shortcut set
+    /// on this computer: use it instead of remembered keys or ribbon buttons. {"action":"wait_ready"} waits until the
+    /// program has finished working (window answers, processor quiet) and returns at once then: use it instead of a fixed
+    /// "wait" (timeout_ms, default 30000; quiet_ms, default 400).
     /// Steps that target a window accept "window": {"title_contains": "..."} or "window_id"; without one they use the
     /// window of the previous step, else the top window.
     /// Any step may carry "optional": true (its failure does not stop the batch) and "unless_window": {"title_contains": "..."}

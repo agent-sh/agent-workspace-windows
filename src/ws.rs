@@ -444,12 +444,9 @@ pub struct Shot {
 }
 
 /// Composite every visible window bottom-up, the way a screen would show them.
-pub fn composite(id: &str, only: Option<&WindowMatch>) -> Result<(image::RgbaImage, (i32, i32), Vec<String>)> {
-    composite_with(id, only, None)
-}
-
-/// composite, with a picture painted over one window's drawing area; windows above it stay above.
-fn composite_with(id: &str, only: Option<&WindowMatch>, fill: Option<&crate::look::Fill>) -> Result<(image::RgbaImage, (i32, i32), Vec<String>)> {
+/// The windows of a workspace (or one of them) in one picture, with another picture painted over
+/// one window's drawing area; windows above it stay above.
+pub fn composite_with(id: &str, only: Option<&WindowMatch>, fill: Option<&crate::look::Fill>) -> Result<(image::RgbaImage, (i32, i32), Vec<String>)> {
     let (m, d) = open(id)?;
     let mut notes = vec![];
     let (ox, oy, cw, ch, wins) = match only {

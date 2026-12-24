@@ -22,6 +22,57 @@ pub struct Fill {
     pub image: image::RgbaImage,
 }
 
+/// The last picture of the drawing, for the viewer: where it belongs and which view it shows.
+#[derive(serde::Serialize, serde::Deserialize, PartialEq, Clone, Debug)]
+struct Kept {
+    window_id: i64,
+    title: String,
+    area: (i32, i32, i32, i32),
+}
+
+const KEPT_WIDTH: u32 = 1600;
+
+/// Keep a small copy of the picture next to the workspace. The viewer cannot ask Revit for one
+/// itself, because the export would run into the agent's own work.
+fn keep(id: &str, w: &WinInfo, area: (i32, i32, i32, i32), img: &image::RgbaImage) {
+    let k = (KEPT_WIDTH as f64 / img.width() as f64).min(1.0);
+    let small = image::imageops::resize(img, ((img.width() as f64 * k) as u32).max(1), ((img.height() as f64 * k) as u32).max(1), image::imageops::FilterType::Triangle);
+    let dir = ws::dir(id);
+    let tmp = dir.join("drawing.tmp.png");
+    if small.save(&tmp).is_ok() && std::fs::rename(&tmp, dir.join("drawing.png")).is_ok() {
+        let kept = Kept { window_id: w.window_id, title: w.title.clone(), area };
+        let _ = std::fs::write(dir.join("drawing.json"), serde_json::to_string(&kept).unwrap_or_default());
+    }
+}
+
+/// The kept picture, read again only when a newer one is there.
+#[derive(Default)]
+pub struct Drawing {
+    read: Option<std::time::SystemTime>,
+    kept: Option<(Kept, Fill)>,
+}
+
+impl Drawing {
+    /// The picture for this Revit window, unless it now shows another view or another size.
+    pub fn fill(&mut self, id: &str, w: &WinInfo) -> Option<&Fill> {
+        let dir = ws::dir(id);
+        let at = std::fs::metadata(dir.join("drawing.json")).and_then(|m| m.modified()).ok()?;
+        if self.read != Some(at) {
+            self.read = Some(at);
+            self.kept = (|| {
+                let kept: Kept = serde_json::from_str(&std::fs::read_to_string(dir.join("drawing.json")).ok()?).ok()?;
+                let (x, y, cw, ch) = kept.area;
+                let img = image::open(dir.join("drawing.png")).ok()?.to_rgba8();
+                let image = image::imageops::resize(&img, cw.max(1) as u32, ch.max(1) as u32, image::imageops::FilterType::Triangle);
+                Some((kept.clone(), Fill { window_id: kept.window_id, x, y, image }))
+            })();
+        }
+        let (kept, fill) = self.kept.as_ref()?;
+        let same_view = kept.window_id == w.window_id && kept.title == w.title;
+        (same_view && canvases(win::hwnd(w.window_id)).iter().any(|h| win::client_rect(*h) == kept.area)).then_some(fill)
+    }
+}
+
 /// Part of the drawing area to enlarge, in workspace pixels.
 #[derive(Clone, Copy, Debug)]
 pub struct Region {
@@ -233,6 +284,7 @@ pub fn look(id: &str, wm: &ws::WindowMatch, region: Option<Region>, max_width: O
         if !same_shape(img.dimensions(), (cw, ch)) {
             bail!(TILED);
         }
+        keep(id, &w, (cx, cy, cw, ch), &img);
         let k = img.width() as f64 / cw as f64;
         let px = |v: i32| (v as f64 * k).round() as u32;
         let (ix, iy) = (px(x0 - cx).min(img.width() - 1), px(y0 - cy).min(img.height() - 1));
@@ -253,6 +305,7 @@ pub fn look(id: &str, wm: &ws::WindowMatch, region: Option<Region>, max_width: O
     if (img.width() as i32, img.height() as i32) != (cw, ch) && (img.width() as i32 - cw).abs() + (img.height() as i32 - ch).abs() > 4 {
         img = image::imageops::resize(&img, cw as u32, ch as u32, image::imageops::FilterType::Triangle);
     }
+    keep(id, &w, (cx, cy, cw, ch), &img);
     let fill = Fill { window_id: w.window_id, x: cx, y: cy, image: img };
     let shot = ws::screenshot_with(id, None, max_width, output_path, Some(&fill))?;
     let mut detail = json!({"view": view, "drawing_area": {"x": cx, "y": cy, "width": cw, "height": ch}, "ms": t0.elapsed().as_millis() as u64});

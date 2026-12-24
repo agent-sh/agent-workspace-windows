@@ -630,17 +630,37 @@ fn make_lparam(x: i32, y: i32) -> LPARAM {
 }
 
 /// Deepest visible, enabled child window under a screen point, starting from a top-level window.
+/// A group box lies over the fields it frames and lets the mouse through; pressed itself, it tells
+/// the dialog about a button nobody has, which has crashed Revit.
 pub fn deepest_child_at(top: HWND, sx: i32, sy: i32) -> HWND {
     let mut cur = top;
     loop {
-        let mut p = POINT { x: sx, y: sy };
-        unsafe { ScreenToClient(cur, &mut p) };
-        let next = unsafe { ChildWindowFromPointEx(cur, p, CWP_SKIPINVISIBLE | CWP_SKIPDISABLED | CWP_SKIPTRANSPARENT) };
-        if next.is_null() || next == cur {
+        let mut next = unsafe { GetWindow(cur, GW_CHILD) };
+        while !next.is_null() && !takes_mouse(next, sx, sy) {
+            next = unsafe { GetWindow(next, GW_HWNDNEXT) };
+        }
+        if next.is_null() {
             return cur;
         }
         cur = next;
     }
+}
+
+fn takes_mouse(h: HWND, sx: i32, sy: i32) -> bool {
+    let r = rect(h);
+    if sx < r.left || sx >= r.right || sy < r.top || sy >= r.bottom {
+        return false;
+    }
+    let style = unsafe { GetWindowLongW(h, GWL_STYLE) } as u32;
+    let see_through = unsafe { GetWindowLongW(h, GWL_EXSTYLE) } as u32 & WS_EX_TRANSPARENT != 0;
+    style & WS_VISIBLE != 0 && style & WS_DISABLED == 0 && !see_through && !is_group_box(&class(h), style)
+}
+
+fn is_group_box(class: &str, style: u32) -> bool {
+    const TYPE: u32 = 0x0F; // BS_TYPEMASK
+    const GROUPBOX: u32 = 0x07; // BS_GROUPBOX
+    let c = class.to_ascii_lowercase();
+    (c == "button" || (c.starts_with("windowsforms") && c.contains(".button."))) && style & TYPE == GROUPBOX
 }
 
 /// The window that takes mouse input at a point: the page of an embedded browser (WebView2, as in
@@ -1428,5 +1448,17 @@ pub fn get_text_utf16(h: HWND) -> Vec<u16> {
         let got = SendMessageW(h, WM_GETTEXT, (n + 1) as WPARAM, buf.as_mut_ptr() as LPARAM) as usize;
         buf.truncate(got.min(n));
         buf
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_group_box_is_not_a_button() {
+        assert!(is_group_box("Button", 0x5000_0007));
+        assert!(!is_group_box("Button", 0x5000_0001));
+        assert!(!is_group_box("Edit", 0x5000_0007));
     }
 }

@@ -292,10 +292,10 @@ pub struct BatchParams {
     /// browser_open, browser_navigate, browser_click, browser_type, browser_snapshot, browser_search_results,
     /// browser_screenshot, look (Revit's drawing, optional x, y, width, height to enlarge a part; best as the last step). Pointer steps with a window use window-relative coordinates; scroll takes clicks or
     /// direction (up/down/left/right) with amount; key takes a chord such as "ctrl+s".
-    /// {"action":"command","name":"Project Information"} starts any Revit command by its name or id, with the shortcut set
-    /// on this computer: use it instead of remembered keys or ribbon buttons. {"action":"wait_ready"} waits until the
-    /// program has finished working (window answers, processor quiet) and returns at once then: use it instead of a fixed
-    /// "wait" (timeout_ms, default 30000; quiet_ms, default 400).
+    /// {"action":"command","name":"Project Information"} (or "id":"ID_EXPORT_PDF") starts a Revit command that has a
+    /// shortcut on this computer, from a drawing view: use it instead of remembered keys or ribbon buttons. {"action":"wait_ready"}
+    /// waits until the program's window answers and its process is quiet, and returns at once then (dialog_open says that a
+    /// dialog waits for an answer): use it instead of a fixed "wait" (timeout_ms, default 30000; quiet_ms, default 400).
     /// Steps that target a window accept "window": {"title_contains": "..."} or "window_id"; without one they use the
     /// window of the previous step, else the top window.
     /// Any step may carry "optional": true (its failure does not stop the batch) and "unless_window": {"title_contains": "..."}

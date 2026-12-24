@@ -144,8 +144,7 @@ pub fn shortcut_in(xml: &str, command: &str) -> Option<String> {
     let needle = format!("CommandId=\"{command}\"");
     let item = xml.split("<ShortcutItem ").find(|i| i.contains(&needle))?;
     let item = item.split("/>").next()?;
-    let v = item.split("Shortcuts=\"").nth(1)?.split('"').next()?;
-    v.split('#').map(str::trim).find(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric())).map(String::from)
+    letters_of(item.split("Shortcuts=\"").nth(1)?.split('"').next()?)
 }
 
 fn shortcuts_file(title: &str) -> Option<PathBuf> {
@@ -158,7 +157,31 @@ fn shortcuts_file(title: &str) -> Option<PathBuf> {
 pub struct Command {
     pub id: String,
     pub name: String,
+    /// Letters typed one after another ("VG"), or a chord or function key as "ctrl+b", "f9".
     pub keys: Option<String>,
+    /// Other commands with the same keys: Revit decides by the situation which one runs.
+    pub also: Vec<String>,
+}
+
+/// The keys to press out of a Shortcuts attribute ("PP#Ctrl+1#Fn9"): letters first, since they
+/// need no modifier.
+fn keys_of(shortcuts: &str) -> Option<String> {
+    letters_of(shortcuts).or_else(|| {
+        shortcuts.split('#').map(str::trim).find_map(|k| {
+            let key = function_key(k).map(|n| format!("f{n}")).unwrap_or_else(|| k.to_ascii_lowercase());
+            let last = key.rsplit('+').next().unwrap_or("");
+            (key.len() > 1 && key.split('+').all(|p| win::vk(p).is_some()) && !last.is_empty()).then_some(key)
+        })
+    })
+}
+
+fn letters_of(shortcuts: &str) -> Option<String> {
+    shortcuts.split('#').map(str::trim).find(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric()) && function_key(s).is_none()).map(String::from)
+}
+
+/// Revit writes F9 as "Fn9".
+fn function_key(k: &str) -> Option<u8> {
+    k.strip_prefix("Fn").and_then(|n| n.parse().ok())
 }
 
 fn plain(xml: &str) -> String {
@@ -173,14 +196,15 @@ fn commands_in(xml: &str) -> Vec<Command> {
             let item = item.split("/>").next()?;
             let get = |k: &str| item.split(&format!("{k}=\"")).nth(1).and_then(|v| v.split('"').next()).map(plain);
             let id = get("CommandId")?;
-            Some(Command { name: get("CommandName").unwrap_or_default(), keys: shortcut_in(&format!("<ShortcutItem {item}/>"), &id), id })
+            Some(Command { name: get("CommandName").unwrap_or_default(), keys: get("Shortcuts").and_then(|k| keys_of(&k)), also: vec![], id })
         })
         .collect()
 }
 
 /// The one command meant by an id ("ID_EXPORT_PDF"), a name ("Project Information") or words
-/// that are all in its name or id ("export pdf").
-fn command_in(xml: &str, what: &str) -> Result<Command> {
+/// that are all in its name or id ("export pdf"). With exact, or for anything written like an
+/// id, only the id counts. Several fits are refused, whether or not they have a shortcut.
+fn command_in(xml: &str, what: &str, exact: bool) -> Result<Command> {
     let all = commands_in(xml);
     let words = |s: &str| -> Vec<String> { s.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(String::from).collect() };
     let want = words(what);
@@ -194,39 +218,41 @@ fn command_in(xml: &str, what: &str) -> Result<Command> {
         want.iter().all(|w| have.contains(w))
     };
     let mut fits: Vec<&Command> = all.iter().filter(|c| c.id.eq_ignore_ascii_case(what.trim())).collect();
-    let by_id = what.trim().starts_with("ID_");
+    let by_id = exact || what.trim().to_ascii_uppercase().starts_with("ID_");
     if fits.is_empty() && !by_id {
         fits = all.iter().filter(|c| named(c)).collect();
     }
     if fits.is_empty() && !by_id {
         fits = all.iter().filter(|c| has_words(c)).collect();
     }
-    let with_keys: Vec<&Command> = fits.iter().copied().filter(|c| c.keys.is_some()).collect();
-    match (with_keys.as_slice(), fits.as_slice()) {
-        ([c], _) => Ok((*c).clone()),
-        ([c, rest @ ..], _) if rest.iter().all(|r| r.keys == c.keys) => Ok((*c).clone()),
-        ([_, ..], _) => bail!("{what:?} fits several commands: {}. Give the id", listed(&with_keys)),
-        ([], []) => {
-            let near: Vec<&Command> = all.iter().filter(|c| c.keys.is_some() && words(&format!("{} {}", c.name, c.id)).iter().any(|w| w.len() > 3 && want.contains(w))).collect();
-            if near.is_empty() {
-                bail!("Revit has no command named {what:?}")
-            }
-            bail!("Revit has no command named {what:?}. Close to it: {}", listed(&near))
+    let Some(first) = fits.first() else {
+        let near: Vec<&Command> = all.iter().filter(|c| c.keys.is_some() && words(&format!("{} {}", c.name, c.id)).iter().any(|w| w.len() > 3 && want.contains(w))).collect();
+        if near.is_empty() {
+            bail!("Revit has no command named {what:?}")
         }
-        ([], some) => bail!("no keyboard shortcut is set for {}. Press its button by position, or set one in View > User Interface > Keyboard Shortcuts", listed(some)),
+        bail!("Revit has no command named {what:?}. Close to it: {}", listed(&near))
+    };
+    if fits.iter().all(|c| c.keys.is_none()) {
+        bail!("no keyboard shortcut is set for {}. Press its button by position, or set one in View > User Interface > Keyboard Shortcuts", listed(&fits));
     }
+    if fits.iter().any(|c| c.keys != first.keys) {
+        bail!("{what:?} fits several commands: {}. Give the id", listed(&fits));
+    }
+    let mut c = (*first).clone();
+    c.also = all.iter().filter(|o| o.keys == c.keys && o.id != c.id && o.name != c.name).map(|o| format!("{} ({})", o.name, o.id)).collect();
+    Ok(c)
 }
 
 fn listed(c: &[&Command]) -> String {
     let more = if c.len() > 12 { format!(", and {} more", c.len() - 12) } else { String::new() };
-    c.iter().take(12).map(|c| format!("{} ({}{})", c.name, c.id, c.keys.as_ref().map(|k| format!(", {k}")).unwrap_or_default())).collect::<Vec<_>>().join(", ") + &more
+    c.iter().take(12).map(|c| format!("{} ({}, {})", c.name, c.id, c.keys.as_deref().unwrap_or("no shortcut"))).collect::<Vec<_>>().join(", ") + &more
 }
 
 /// The command of the Revit with this window title.
-pub fn command(title: &str, what: &str) -> Result<Command> {
+pub fn command(title: &str, what: &str, exact: bool) -> Result<Command> {
     let f = shortcuts_file(title).ok_or_else(|| anyhow!("cannot tell the Revit version from the window title {title:?}"))?;
     let xml = std::fs::read_to_string(&f).map_err(|e| anyhow!("Revit's keyboard settings are not readable ({}): {e}", f.display()))?;
-    command_in(&xml, what)
+    command_in(&xml, what, exact)
 }
 
 fn export_shortcut(title: &str) -> Result<String> {
@@ -433,14 +459,25 @@ mod tests {
   <ShortcutItem CommandName="Unload" CommandId="ID_UNLOAD_A" Shortcuts="U1" Paths="x" />
   <ShortcutItem CommandName="Unload" CommandId="ID_UNLOAD_B" Shortcuts="U2" Paths="x" />
   <ShortcutItem CommandName="Filter" CommandId="ID_BTN_FILTER_SELECTION" Paths="x" />
+  <ShortcutItem CommandName="Finish" CommandId="ID_FINISH_GROUP" Shortcuts="FG" Paths="x" />
+  <ShortcutItem CommandName="Finish" CommandId="ID_FINISH_SKETCH" Paths="x" />
+  <ShortcutItem CommandName="Delete" CommandId="ID_BUTTON_DELETE" Shortcuts="DE" Paths="x" />
+  <ShortcutItem CommandName="System Browser" CommandId="ID_NAVIGATOR" Shortcuts="Fn9" Paths="x" />
+  <ShortcutItem CommandName="Properties" CommandId="ID_PROPERTIES" Shortcuts="Ctrl+1#PP" Paths="x" />
+  <ShortcutItem CommandName="Bold" CommandId="ID_BOLD" Shortcuts="Ctrl+B" Paths="x" />
+  <ShortcutItem CommandName="Remove Coping" CommandId="ID_UNCOPING" Shortcuts="RC" Paths="x" />
+  <ShortcutItem CommandName="Repeat Last Command" CommandId="ID_REPEAT" Shortcuts="RC" Paths="x" />
 </Shortcuts>"#;
-        let keys = |w: &str| command_in(xml, w).map(|c| c.keys.unwrap());
-        for (what, want) in [("ID_EXPORT_PDF", "JP"), ("export pdf", "JP"), ("Link PDF", "JJ"), ("pdf", "JP"), ("wall", "WA"), ("Sheet List", "NL"), ("split face", "SF")] {
+        let keys = |w: &str| command_in(xml, w, false).map(|c| c.keys.unwrap());
+        for (what, want) in [("ID_EXPORT_PDF", "JP"), ("export pdf", "JP"), ("Link PDF", "JJ"), ("pdf", "JP"), ("wall", "WA"), ("Sheet List", "NL"), ("split face", "SF"), ("system browser", "f9"), ("properties", "PP"), ("bold", "ctrl+b")] {
             assert_eq!(keys(what).unwrap(), want, "{what}");
         }
-        for (what, says) in [("unload", "several"), ("filter", "no keyboard shortcut"), ("import wall", "Close to it: Wall"), ("ID_EXPORT", "no command"), (" ", "needs")] {
+        for (what, says) in [("unload", "several"), ("finish", "several"), ("id_delete", "no command"), ("filter", "no keyboard shortcut"), ("import wall", "Close to it: Wall"), ("ID_EXPORT", "no command"), (" ", "needs")] {
             let e = keys(what).unwrap_err().to_string();
             assert!(e.contains(says), "{what}: {e}");
         }
+        assert!(command_in(xml, "delete", true).is_err(), "an id is never matched as words");
+        assert_eq!(command_in(xml, "ID_UNCOPING", true).unwrap().also, ["Repeat Last Command (ID_REPEAT)"]);
+        assert!(command_in(xml, "split face", false).unwrap().also.is_empty());
     }
 }

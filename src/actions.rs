@@ -334,10 +334,12 @@ pub fn run(id: &str, step: &Value, ctx: &mut Ctx, perms: &Permissions) -> Result
                 return clipboard_shortcut(id, step, ctx, op, &_m, &w);
             }
             let mut tgt = keyboard_target(&_m, &w, ctx)? as isize;
-            // Revit drops a chord such as Ctrl+S without a word when nothing inside it has the
-            // keyboard: give it to the drawing.
-            if tgt == win::hwnd(w.window_id) as isize && crate::look::is_revit(&w) && win::enabled(win::hwnd(w.window_id)) {
-                if let Some(raw) = crate::look::canvases(win::hwnd(w.window_id)).first().map(|h| *h as isize) {
+            // A chord such as Ctrl+S is lost without a word when nothing inside Revit's main window
+            // has the keyboard, or its "export complete" notice has it: give it to the drawing.
+            let top = win::hwnd(w.window_id);
+            let outside = tgt == top as isize || (win::root_of(tgt as _) != top && !win::is_text_input(tgt as _));
+            if outside && crate::look::is_revit(&w) && win::enabled(top) {
+                if let Some(raw) = crate::look::canvases(top).first().map(|h| *h as isize) {
                     win::on_desktop(&_m.desktop, move || win::focus_control(raw as _))?;
                     tgt = raw;
                 }

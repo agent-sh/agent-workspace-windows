@@ -369,6 +369,12 @@ fn pick(auto: &UIAutomation, hwnd: i64, sel: &Selector, max_depth: usize) -> Res
             return Ok(hit);
         }
     }
+    if i == 0 && sel.automation_id.is_some() && max_depth > SHALLOW {
+        if let Some(hit) = in_panes(auto, hwnd, sel) {
+            keep_place(key, &hit.1);
+            return Ok(hit);
+        }
+    }
     let root = root_of(auto, hwnd)?;
     let found = if max_depth <= SHALLOW && sel.control_type.as_deref().is_none_or(|t| control_type_id(t).is_some()) {
         walk_find(auto, &root, sel, max_depth, 6000, 1)?
@@ -377,16 +383,43 @@ fn pick(auto: &UIAutomation, hwnd: i64, sel: &Selector, max_depth: usize) -> Res
     };
     let n = found.len();
     let hit = found.into_iter().nth(i).ok_or_else(|| anyhow!("no element matches {what} (found {n})"))?;
-    if place_tells && hit.1.width > 0 && hit.1.height > 0 {
-        if let Ok(mut g) = PLACES.lock() {
-            let m = g.get_or_insert_with(HashMap::new);
-            if m.len() >= MAX_PLACES {
-                m.clear();
-            }
-            m.insert(key, (hit.1.x + hit.1.width / 2, hit.1.y + hit.1.height / 2));
-        }
+    if place_tells {
+        keep_place(key, &hit.1);
     }
     Ok(hit)
+}
+
+fn keep_place(key: String, n: &Node) {
+    if n.width <= 0 || n.height <= 0 {
+        return;
+    }
+    if let Ok(mut g) = PLACES.lock() {
+        let m = g.get_or_insert_with(HashMap::new);
+        if m.len() >= MAX_PLACES {
+            m.clear();
+        }
+        m.insert(key, (n.x + n.width / 2, n.y + n.height / 2));
+    }
+}
+
+/// An automation id looked up pane by pane, smallest first. A docked WPF pane has a window of
+/// its own; searching it takes a moment where the whole of Revit's window can take minutes.
+/// The window itself comes last, and there too the search ends at the first match.
+fn in_panes(auto: &UIAutomation, hwnd: i64, sel: &Selector) -> Option<(UIElement, Node)> {
+    let mut panes: Vec<_> = win::children(win::hwnd(hwnd)).into_iter().filter(|h| win::shown(*h) && win::class(*h).starts_with("HwndWrapper[")).collect();
+    panes.sort_by_key(|h| {
+        let r = win::rect(*h);
+        (r.right - r.left) as i64 * (r.bottom - r.top) as i64
+    });
+    let cond = condition_of(auto, sel).ok()?;
+    let cache = node_cache(auto).ok()?;
+    panes.push(win::hwnd(hwnd));
+    panes.into_iter().find_map(|h| {
+        let pane = auto.element_from_handle(Handle::from(h as isize)).ok()?;
+        let e = pane.find_first_build_cache(TreeScope::Subtree, &cond, &cache).ok()?;
+        let n = cached_node(&e, DEPTH_LIMIT);
+        matches(&n, sel).then_some((e, n))
+    })
 }
 
 /// The smallest of these boxes that holds the point; of equal ones the last, which is drawn

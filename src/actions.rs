@@ -285,9 +285,9 @@ pub fn run(id: &str, step: &Value, ctx: &mut Ctx, perms: &Permissions) -> Result
         }
         "drag" => {
             let (m, _d) = ws::open(id)?;
-            let g = |k: &str, alt: &str| i(step, k).or_else(|| i(step, alt)).map(|v| v as i32).ok_or_else(|| anyhow!("drag needs {k}"));
+            let g = |k: &str, alt: &str, short: &str| i(step, k).or_else(|| i(step, alt)).or_else(|| i(step, short)).map(|v| v as i32).ok_or_else(|| anyhow!("drag needs {k}"));
             let (ox, oy) = window_origin(id, step, ctx)?;
-            let (from, to) = ((g("x", "from_x")? + ox, g("y", "from_y")? + oy), (g("to_x", "to_x")? + ox, g("to_y", "to_y")? + oy));
+            let (from, to) = ((g("x", "from_x", "x1")? + ox, g("y", "from_y", "y1")? + oy), (g("to_x", "to_x", "x2")? + ox, g("to_y", "to_y", "y2")? + oy));
             let (wid, steps) = (id.to_string(), i(step, "steps").unwrap_or(12).clamp(1, 200) as u32);
             let (top, t) = win::on_desktop(&m.desktop, move || ws::open(&wid).and_then(|(_, d)| win::post_drag(&d, from, to, steps)))??;
             // as after a click: the keys that follow a box selection belong to the drawing

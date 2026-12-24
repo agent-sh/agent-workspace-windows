@@ -41,7 +41,8 @@ fn keep(id: &str, w: &WinInfo, area: (i32, i32, i32, i32), img: &image::RgbaImag
     let tmp = dir.join("drawing.tmp.png");
     if small.save(&tmp).is_ok() && std::fs::rename(&tmp, dir.join("drawing.png")).is_ok() {
         let kept = Kept { window_id: w.window_id, title: w.title.clone(), area };
-        let _ = std::fs::write(dir.join("drawing.json"), serde_json::to_string(&kept).unwrap_or_default());
+        let tmp = dir.join("drawing.tmp.json");
+        let _ = std::fs::write(&tmp, serde_json::to_string(&kept).unwrap_or_default()).and_then(|()| std::fs::rename(&tmp, dir.join("drawing.json")));
     }
 }
 
@@ -58,7 +59,6 @@ impl Drawing {
         let dir = ws::dir(id);
         let at = std::fs::metadata(dir.join("drawing.json")).and_then(|m| m.modified()).ok()?;
         if self.read != Some(at) {
-            self.read = Some(at);
             self.kept = (|| {
                 let kept: Kept = serde_json::from_str(&std::fs::read_to_string(dir.join("drawing.json")).ok()?).ok()?;
                 let (x, y, cw, ch) = kept.area;
@@ -66,6 +66,7 @@ impl Drawing {
                 let image = image::imageops::resize(&img, cw.max(1) as u32, ch.max(1) as u32, image::imageops::FilterType::Triangle);
                 Some((kept.clone(), Fill { window_id: kept.window_id, x, y, image }))
             })();
+            self.read = self.kept.as_ref().map(|_| at);
         }
         let (kept, fill) = self.kept.as_ref()?;
         let same_view = kept.window_id == w.window_id && kept.title == w.title;

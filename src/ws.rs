@@ -49,6 +49,9 @@ pub struct Manifest {
     /// Changes every time the workspace is started fresh.
     #[serde(default)]
     pub session_id: String,
+    /// The user stopped it from the viewer: it starts again only after they agree.
+    #[serde(default)]
+    pub stopped_by_user: bool,
 }
 
 pub fn now() -> u64 {
@@ -80,9 +83,45 @@ pub fn load(id: &str) -> Result<Manifest> {
 pub fn save(m: &Manifest) -> Result<()> {
     let d = dir(&m.id);
     fs::create_dir_all(&d)?;
-    let tmp = d.join("manifest.json.tmp");
+    let tmp = d.join(format!("manifest.{}.tmp", std::process::id()));
     fs::write(&tmp, serde_json::to_vec_pretty(m)?)?;
     fs::rename(tmp, d.join("manifest.json"))?;
+    Ok(())
+}
+
+/// Change the manifest while no other process does. The server, the daemon and the viewer all
+/// write it, and a copy saved late would undo what another one wrote, a stop included.
+fn update<T>(id: &str, change: impl FnOnce(&mut Manifest) -> T) -> Result<(Manifest, T)> {
+    let _alone = win::named_lock(&format!("Local\\agentws-manifest-{id}"));
+    let mut m = load(id)?;
+    let out = change(&mut m);
+    save(&m)?;
+    Ok((m, out))
+}
+
+fn stopped_message(m: &Manifest) -> String {
+    if m.stopped_by_user {
+        format!("the user stopped workspace {:?} from its window. Do not start it again by yourself: ask what they want, and pass user_agreed=true to workspace_start only after they say to go on", m.id)
+    } else {
+        format!("workspace {:?} is stopped; start it again with workspace_start", m.id)
+    }
+}
+
+/// Why this workspace may not be started now, if the user stopped it.
+pub fn user_stop(id: &str) -> Option<String> {
+    load(id).ok().filter(|m| m.stopped && m.stopped_by_user).map(|m| stopped_message(&m))
+}
+
+/// Note a program that was just started. A stop that came while it was starting wins.
+fn add_app(id: &str, app: &App) -> Result<()> {
+    let (m, _) = update(id, |m| {
+        m.next_app += 1;
+        m.apps.push(app.clone());
+    })?;
+    if m.stopped {
+        win::kill_pid(app.pid);
+        bail!(stopped_message(&m));
+    }
     Ok(())
 }
 
@@ -95,10 +134,12 @@ fn keep() -> &'static Mutex<HashMap<String, (Desktop, Job)>> {
 // ---------------------------------------------------------------- events
 
 pub fn event(id: &str, kind: &str, detail: Value) {
-    let Ok(mut m) = load(id) else { return };
-    m.event_seq += 1;
-    let seq = m.event_seq;
-    let _ = save(&m);
+    let Ok((_, seq)) = update(id, |m| {
+        m.event_seq += 1;
+        m.event_seq
+    }) else {
+        return;
+    };
     let line = json!({"sequence": seq, "time": now(), "kind": kind, "detail": detail});
     if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(dir(id).join("events.jsonl")) {
         let _ = writeln!(f, "{line}");
@@ -146,13 +187,17 @@ pub fn start(id: &str, purpose: Option<String>, width: Option<i32>, height: Opti
             next_app: 1,
             event_seq: last_event,
             session_id: format!("{id}-{}-{}", now(), std::process::id()),
+            stopped_by_user: false,
         },
     };
     if purpose.is_some() {
         m.purpose = purpose;
     }
     m.stopped = false;
-    save(&m)?;
+    {
+        let _alone = win::named_lock(&format!("Local\\agentws-manifest-{id}"));
+        save(&m)?;
+    }
     keep().lock().unwrap().insert(id.to_string(), (desktop, job));
     event(id, "workspace_start", json!({"reused": reused, "purpose": m.purpose}));
     Ok((m, reused))
@@ -161,7 +206,7 @@ pub fn start(id: &str, purpose: Option<String>, width: Option<i32>, height: Opti
 pub fn open(id: &str) -> Result<(Manifest, Desktop)> {
     let m = load(id)?;
     if m.stopped {
-        bail!("workspace {id:?} is stopped; start it again with workspace_start");
+        bail!(stopped_message(&m));
     }
     // Windows deletes a desktop when nothing holds it (no app left and a restarted server):
     // a workspace that was not stopped comes back empty.
@@ -184,7 +229,20 @@ pub fn open(id: &str) -> Result<(Manifest, Desktop)> {
 }
 
 pub fn stop(id: &str, dry_run: bool) -> Result<Value> {
-    let mut m = load(id)?;
+    stop_as(id, dry_run, false)
+}
+
+pub fn stop_as(id: &str, dry_run: bool, by_user: bool) -> Result<Value> {
+    // Marked first, so a program that is just starting sees it.
+    let m = if dry_run {
+        load(id)?
+    } else {
+        update(id, |m| {
+            m.stopped_by_user = by_user || (m.stopped && m.stopped_by_user);
+            m.stopped = true;
+        })?
+        .0
+    };
     let alive: Vec<&App> = m.apps.iter().filter(|a| win::process_alive(a.pid)).collect();
     let pids: Vec<u32> = win::open_job(&m.job).map(|j| win::job_pids(&j)).unwrap_or_default();
     let summary = json!({"apps_running": alive.iter().map(|a| json!({"app_id": a.app_id, "name": a.name, "pid": a.pid})).collect::<Vec<_>>(), "job_processes": pids});
@@ -200,8 +258,6 @@ pub fn stop(id: &str, dry_run: bool) -> Result<Value> {
         }
     }
     keep().lock().unwrap().remove(id);
-    m.stopped = true;
-    save(&m)?;
     event(id, "workspace_stop", summary.clone());
     Ok(json!({"stopped": true, "terminated": summary}))
 }
@@ -265,7 +321,7 @@ pub fn command_line(command: &str, args: &[String], allow: &crate::Permissions) 
 
 #[allow(clippy::too_many_arguments)]
 pub fn launch(id: &str, command: &str, args: &[String], cwd: Option<&str>, name: Option<String>, software_render: bool, allow: &crate::Permissions, env: &[(String, String)]) -> Result<App> {
-    let (mut m, _d) = open(id)?;
+    let (m, _d) = open(id)?;
     let line = command_line(command, args, allow)?;
     let job = win::open_job(&m.job).ok_or_else(|| anyhow!("workspace job is gone; restart the workspace"))?;
     // WPF draws nothing on a desktop nobody looks at unless it renders in software.
@@ -288,9 +344,7 @@ pub fn launch(id: &str, command: &str, args: &[String], cwd: Option<&str>, name:
     }
     let pid = res?.pid;
     let app = App { app_id, name, pid, command: line.clone(), started: now(), software_render, kind: "app".into(), stdout_log: Some(out), stderr_log: Some(err) };
-    m.next_app += 1;
-    m.apps.push(app.clone());
-    save(&m)?;
+    add_app(id, &app)?;
     event(id, "launch", json!({"app_id": app.app_id, "pid": pid, "command": line}));
     Ok(app)
 }
@@ -571,7 +625,7 @@ fn tail(path: &std::path::Path, max: u64) -> (String, u64, bool) {
 /// and return its exit code and the tail of stdout and stderr.
 #[allow(clippy::too_many_arguments)]
 pub fn run_app(id: &str, command: &str, args: &[String], cwd: Option<&str>, env: &[(String, String)], name: Option<String>, timeout_ms: u64, tail_bytes: u64, kill_on_timeout: bool, allow: &crate::Permissions) -> Result<Value> {
-    let (mut m, _d) = open(id)?;
+    let (m, _d) = open(id)?;
     let line = command_line(command, args, allow)?;
     let job = win::open_job(&m.job).ok_or_else(|| anyhow!("workspace job is gone; restart the workspace"))?;
     let runs = dir(id).join("runs");
@@ -593,9 +647,7 @@ pub fn run_app(id: &str, command: &str, args: &[String], cwd: Option<&str>, env:
     let env = with_attach_env(&m, env);
     let p = win::spawn_captured(&m.desktop, &line, cwd, &job, &env, &out, &err)?;
     let app = App { app_id: app_id.clone(), name, pid: p.pid, command: line.clone(), started: now(), kind: "run".into(), stdout_log: Some(out.clone()), stderr_log: Some(err.clone()), ..Default::default() };
-    m.next_app += 1;
-    m.apps.push(app.clone());
-    save(&m)?;
+    add_app(id, &app)?;
     let code = win::wait_exit(&p, timeout_ms);
     let mut killed = false;
     if code.is_none() && kill_on_timeout {
@@ -732,13 +784,10 @@ pub fn log_paths(id: &str, app_id: &str) -> Result<(PathBuf, PathBuf)> {
 
 /// Add an app started outside launch (a terminal) to the manifest.
 pub fn register_app(id: &str, mut app: App) -> Result<App> {
-    let mut m = load(id)?;
     if app.app_id.is_empty() {
-        app.app_id = format!("app-{}", m.next_app);
+        app.app_id = next_app_id(id)?;
     }
-    m.next_app += 1;
-    m.apps.push(app.clone());
-    save(&m)?;
+    add_app(id, &app)?;
     event(id, "launch", json!({"app_id": app.app_id, "pid": app.pid, "command": app.command, "kind": app.kind}));
     Ok(app)
 }

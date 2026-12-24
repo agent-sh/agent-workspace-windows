@@ -231,6 +231,53 @@ pub fn process_alive(pid: u32) -> bool {
     }
 }
 
+/// Held until dropped: no other process of this program holds the same name meanwhile.
+pub struct NamedLock(HANDLE);
+
+impl Drop for NamedLock {
+    fn drop(&mut self) {
+        unsafe {
+            ReleaseMutex(self.0);
+            CloseHandle(self.0);
+        }
+    }
+}
+
+/// None when Windows gives no lock within 5 s; the caller goes on without it.
+pub fn named_lock(name: &str) -> Option<NamedLock> {
+    let name = wide(name);
+    unsafe {
+        let h = CreateMutexW(null(), 0, name.as_ptr());
+        if h.is_null() {
+            return None;
+        }
+        match WaitForSingleObject(h, 5000) {
+            WAIT_OBJECT_0 | WAIT_ABANDONED => Some(NamedLock(h)),
+            _ => {
+                CloseHandle(h);
+                None
+            }
+        }
+    }
+}
+
+/// Start a program on the user's desktop that shares nothing with this process: no pipes, no
+/// console. It may outlive us, and a pipe it held would keep our client waiting.
+pub fn start_detached(command_line: &str) -> Result<u32> {
+    let mut cmd = wide(command_line);
+    let mut si: STARTUPINFOW = unsafe { std::mem::zeroed() };
+    si.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
+    let mut pi: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
+    if unsafe { CreateProcessW(null(), cmd.as_mut_ptr(), null(), null(), 0, DETACHED_PROCESS, null(), null(), &si, &mut pi) } == 0 {
+        bail!("CreateProcessW failed for {command_line:?}: error {}", last_error());
+    }
+    unsafe {
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+    }
+    Ok(pi.dwProcessId)
+}
+
 pub fn kill_pid(pid: u32) -> bool {
     unsafe {
         let h = OpenProcess(PROCESS_TERMINATE, 0, pid);

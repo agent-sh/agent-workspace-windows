@@ -125,6 +125,8 @@ pub struct StartParams {
     /// The small viewer window on the user's screen, where they watch, pause or stop. Opens by
     /// itself with a new workspace; false leaves it out, true opens it again after the user closed it.
     pub open_viewer: Option<bool>,
+    /// Only after the user stopped this workspace from its window and then said to go on.
+    pub user_agreed: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -654,7 +656,10 @@ pub struct OpenProfileParams {
     /// Wait for each startup app's first window (default true).
     pub startup_wait_window: Option<bool>,
     pub startup_window_timeout_ms: Option<u64>,
+    /// As in workspace_start: the viewer opens by itself with a new workspace.
     pub open_viewer: Option<bool>,
+    /// Only after the user stopped this workspace from its window and then said to go on.
+    pub user_agreed: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -1087,6 +1092,10 @@ impl Server {
             return fail("set acknowledge_hidden_workspace=true to create a hidden, agent-controlled desktop");
         }
         let id = id_of(&p.id);
+        if let Some(why) = ws::user_stop(&id).filter(|_| p.user_agreed != Some(true)) {
+            return fail(why);
+        }
+        let lost = crate::viewer::was_lost(&id);
         match ws::start(&id, p.purpose, p.width, p.height) {
             Ok((m, reused)) => {
                 let daemon = match crate::daemon::ensure(&m) {
@@ -1094,7 +1103,7 @@ impl Server {
                     Err(e) => json!(format!("not started: {e}")),
                 };
                 let mut viewer = Value::Null;
-                if p.open_viewer.unwrap_or(!reused) {
+                if p.open_viewer.unwrap_or(!reused || lost) {
                     viewer = match crate::viewer::spawn(&id) {
                         Ok(pid) => json!({"pid": pid}),
                         Err(e) => json!({"error": e.to_string()}),
@@ -2073,14 +2082,21 @@ impl Server {
         if !p.acknowledge_hidden_workspace.unwrap_or(false) {
             anyhow::bail!("set acknowledge_hidden_workspace=true to create a hidden, agent-controlled desktop");
         }
+        if let Some(why) = ws::user_stop(id).filter(|_| p.user_agreed != Some(true)) {
+            anyhow::bail!(why);
+        }
+        let lost = crate::viewer::was_lost(id);
+        let mut warnings = warnings;
         let t0 = std::time::Instant::now();
         let (m, reused) = ws::start(id, p.purpose.clone().or_else(|| prof.description.clone()), p.width.or(prof.width), p.height.or(prof.height))?;
         let daemon = match crate::daemon::ensure(&m) {
             Ok(()) => json!("running"),
             Err(e) => json!(format!("not started: {e}")),
         };
-        if p.open_viewer.unwrap_or(!reused) {
-            let _ = crate::viewer::spawn(id);
+        if p.open_viewer.unwrap_or(!reused || lost) {
+            if let Err(e) = crate::viewer::spawn(id) {
+                warnings.push(format!("the viewer did not open: {e}"));
+            }
         }
         ws::event(id, "open_profile", json!({"profile": prof.id}));
         let mut setup = vec![];
@@ -2216,7 +2232,7 @@ fn action_catalog() -> Value {
 
 #[tool_handler(
     name = "agent-workspace-windows",
-    instructions = "First, in every conversation: call guide_list and read (guide_read) the guide that fits the user's request; follow it, it was written for this user and computer (a guide's references/x.md files are read with guide_read name+file). A Windows desktop of the agent's own: apps run there, and the user's mouse and keyboard stay theirs. The user watches it in a small window that opens with the workspace and has Pause and Stop; give workspace_start a purpose in the user's language, it is shown there. Start with workspace_doctor and recipe_list. guide_search finds the section for the task at hand; use it before each kind of task and when something fails. Revit: its drawing area is blank in screenshots, so see it with workspace_look (or a look step at the end of a batch) and use keyboard shortcuts through keys steps before ribbon clicks. Give every batch a goal: one that works is kept as a recipe by itself. note_add keeps what you learned. workspace_start (acknowledge_hidden_workspace=true), workspace_launch_app (software_render=true for WPF apps such as Revit), then work in rounds: workspace_observe once, plan several steps, run them with workspace_batch, look at the one screenshot it returns. workspace_click works on what the screenshot shows (divide image coordinates by its scale), ribbons included; classic controls also take key/type. In large WPF windows such as Revit click by position: finding a control by name (workspace_ui_invoke, ui_find, ui_tree) can take half a minute the first time. Web pages: workspace_open_browser, then workspace_browser_snapshot/navigate/click/type/screenshot (DevTools; works without the window painting). Text goes in with workspace_paste_text; the Windows clipboard is the user's, so never send Ctrl+C/Ctrl+V; the workspace has its own clipboard (workspace_set_clipboard/get_clipboard). Console commands: workspace_run_app; interactive CLI/TUI programs: workspace_run_in_terminal, then workspace_terminal_read/terminal_input (text, no screenshots); app output: workspace_read_app_log. Typed text is logged only as its size unless a batch has recordable=true. workspace_guardrails lists the rules. mcp_agent_context orients in one call; profile_list and workspace_open_profile start saved setups. After a job that worked and may be asked for again, save it with recipe_save (from_events_since from the batch result) using {{params}}; next time use recipe_run. Repair a recipe that failed. Not a sandbox: apps act as the user. Respect mcp_control_state: when the user pauses, stop acting."
+    instructions = "First, in every conversation: call guide_list and read (guide_read) the guide that fits the user's request; follow it, it was written for this user and computer (a guide's references/x.md files are read with guide_read name+file). A Windows desktop of the agent's own: apps run there, and the user's mouse and keyboard stay theirs. The user watches it in a small window that opens with the workspace and has Pause and Stop; give workspace_start a purpose in the user's language, it is shown there. When the user stopped the workspace, ask before you start it again. Start with workspace_doctor and recipe_list. guide_search finds the section for the task at hand; use it before each kind of task and when something fails. Revit: its drawing area is blank in screenshots, so see it with workspace_look (or a look step at the end of a batch) and use keyboard shortcuts through keys steps before ribbon clicks. Give every batch a goal: one that works is kept as a recipe by itself. note_add keeps what you learned. workspace_start (acknowledge_hidden_workspace=true), workspace_launch_app (software_render=true for WPF apps such as Revit), then work in rounds: workspace_observe once, plan several steps, run them with workspace_batch, look at the one screenshot it returns. workspace_click works on what the screenshot shows (divide image coordinates by its scale), ribbons included; classic controls also take key/type. In large WPF windows such as Revit click by position: finding a control by name (workspace_ui_invoke, ui_find, ui_tree) can take half a minute the first time. Web pages: workspace_open_browser, then workspace_browser_snapshot/navigate/click/type/screenshot (DevTools; works without the window painting). Text goes in with workspace_paste_text; the Windows clipboard is the user's, so never send Ctrl+C/Ctrl+V; the workspace has its own clipboard (workspace_set_clipboard/get_clipboard). Console commands: workspace_run_app; interactive CLI/TUI programs: workspace_run_in_terminal, then workspace_terminal_read/terminal_input (text, no screenshots); app output: workspace_read_app_log. Typed text is logged only as its size unless a batch has recordable=true. workspace_guardrails lists the rules. mcp_agent_context orients in one call; profile_list and workspace_open_profile start saved setups. After a job that worked and may be asked for again, save it with recipe_save (from_events_since from the batch result) using {{params}}; next time use recipe_run. Repair a recipe that failed. Not a sandbox: apps act as the user. Respect mcp_control_state: when the user pauses, stop acting."
 )]
 impl ServerHandler for Server {}
 

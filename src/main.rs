@@ -80,9 +80,14 @@ pub fn program(command: &str) -> Result<&str> {
 }
 
 /// One argument as Windows programs read it back: quoted when it has to be, with the backslashes
-/// before a quote doubled.
+/// before a quote doubled. An argument that comes with its own quotes around its value
+/// ("C:\a b", NAME="C:\a b", /select,"C:\a b") stays as it is.
 pub fn quote_arg(a: &str) -> String {
-    if !a.is_empty() && !a.contains(|c: char| c.is_whitespace() || c == '"') {
+    let own_quotes = a.len() > 1 && a.ends_with('"') && a.matches('"').count() == 2 && {
+        let before = a.split('"').next().unwrap_or("");
+        !before.contains(char::is_whitespace) && (before.is_empty() || before.ends_with(['=', ',', ':']))
+    };
+    if own_quotes || (!a.is_empty() && !a.contains(|c: char| c.is_whitespace() || c == '"')) {
         return a.to_string();
     }
     let (mut out, mut slashes) = (String::from("\""), 0);
@@ -107,6 +112,10 @@ pub fn quote_arg(a: &str) -> String {
 /// name joined with the words after it, and an argument could become the program.
 pub fn line_for(program: &str, args: &[String]) -> Result<String> {
     let name = program.rsplit(['\\', '/']).next().unwrap_or(program).trim_end_matches(['.', ' ']).to_ascii_lowercase();
+    let batch = name.ends_with(".bat") || name.ends_with(".cmd");
+    if batch && program.contains('%') {
+        return Err(Refused(format!("{program:?} is a batch file with % in its path: cmd.exe reads it again and could start another program from it")).into());
+    }
     let mut line = format!("\"{program}\"");
     for a in args {
         line.push(' ');
@@ -115,8 +124,14 @@ pub fn line_for(program: &str, args: &[String]) -> Result<String> {
             line.push_str(&if a.contains(' ') || a.is_empty() { format!("\"{a}\"") } else { a.clone() });
             continue;
         }
-        if (name.ends_with(".bat") || name.ends_with(".cmd")) && a.contains(|c: char| c.is_control() || "\"%&|<>^!".contains(c)) {
-            return Err(Refused(format!("{a:?} cannot be an argument of a batch file: cmd.exe reads it again and could start another program from it")).into());
+        if batch {
+            if a.contains(|c: char| c.is_control() || c == '"' || c == '%') {
+                return Err(Refused(format!("{a:?} cannot be an argument of a batch file: cmd.exe reads it again and could start another program from it")).into());
+            }
+            // In quotes the other signs of cmd.exe are plain text.
+            let plain = !a.is_empty() && !a.contains(|c: char| c.is_whitespace() || "&|<>^!,;=()".contains(c));
+            line.push_str(&if plain { a.clone() } else { format!("\"{a}\"") });
+            continue;
         }
         line.push_str(&quote_arg(a));
     }
@@ -236,14 +251,16 @@ mod tests {
         let line = |c: &str, a: &[&str]| line_for(c, &a.iter().map(|x| x.to_string()).collect::<Vec<_>>());
         assert_eq!(line("cmd.exe", &["/c", r#""C:\Program Files\App\a.exe" -x"#]).unwrap(), r#""cmd.exe" /c ""C:\Program Files\App\a.exe" -x""#);
         assert_eq!(line(r"C:\w\build.cmd", &["a b", "8080"]).unwrap(), r#""C:\w\build.cmd" "a b" 8080"#);
-        for no in ["&calc.exe", r#"x" &calc.exe"#, "%COMSPEC%", "a|b"] {
+        assert_eq!(line(r"C:\w\build.cmd", &[r"C:\R&D docs\plan.txt", "&calc.exe", "fix it!"]).unwrap(), r#""C:\w\build.cmd" "C:\R&D docs\plan.txt" "&calc.exe" "fix it!""#);
+        assert!(line(r"C:\w\%Q%\..\build.cmd", &[]).is_err());
+        for no in [r#"x" &calc.exe"#, "%COMSPEC%", "a\nb"] {
             assert!(line(r"C:\w\build.cmd", &[no]).is_err(), "{no}");
         }
     }
 
     #[test]
     fn an_argument_comes_back_whole() {
-        for (a, q) in [("plain", "plain"), ("", r#""""#), ("a b", r#""a b""#), (r"C:\a b\", r#""C:\a b\\""#), (r#"{"a":1}"#, r#""{\"a\":1}""#), ("a\tb", "\"a\tb\""), (r"C:\a\", r"C:\a\")] {
+        for (a, q) in [("plain", "plain"), ("", r#""""#), ("a b", r#""a b""#), (r"C:\a b\", r#""C:\a b\\""#), (r#"{"a":1}"#, r#""{\"a\":1}""#), ("a\tb", "\"a\tb\""), (r"C:\a\", r"C:\a\"), (r#"/select,"C:\a b.txt""#, r#"/select,"C:\a b.txt""#), (r#""C:\a b""#, r#""C:\a b""#), (r#"say "hi""#, r#""say \"hi\"""#)] {
             assert_eq!(quote_arg(a), q);
         }
     }

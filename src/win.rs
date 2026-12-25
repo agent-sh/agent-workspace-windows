@@ -265,6 +265,12 @@ pub fn named_lock(name: &str) -> Option<NamedLock> {
 /// Start a program on the user's desktop that shares nothing with this process: no pipes, no
 /// console. It may outlive us, and a pipe it held would keep our client waiting.
 pub fn start_detached(command_line: &str) -> Result<u32> {
+    let (handle, pid) = start_detached_handle(command_line)?;
+    unsafe { CloseHandle(handle) };
+    Ok(pid)
+}
+
+fn start_detached_handle(command_line: &str) -> Result<(HANDLE, u32)> {
     let mut cmd = wide(command_line);
     let mut si: STARTUPINFOW = unsafe { std::mem::zeroed() };
     si.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
@@ -272,11 +278,31 @@ pub fn start_detached(command_line: &str) -> Result<u32> {
     if unsafe { CreateProcessW(null(), cmd.as_mut_ptr(), null(), null(), 0, DETACHED_PROCESS, null(), null(), &si, &mut pi) } == 0 {
         bail!("CreateProcessW failed for {command_line:?}: error {}", last_error());
     }
-    unsafe {
-        CloseHandle(pi.hThread);
-        CloseHandle(pi.hProcess);
+    unsafe { CloseHandle(pi.hThread) };
+    Ok((pi.hProcess, pi.dwProcessId))
+}
+
+/// Start this program again (`daemon ID` or `viewer ID`) and return the new pid. The caller is the
+/// short-lived `start` command: with it gone, the new process has no living parent, so a client
+/// that ends the MCP server with its process tree does not reach the workspace.
+/// It keeps the caller's desktop and job.
+pub fn start_self(args: &[String]) -> Result<u32> {
+    match args {
+        [what, id] if matches!(what.as_str(), "daemon" | "viewer") => start_detached(&crate::line_for(&std::env::current_exe()?.to_string_lossy(), &[what.clone(), id.clone()])?),
+        _ => bail!("use: start daemon|viewer ID"),
     }
-    Ok(pi.dwProcessId)
+}
+
+/// Start a detached program and wait for its exit code.
+pub fn run_detached(command_line: &str, ms: u32) -> Result<u32> {
+    let (handle, _) = start_detached_handle(command_line)?;
+    let mut code = 0u32;
+    let done = unsafe { WaitForSingleObject(handle, ms) } == WAIT_OBJECT_0 && unsafe { GetExitCodeProcess(handle, &mut code) } != 0;
+    unsafe { CloseHandle(handle) };
+    if !done {
+        bail!("{command_line} did not end within {ms} ms");
+    }
+    Ok(code)
 }
 
 pub fn kill_pid(pid: u32) -> bool {

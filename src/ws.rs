@@ -310,30 +310,52 @@ pub fn command_line(command: &str, args: &[String], allow: &crate::Permissions) 
     crate::line_for(exe, args)
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn launch(id: &str, command: &str, args: &[String], cwd: Option<&str>, name: Option<String>, software_render: bool, allow: &crate::Permissions, env: &[(String, String)]) -> Result<App> {
-    let (m, _d) = open(id)?;
-    let line = command_line(command, args, allow)?;
+/// What the daemon needs to start a program that the server has checked.
+#[derive(Serialize, Deserialize)]
+pub struct ProgramStart {
+    line: String,
+    cwd: Option<String>,
+    software_render: bool,
+    env: Vec<(String, String)>,
+    out: PathBuf,
+    err: PathBuf,
+}
+
+/// Start a program on the workspace's desktop, inside its job. Runs in the daemon.
+pub fn start_program(m: &Manifest, s: &ProgramStart) -> Result<u32> {
     let job = win::open_job(&m.job).ok_or_else(|| anyhow!("workspace job is gone; restart the workspace"))?;
     // WPF draws nothing on a desktop nobody looks at unless it renders in software.
     // The switch is per user and read when WPF starts, so it is on only around the launch.
     let mut restore: Option<bool> = None;
-    if software_render {
+    if s.software_render {
         let had = reg(&["query", AVALON, "/v", "DisableHWAcceleration"]);
         reg(&["add", AVALON, "/v", "DisableHWAcceleration", "/t", "REG_DWORD", "/d", "1", "/f"]);
         restore = Some(had);
     }
-    let app_id = format!("app-{}", m.next_app);
-    let (out, err) = log_paths(id, &app_id)?;
-    let env = with_attach_env(&m, env);
-    let res = win::launch_logged(&m.desktop, &line, cwd, &job, &env, &out, &err);
+    let res = win::launch_logged(&m.desktop, &s.line, s.cwd.as_deref(), &job, &s.env, &s.out, &s.err);
     if let Some(had) = restore {
         std::thread::sleep(Duration::from_secs(4));
         if !had {
             reg(&["delete", AVALON, "/v", "DisableHWAcceleration", "/f"]);
         }
     }
-    let pid = res?.pid;
+    Ok(res?.pid)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn launch(id: &str, command: &str, args: &[String], cwd: Option<&str>, name: Option<String>, software_render: bool, allow: &crate::Permissions, env: &[(String, String)]) -> Result<App> {
+    let (m, _d) = open(id)?;
+    let line = command_line(command, args, allow)?;
+    let app_id = format!("app-{}", m.next_app);
+    let (out, err) = log_paths(id, &app_id)?;
+    let spec = ProgramStart { line: line.clone(), cwd: cwd.map(String::from), software_render, env: with_attach_env(&m, env), out: out.clone(), err: err.clone() };
+    // The daemon starts it, so that it does not descend from the MCP server: a client may end the
+    // server with its whole process tree.
+    crate::daemon::ensure(&m)?;
+    let r = crate::daemon::call(id, &json!({"launch": spec}), Duration::from_secs(2))?;
+    let Some(pid) = r["pid"].as_u64().map(|p| p as u32) else {
+        bail!("{}", r["error"].as_str().unwrap_or("the workspace daemon did not start the program"));
+    };
     let app = App { app_id, name, pid, command: line.clone(), started: now(), software_render, kind: "app".into(), stdout_log: Some(out), stderr_log: Some(err) };
     add_app(id, &app)?;
     event(id, "launch", json!({"app_id": app.app_id, "pid": pid, "command": line}));

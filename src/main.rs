@@ -204,6 +204,8 @@ async fn main() -> Result<()> {
         }
         Some("daemon") => daemon::serve(args.get(2).map(String::as_str).unwrap_or(ws::DEFAULT_ID)),
         Some("viewer") => viewer::run(args.get(2).map(String::as_str).unwrap_or(ws::DEFAULT_ID)),
+        // Internal: start the daemon or the viewer and end, with the new pid as exit code.
+        Some("start") => std::process::exit(win::start_self(&args[2..]).unwrap_or(0) as i32),
         Some("version") | Some("--version") => {
             println!("agent-workspace-windows {}", env!("CARGO_PKG_VERSION"));
             Ok(())

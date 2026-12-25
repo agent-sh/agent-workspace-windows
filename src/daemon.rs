@@ -63,6 +63,11 @@ pub fn serve(id: &str) -> Result<()> {
         while reader.read_line(&mut line).map(|n| n > 0).unwrap_or(false) {
             let mut reply = match serde_json::from_str::<Value>(line.trim()) {
                 Ok(req) if req.get("ping").is_some() => json!({"ok": true, "pid": std::process::id(), "desktop": win::input_desktop_name()}),
+                // The server checked the program against its allowlist and built the line.
+                Ok(req) if req.get("launch").is_some() => match serde_json::from_value(req["launch"].clone()).map_err(anyhow::Error::from).and_then(|s| ws::start_program(&m, &s)) {
+                    Ok(pid) => json!({"ok": true, "pid": pid}),
+                    Err(e) => json!({"ok": false, "error": e.to_string()}),
+                },
                 // A panic in one step must not end the daemon (it owns the workspace's terminals).
                 Ok(req) => {
                     if let Some(w) = req.get("last_window") {
@@ -123,10 +128,10 @@ pub fn ensure(m: &ws::Manifest) -> Result<()> {
     }
     let job = win::open_job(&m.job).ok_or_else(|| anyhow!("workspace job is gone"))?;
     let exe = std::env::current_exe()?;
-    let line = format!("\"{}\" daemon {}", exe.display(), m.id);
+    let line = format!("\"{}\" start daemon {}", exe.display(), m.id);
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let pid = win::launch_flags(&m.desktop, &line, None, &job, CREATE_NO_WINDOW, false)?;
-    call(&m.id, &json!({"ping": 1}), Duration::from_secs(5)).map_err(|e| anyhow!("daemon (pid {pid}) did not answer: {e}"))?;
-    ws::event(&m.id, "daemon_start", json!({"pid": pid}));
+    win::launch_flags(&m.desktop, &line, None, &job, CREATE_NO_WINDOW, false)?;
+    let up = call(&m.id, &json!({"ping": 1}), Duration::from_secs(5)).map_err(|e| anyhow!("the daemon did not answer: {e}"))?;
+    ws::event(&m.id, "daemon_start", json!({"pid": up["pid"]}));
     Ok(())
 }

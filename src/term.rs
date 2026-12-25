@@ -37,14 +37,32 @@ fn n(v: &Value, k: &str) -> Option<i64> {
     v.get(k).and_then(|x| x.as_i64())
 }
 
+/// The program a terminal step starts, and its arguments. The allowlist check and the start both
+/// read them here, so they cannot disagree.
+pub fn program_of(step: &Value) -> Result<(String, Vec<String>)> {
+    let mut argv = vec![];
+    match step.get("command") {
+        None | Some(Value::Null) => {}
+        Some(Value::Array(a)) => {
+            for x in a {
+                argv.push(x.as_str().ok_or_else(|| anyhow!("every item of command must be text, and {x} is not"))?.to_string());
+            }
+        }
+        Some(_) => bail!("command must be an array: the program, then each argument"),
+    }
+    if argv.is_empty() {
+        return Ok((s(step, "terminal_program").unwrap_or("cmd.exe").to_string(), argv));
+    }
+    let exe = argv.remove(0);
+    Ok((exe, argv))
+}
+
 /// Start a terminal. step: terminal_id, command (array; empty = the shell), terminal_program
 /// (the shell, default cmd.exe), cwd, env, cols, rows, title.
 pub fn run(id: &str, step: &Value) -> Result<Value> {
     let (m, _d) = ws::open(id)?;
     let job = win::open_job(&m.job).ok_or_else(|| anyhow!("workspace job is gone; restart the workspace"))?;
-    let argv: Vec<String> = step.get("command").and_then(|c| c.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
-    let shell = s(step, "terminal_program").unwrap_or("cmd.exe").to_string();
-    let (exe, args) = if argv.is_empty() { (shell, vec![]) } else { (argv[0].clone(), argv[1..].to_vec()) };
+    let (exe, args) = program_of(step)?;
     // The server checked the allowlist; here only the command line is built.
     let line = ws::command_line(&exe, &args, &crate::Permissions::default())?;
     let tid = match s(step, "terminal_id") {
@@ -309,4 +327,19 @@ pub fn input(id: &str, step: &Value) -> Result<Value> {
         win::write_handle(pty.input, b)?;
     }
     Ok(json!({"terminal_id": tid, "app_id": app_id, "text_chars": text.chars().count(), "keys": keys.len()}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_terminal_starts_the_program_that_was_checked() {
+        let p = |v: Value| program_of(&v);
+        assert_eq!(p(json!({"command": ["a.exe", "-x"]})).unwrap(), ("a.exe".to_string(), vec!["-x".to_string()]));
+        assert_eq!(p(json!({"terminal_program": "pwsh.exe"})).unwrap().0, "pwsh.exe");
+        assert_eq!(p(json!({"command": []})).unwrap().0, "cmd.exe");
+        assert!(p(json!({"command": [1, "b.exe"], "terminal_program": "a.exe"})).is_err());
+        assert!(p(json!({"command": "a.exe"})).is_err());
+    }
 }

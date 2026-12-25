@@ -508,7 +508,7 @@ pub fn run(id: &str, step: &Value, ctx: &mut Ctx, perms: &Permissions) -> Result
         }
         "launch" => {
             let cmd = s(step, "command").ok_or_else(|| anyhow!("launch needs \"command\""))?;
-            let args: Vec<String> = step.get("args").and_then(|a| a.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
+            let args = args_of(step)?;
             let app = ws::launch(id, cmd, &args, s(step, "cwd"), s(step, "name").map(String::from), b(step, "software_render").unwrap_or(false), perms, &env_of(step))?;
             ctx.last_window = None;
             ctx.window_known = true;
@@ -517,7 +517,7 @@ pub fn run(id: &str, step: &Value, ctx: &mut Ctx, perms: &Permissions) -> Result
         }
         "run_app" => {
             let cmd = s(step, "command").ok_or_else(|| anyhow!("run_app needs \"command\""))?;
-            let args: Vec<String> = step.get("args").and_then(|a| a.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
+            let args = args_of(step)?;
             ws::run_app(
                 id,
                 cmd,
@@ -661,6 +661,23 @@ fn is_modifier(name: &str) -> bool {
 /// "keys" that are one chord, such as "ctrl+w", and not a run of letters.
 fn is_chord(keys: &str) -> bool {
     keys.len() > 1 && keys.contains('+') && chord(keys).is_ok()
+}
+
+/// The arguments of a launch or run_app step. Numbers and true/false count as text; anything else
+/// is refused, because a dropped argument changes the command.
+fn args_of(step: &Value) -> Result<Vec<String>> {
+    let a = match step.get("args") {
+        None | Some(Value::Null) => return Ok(vec![]),
+        Some(Value::Array(a)) => a,
+        Some(_) => bail!("args must be an array, one item for each argument"),
+    };
+    a.iter()
+        .map(|x| match x {
+            Value::String(t) => Ok(t.clone()),
+            Value::Number(_) | Value::Bool(_) => Ok(x.to_string()),
+            _ => bail!("every item of args must be text, and {x} is not"),
+        })
+        .collect()
 }
 
 /// A chord or function key that is a command of the program, also while a text field has the

@@ -169,20 +169,18 @@ pub fn env_block(overrides: &[(String, String)]) -> Option<Vec<u16>> {
     Some(out)
 }
 
-/// Same as launch, with extra creation flags (CREATE_NO_WINDOW for helpers) and an optional wait for input idle.
-pub fn launch_flags(desktop_name: &str, command_line: &str, cwd: Option<&str>, job: &Job, extra_flags: u32, wait_idle: bool) -> Result<u32> {
-    launch_flags_env(desktop_name, command_line, cwd, job, extra_flags, wait_idle, None)
-}
-
-pub fn launch_flags_env(desktop_name: &str, command_line: &str, cwd: Option<&str>, job: &Job, extra_flags: u32, wait_idle: bool, env: Option<&[u16]>) -> Result<u32> {
-    let mut desk = wide(&format!("WinSta0\\{desktop_name}"));
-    let mut cmd = wide(command_line);
-    let cwd_w = cwd.map(wide);
+/// Start something through a short-lived copy of this program (`start WHAT ID`) and return the pid
+/// it reports as its exit code. With that copy gone, the new process has no living parent: a client
+/// that ends the MCP server with its process tree (taskkill /T) does not reach it. `place` is the
+/// workspace's desktop and job; None is the user's desktop.
+pub fn start_apart(what: &str, id: &str, place: Option<(&str, &Job)>, env: &[(String, String)]) -> Result<u32> {
+    let line = crate::line_for(&std::env::current_exe()?.to_string_lossy(), &["start".into(), what.into(), id.into()])?;
+    let mut cmd = wide(&line);
+    let mut desk = place.map(|(d, _)| wide(&format!("WinSta0\\{d}")));
+    let block = env_block(env);
     let mut si: STARTUPINFOW = unsafe { std::mem::zeroed() };
     si.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
-    si.lpDesktop = desk.as_mut_ptr();
-    si.dwFlags = STARTF_USESHOWWINDOW;
-    si.wShowWindow = SW_SHOWNORMAL as u16;
+    si.lpDesktop = desk.as_mut().map(|d| d.as_mut_ptr()).unwrap_or(null_mut());
     let mut pi: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
     let ok = unsafe {
         CreateProcessW(
@@ -191,32 +189,40 @@ pub fn launch_flags_env(desktop_name: &str, command_line: &str, cwd: Option<&str
             null(),
             null(),
             0,
-            CREATE_SUSPENDED | CREATE_NEW_PROCESS_GROUP | CREATE_UNICODE_ENVIRONMENT | extra_flags,
-            env.map(|e| e.as_ptr() as *const c_void).unwrap_or(null()),
-            cwd_w.as_ref().map(|w| w.as_ptr()).unwrap_or(null()),
+            CREATE_SUSPENDED | CREATE_NEW_PROCESS_GROUP | CREATE_UNICODE_ENVIRONMENT | DETACHED_PROCESS,
+            block.as_ref().map(|e| e.as_ptr() as *const c_void).unwrap_or(null()),
+            null(),
             &si,
             &mut pi,
         )
     };
     if ok == 0 {
-        bail!("CreateProcessW failed for {command_line:?}: error {}", last_error());
+        bail!("CreateProcessW failed for {line:?}: error {}", last_error());
     }
+    let mut code = 0u32;
+    let mut refused = 0u32;
     unsafe {
-        if AssignProcessToJobObject(job.0, pi.hProcess) == 0 {
-            let e = last_error();
+        if place.is_some_and(|(_, job)| AssignProcessToJobObject(job.0, pi.hProcess) == 0) {
+            refused = last_error();
             TerminateProcess(pi.hProcess, 1);
-            CloseHandle(pi.hThread);
-            CloseHandle(pi.hProcess);
-            bail!("AssignProcessToJobObject failed: error {e}");
+        } else {
+            ResumeThread(pi.hThread);
         }
-        ResumeThread(pi.hThread);
+        // Up to 5 s of it is the wait until the new program is ready for input.
+        if WaitForSingleObject(pi.hProcess, 30_000) == WAIT_OBJECT_0 {
+            GetExitCodeProcess(pi.hProcess, &mut code);
+        }
         CloseHandle(pi.hThread);
-        if wait_idle {
-            WaitForInputIdle(pi.hProcess, 5000);
-        }
         CloseHandle(pi.hProcess);
     }
-    Ok(pi.dwProcessId)
+    if refused != 0 {
+        bail!("AssignProcessToJobObject failed: error {refused}");
+    }
+    // Process ids are multiples of 4; 1 is a copy that was ended, 101 one that panicked.
+    if code == 0 || code % 4 != 0 {
+        bail!("{what} did not start");
+    }
+    Ok(code)
 }
 
 pub fn process_alive(pid: u32) -> bool {
@@ -262,15 +268,9 @@ pub fn named_lock(name: &str) -> Option<NamedLock> {
     }
 }
 
-/// Start a program on the user's desktop that shares nothing with this process: no pipes, no
+/// Start a program on this process's desktop that shares nothing with it: no pipes, no
 /// console. It may outlive us, and a pipe it held would keep our client waiting.
 pub fn start_detached(command_line: &str) -> Result<u32> {
-    let (handle, pid) = start_detached_handle(command_line)?;
-    unsafe { CloseHandle(handle) };
-    Ok(pid)
-}
-
-fn start_detached_handle(command_line: &str) -> Result<(HANDLE, u32)> {
     let mut cmd = wide(command_line);
     let mut si: STARTUPINFOW = unsafe { std::mem::zeroed() };
     si.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
@@ -278,31 +278,20 @@ fn start_detached_handle(command_line: &str) -> Result<(HANDLE, u32)> {
     if unsafe { CreateProcessW(null(), cmd.as_mut_ptr(), null(), null(), 0, DETACHED_PROCESS, null(), null(), &si, &mut pi) } == 0 {
         bail!("CreateProcessW failed for {command_line:?}: error {}", last_error());
     }
-    unsafe { CloseHandle(pi.hThread) };
-    Ok((pi.hProcess, pi.dwProcessId))
+    unsafe {
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+    }
+    Ok(pi.dwProcessId)
 }
 
-/// Start this program again (`daemon ID` or `viewer ID`) and return the new pid. The caller is the
-/// short-lived `start` command: with it gone, the new process has no living parent, so a client
-/// that ends the MCP server with its process tree does not reach the workspace.
-/// It keeps the caller's desktop and job.
-pub fn start_self(args: &[String]) -> Result<u32> {
-    match args {
-        [what, id] if matches!(what.as_str(), "daemon" | "viewer") => start_detached(&crate::line_for(&std::env::current_exe()?.to_string_lossy(), &[what.clone(), id.clone()])?),
-        _ => bail!("use: start daemon|viewer ID"),
+/// Start this program again as the daemon or the viewer of a workspace, on the same desktop and in
+/// the same job as the caller.
+pub fn start_self(what: &str, id: &str) -> Result<u32> {
+    if !matches!(what, "daemon" | "viewer") {
+        bail!("use: start daemon|viewer|program ID");
     }
-}
-
-/// Start a detached program and wait for its exit code.
-pub fn run_detached(command_line: &str, ms: u32) -> Result<u32> {
-    let (handle, _) = start_detached_handle(command_line)?;
-    let mut code = 0u32;
-    let done = unsafe { WaitForSingleObject(handle, ms) } == WAIT_OBJECT_0 && unsafe { GetExitCodeProcess(handle, &mut code) } != 0;
-    unsafe { CloseHandle(handle) };
-    if !done {
-        bail!("{command_line} did not end within {ms} ms");
-    }
-    Ok(code)
+    start_detached(&crate::line_for(&std::env::current_exe()?.to_string_lossy(), &[what.into(), id.into()])?)
 }
 
 pub fn kill_pid(pid: u32) -> bool {

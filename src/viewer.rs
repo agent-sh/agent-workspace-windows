@@ -82,10 +82,7 @@ pub fn spawn(id: &str) -> Result<u32> {
         let _ = std::fs::remove_file(row);
     }
     let exe = std::env::current_exe()?.display().to_string();
-    let pid = win::run_detached(&format!("\"{exe}\" start viewer {id}"), 10_000)?;
-    if pid == 0 {
-        anyhow::bail!("the viewer did not start");
-    }
+    let pid = win::start_apart("viewer", id, None, &[])?;
     let _ = std::fs::create_dir_all(ws::root().join("viewers"));
     let _ = std::fs::write(registry_row(id, pid), serde_json::json!({"id": id, "pid": pid, "exe": exe, "started": ws::now()}).to_string());
     Ok(pid)

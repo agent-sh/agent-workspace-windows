@@ -1,6 +1,6 @@
 //! An MCP client may end its server together with everything the server started
-//! (taskkill /T /F), for example after a call that took long. The workspace, its programs and
-//! their unsaved work must still be there for the next server.
+//! (taskkill /T /F), for example after a call that took long. The workspace, its launched programs
+//! and their unsaved work must still be there for the next server.
 #![cfg(windows)]
 
 use serde_json::{json, Value};

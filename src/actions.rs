@@ -958,8 +958,7 @@ pub fn run_logged(id: &str, step: &Value, ctx: &mut Ctx, perms: &Permissions) ->
     let action = s(step, "action").unwrap_or("").to_ascii_lowercase();
     // The daemon runs with no allowlist of its own: check terminal programs here.
     if matches!(action.as_str(), "run_in_terminal" | "terminal_run") {
-        let exe = step.get("command").and_then(|c| c.as_array()).and_then(|a| a.first()).and_then(|x| x.as_str()).or_else(|| s(step, "terminal_program")).unwrap_or("cmd.exe");
-        perms.check_app(exe)?;
+        perms.check_app(&crate::term::program_of(step)?.0)?;
     }
     // A window named only by session ids is resolved before the step runs (close_window and
     // wait_window_gone remove it), so the logged step carries a lasting target for recipes.

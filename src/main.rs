@@ -63,6 +63,21 @@ pub struct Permissions {
     pub restricted: bool,
 }
 
+/// The program named by `command`: one file name or path, with or without quotes round it.
+/// Anything a file name cannot hold is refused. A quote or a tab inside would end the name where
+/// Windows reads it, and another program would start than the one that was checked.
+pub fn program(command: &str) -> Result<&str> {
+    let c = command.trim();
+    let exe = c.strip_prefix('"').and_then(|x| x.strip_suffix('"')).unwrap_or(c).trim();
+    if exe.is_empty() {
+        bail!("the command names no program");
+    }
+    if exe.chars().any(|c| c.is_control() || matches!(c, '"' | '<' | '>' | '|' | '*' | '?')) {
+        return Err(Refused(format!("{command:?} is not one program: give its path alone, and its arguments in args (in a terminal, as further items of command)")).into());
+    }
+    Ok(exe)
+}
+
 impl Permissions {
     pub fn load(path: Option<String>) -> Result<Self> {
         let path = path.or_else(|| std::env::var("AGENT_WORKSPACE_PERMISSIONS").ok());
@@ -77,7 +92,8 @@ impl Permissions {
         Ok(Self { configured: true, path: Some(p), restricted: !apps.is_empty(), apps })
     }
 
-    pub fn check_app(&self, exe: &str) -> Result<()> {
+    pub fn check_app(&self, command: &str) -> Result<()> {
+        let exe = program(command)?;
         if !self.restricted {
             return Ok(());
         }
@@ -136,4 +152,30 @@ fn main() {
     let _ = Permissions::default();
     eprintln!("agent-workspace-windows runs on Windows only.");
     std::process::exit(1);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn only(app: &str) -> Permissions {
+        Permissions { configured: true, path: None, apps: vec![app.into()], restricted: true }
+    }
+
+    #[test]
+    fn the_allowlist_judges_the_program_that_starts() {
+        let p = only("revit.exe");
+        for ok in ["revit.exe", r"C:\Program Files\Autodesk\Revit.exe", r#""C:\Program Files\Autodesk\Revit.exe""#] {
+            assert!(p.check_app(ok).is_ok(), "{ok}");
+        }
+        for no in [r"C:\Windows\cmd.exe", r#""C:\Windows\cmd.exe" "C:\revit.exe""#, "C:\\Windows\\cmd.exe\t/c\t\\revit.exe", r#"cmd.exe" /c \revit.exe"#, r#""""#, ""] {
+            assert!(p.check_app(no).is_err(), "{no}");
+        }
+    }
+
+    #[test]
+    fn a_name_that_is_not_one_program_is_refused_without_an_allowlist_too() {
+        assert!(Permissions::default().check_app(r#""a.exe" "b.exe""#).is_err());
+        assert!(Permissions::default().check_app(r"C:\Program Files\a b.exe").is_ok());
+    }
 }

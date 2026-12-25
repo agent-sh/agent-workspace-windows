@@ -300,14 +300,14 @@ const AVALON: &str = r"HKCU\Software\Microsoft\Avalon.Graphics";
 
 /// Check a program against the allowlist and the Store-app rule, and build its command line.
 pub fn command_line(command: &str, args: &[String], allow: &crate::Permissions) -> Result<String> {
-    let exe = command.trim_matches('"');
+    let exe = crate::program(command)?;
     allow.check_app(exe)?;
     // Also catch aliases given by short name, such as python.exe found in ...\WindowsApps on PATH.
     let resolved = if exe.contains('\\') || exe.contains('/') { None } else { crate::profile::find_program(exe) };
     if exe.to_ascii_lowercase().contains(r"\windowsapps\") || resolved.map(|p| p.to_string_lossy().to_ascii_lowercase().contains(r"\windowsapps\")).unwrap_or(false) {
         bail!("{exe} is a Microsoft Store app alias; Store apps open on the user's own desktop, not in the workspace. Use the classic program instead.");
     }
-    let mut line = if exe.contains(' ') { format!("\"{exe}\"") } else { exe.to_string() };
+    let mut line = if exe.contains(char::is_whitespace) { format!("\"{exe}\"") } else { exe.to_string() };
     for a in args {
         if a.contains(' ') || a.is_empty() {
             line.push_str(&format!(" \"{a}\""));

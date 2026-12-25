@@ -307,14 +307,7 @@ pub fn command_line(command: &str, args: &[String], allow: &crate::Permissions) 
     if crate::store_alias(exe) || resolved.map(|p| crate::store_alias(&p.to_string_lossy())).unwrap_or(false) {
         bail!("{exe} is a Microsoft Store app alias; Store apps open on the user's own desktop, not in the workspace. Use the classic program instead.");
     }
-    // Always in quotes: for a bare name that is not found, Windows goes on to try the name joined
-    // with the words after it, and an argument could become the program.
-    let mut line = format!("\"{exe}\"");
-    for a in args {
-        line.push(' ');
-        line.push_str(&crate::quote_arg(a));
-    }
-    Ok(line)
+    crate::line_for(exe, args)
 }
 
 #[allow(clippy::too_many_arguments)]

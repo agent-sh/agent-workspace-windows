@@ -102,6 +102,27 @@ pub fn quote_arg(a: &str) -> String {
     out
 }
 
+/// `program` in quotes, then its arguments as that program reads them.
+/// The program is always quoted: for a bare name that is not found, Windows goes on to try the
+/// name joined with the words after it, and an argument could become the program.
+pub fn line_for(program: &str, args: &[String]) -> Result<String> {
+    let name = program.rsplit(['\\', '/']).next().unwrap_or(program).trim_end_matches(['.', ' ']).to_ascii_lowercase();
+    let mut line = format!("\"{program}\"");
+    for a in args {
+        line.push(' ');
+        if matches!(name.as_str(), "cmd" | "cmd.exe") {
+            // cmd.exe knows no \" and drops one outer pair of quotes after /c or /k.
+            line.push_str(&if a.contains(' ') || a.is_empty() { format!("\"{a}\"") } else { a.clone() });
+            continue;
+        }
+        if (name.ends_with(".bat") || name.ends_with(".cmd")) && a.contains(|c: char| c.is_control() || "\"%&|<>^!".contains(c)) {
+            return Err(Refused(format!("{a:?} cannot be an argument of a batch file: cmd.exe reads it again and could start another program from it")).into());
+        }
+        line.push_str(&quote_arg(a));
+    }
+    Ok(line)
+}
+
 /// A Microsoft Store app alias: it would open on the user's own desktop.
 pub fn store_alias(path: &str) -> bool {
     path.to_ascii_lowercase().replace('/', "\\").contains(r"\windowsapps\")
@@ -208,6 +229,16 @@ mod tests {
         assert!(Permissions::default().check_app(r"C:\Program Files\a b.exe").is_ok());
         assert!(Permissions::default().check_app(r"\\?\C:\Autodesk\Revit.exe").is_ok());
         assert!(Permissions::default().check_app(r"C:\Autodesk\Rev?t.exe").is_err());
+    }
+
+    #[test]
+    fn cmd_and_batch_files_have_their_own_rules() {
+        let line = |c: &str, a: &[&str]| line_for(c, &a.iter().map(|x| x.to_string()).collect::<Vec<_>>());
+        assert_eq!(line("cmd.exe", &["/c", r#""C:\Program Files\App\a.exe" -x"#]).unwrap(), r#""cmd.exe" /c ""C:\Program Files\App\a.exe" -x""#);
+        assert_eq!(line(r"C:\w\build.cmd", &["a b", "8080"]).unwrap(), r#""C:\w\build.cmd" "a b" 8080"#);
+        for no in ["&calc.exe", r#"x" &calc.exe"#, "%COMSPEC%", "a|b"] {
+            assert!(line(r"C:\w\build.cmd", &[no]).is_err(), "{no}");
+        }
     }
 
     #[test]

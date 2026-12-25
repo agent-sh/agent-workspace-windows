@@ -40,16 +40,7 @@ fn n(v: &Value, k: &str) -> Option<i64> {
 /// The program a terminal step starts, and its arguments. The allowlist check and the start both
 /// read them here, so they cannot disagree.
 pub fn program_of(step: &Value) -> Result<(String, Vec<String>)> {
-    let mut argv = vec![];
-    match step.get("command") {
-        None | Some(Value::Null) => {}
-        Some(Value::Array(a)) => {
-            for x in a {
-                argv.push(x.as_str().ok_or_else(|| anyhow!("every item of command must be text, and {x} is not"))?.to_string());
-            }
-        }
-        Some(_) => bail!("command must be an array: the program, then each argument"),
-    }
+    let mut argv = crate::actions::words(step, "command")?;
     if argv.is_empty() {
         return Ok((s(step, "terminal_program").unwrap_or("cmd.exe").to_string(), argv));
     }
@@ -339,7 +330,9 @@ mod tests {
         assert_eq!(p(json!({"command": ["a.exe", "-x"]})).unwrap(), ("a.exe".to_string(), vec!["-x".to_string()]));
         assert_eq!(p(json!({"terminal_program": "pwsh.exe"})).unwrap().0, "pwsh.exe");
         assert_eq!(p(json!({"command": []})).unwrap().0, "cmd.exe");
-        assert!(p(json!({"command": [1, "b.exe"], "terminal_program": "a.exe"})).is_err());
+        assert_eq!(p(json!({"command": ["a.exe", "--port", 8080]})).unwrap().1, ["--port", "8080"]);
+        assert_eq!(p(json!({"command": [1, "b.exe"], "terminal_program": "a.exe"})).unwrap().0, "1");
+        assert!(p(json!({"command": [null, "b.exe"], "terminal_program": "a.exe"})).is_err());
         assert!(p(json!({"command": "a.exe"})).is_err());
     }
 }

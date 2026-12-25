@@ -201,6 +201,7 @@ pub fn start_apart(what: &str, id: &str, place: Option<(&str, &Job)>, env: &[(St
     }
     let mut code = 0u32;
     let mut refused = 0u32;
+    let mut late = false;
     unsafe {
         if place.is_some_and(|(_, job)| AssignProcessToJobObject(job.0, pi.hProcess) == 0) {
             refused = last_error();
@@ -211,12 +212,19 @@ pub fn start_apart(what: &str, id: &str, place: Option<(&str, &Job)>, env: &[(St
         // Up to 5 s of it is the wait until the new program is ready for input.
         if WaitForSingleObject(pi.hProcess, 30_000) == WAIT_OBJECT_0 {
             GetExitCodeProcess(pi.hProcess, &mut code);
+        } else {
+            // It must not start the program later, when nobody waits for it.
+            late = true;
+            TerminateProcess(pi.hProcess, 1);
         }
         CloseHandle(pi.hThread);
         CloseHandle(pi.hProcess);
     }
     if refused != 0 {
         bail!("AssignProcessToJobObject failed: error {refused}");
+    }
+    if late {
+        bail!("{what} did not start within 30 s");
     }
     // Process ids are multiples of 4; 1 is a copy that was ended, 101 one that panicked.
     if code == 0 || code % 4 != 0 {

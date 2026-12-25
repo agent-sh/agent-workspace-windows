@@ -359,6 +359,8 @@ pub fn launch(id: &str, command: &str, args: &[String], cwd: Option<&str>, name:
     let app_id = format!("app-{}", m.next_app);
     let (out, err) = log_paths(id, &app_id)?;
     let spec = ProgramStart { line: line.clone(), cwd: cwd.map(String::from), env: with_attach_env(&m, env), out: out.clone(), err: err.clone() };
+    // Numbers start again in a fresh workspace: an old log must not pass for this start's error.
+    let _ = fs::remove_file(&err);
     let res = win::start_apart("program", id, Some((&m.desktop, &job)), &[(START_ENV.into(), serde_json::to_string(&spec)?)]);
     if let Some(had) = restore {
         std::thread::sleep(Duration::from_secs(4));

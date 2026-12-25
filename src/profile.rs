@@ -111,7 +111,7 @@ pub fn validate(p: &WorkspaceProfile, perms: &Permissions) -> Result<Vec<String>
     for (i, a) in p.startup_apps.iter().enumerate() {
         let exe = a.command.first().ok_or_else(|| anyhow!("startup_apps[{i}].command is empty"))?;
         perms.check_app(exe)?;
-        if exe.to_ascii_lowercase().contains(r"\windowsapps\") {
+        if crate::store_alias(exe) {
             bail!("startup_apps[{i}] is a Microsoft Store app alias; Store apps open on the user's desktop");
         }
         if !exe.contains('\\') && !exe.contains('/') {
@@ -299,10 +299,10 @@ pub fn check(p: &WorkspaceProfile, perms: &Permissions) -> Value {
         let exe = cmd.first().cloned().unwrap_or_default();
         // A program inside the workspace state folder can only be checked once the workspace exists.
         let in_workspace = exe.contains("{workspace_dir}");
-        let found = if in_workspace { None } else { find_program(&exe) };
+        let found = if in_workspace { None } else { crate::program(&exe).ok().and_then(find_program) };
         let allowed = perms.check_app(&exe).is_ok();
         // Store app aliases are often short names on PATH: look at the resolved path too.
-        let store = exe.to_ascii_lowercase().contains(r"\windowsapps\") || found.as_ref().map(|p| p.to_string_lossy().to_ascii_lowercase().contains(r"\windowsapps\")).unwrap_or(false);
+        let store = crate::store_alias(&exe) || found.as_ref().map(|p| crate::store_alias(&p.to_string_lossy())).unwrap_or(false);
         let browser = cmd.iter().any(|a| a.starts_with("--remote-debugging-port"));
         let udd = cmd.iter().find_map(|a| a.strip_prefix("--user-data-dir=")).map(String::from);
         if found.is_none() && !in_workspace {

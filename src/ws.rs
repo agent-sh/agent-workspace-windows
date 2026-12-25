@@ -304,17 +304,15 @@ pub fn command_line(command: &str, args: &[String], allow: &crate::Permissions) 
     allow.check_app(exe)?;
     // Also catch aliases given by short name, such as python.exe found in ...\WindowsApps on PATH.
     let resolved = if exe.contains('\\') || exe.contains('/') { None } else { crate::profile::find_program(exe) };
-    if exe.to_ascii_lowercase().contains(r"\windowsapps\") || resolved.map(|p| p.to_string_lossy().to_ascii_lowercase().contains(r"\windowsapps\")).unwrap_or(false) {
+    if crate::store_alias(exe) || resolved.map(|p| crate::store_alias(&p.to_string_lossy())).unwrap_or(false) {
         bail!("{exe} is a Microsoft Store app alias; Store apps open on the user's own desktop, not in the workspace. Use the classic program instead.");
     }
-    let mut line = if exe.contains(char::is_whitespace) { format!("\"{exe}\"") } else { exe.to_string() };
+    // Always in quotes: for a bare name that is not found, Windows goes on to try the name joined
+    // with the words after it, and an argument could become the program.
+    let mut line = format!("\"{exe}\"");
     for a in args {
-        if a.contains(' ') || a.is_empty() {
-            line.push_str(&format!(" \"{a}\""));
-        } else {
-            line.push(' ');
-            line.push_str(a);
-        }
+        line.push(' ');
+        line.push_str(&crate::quote_arg(a));
     }
     Ok(line)
 }
@@ -884,6 +882,16 @@ mod tests {
         max_depth: Option<usize>,
         #[serde(flatten)]
         window: WindowMatch,
+    }
+
+    #[test]
+    fn the_program_is_always_quoted_and_arguments_stay_apart() {
+        let p = crate::Permissions { configured: true, path: None, apps: vec!["revit.exe".into()], restricted: true };
+        let line = |c: &str, a: &[&str]| command_line(c, &a.iter().map(|x| x.to_string()).collect::<Vec<_>>(), &p);
+        assert_eq!(line(r"C:\nope\revit.exe", &[r"\..\..\Windows\System32\cmd.exe", "/c"]).unwrap(), r#""C:\nope\revit.exe" \..\..\Windows\System32\cmd.exe /c"#);
+        assert_eq!(line(r#""C:\Program Files\Revit.exe""#, &[r"C:\My Files\", "x"]).unwrap(), r#""C:\Program Files\Revit.exe" "C:\My Files\\" x"#);
+        assert!(line(r#""C:\Windows\cmd.exe" "C:\revit.exe""#, &[]).is_err());
+        assert!(line("C:/Users/x/AppData/Local/Microsoft/WindowsApps/revit.exe", &[]).is_err());
     }
 
     #[test]

@@ -72,10 +72,39 @@ pub fn program(command: &str) -> Result<&str> {
     if exe.is_empty() {
         bail!("the command names no program");
     }
-    if exe.chars().any(|c| c.is_control() || matches!(c, '"' | '<' | '>' | '|' | '*' | '?')) {
+    // \\?\ in front of a long or canonical path is part of it; a ? anywhere else is not.
+    if exe.strip_prefix(r"\\?\").unwrap_or(exe).chars().any(|c| c.is_control() || matches!(c, '"' | '<' | '>' | '|' | '*' | '?')) {
         return Err(Refused(format!("{command:?} is not one program: give its path alone, and its arguments in args (in a terminal, as further items of command)")).into());
     }
     Ok(exe)
+}
+
+/// One argument as Windows programs read it back: quoted when it has to be, with the backslashes
+/// before a quote doubled.
+pub fn quote_arg(a: &str) -> String {
+    if !a.is_empty() && !a.contains(|c: char| c.is_whitespace() || c == '"') {
+        return a.to_string();
+    }
+    let (mut out, mut slashes) = (String::from("\""), 0);
+    for c in a.chars() {
+        match c {
+            '\\' => slashes += 1,
+            '"' => {
+                out.push_str(&"\\".repeat(slashes + 1));
+                slashes = 0;
+            }
+            _ => slashes = 0,
+        }
+        out.push(c);
+    }
+    out.push_str(&"\\".repeat(slashes));
+    out.push('"');
+    out
+}
+
+/// A Microsoft Store app alias: it would open on the user's own desktop.
+pub fn store_alias(path: &str) -> bool {
+    path.to_ascii_lowercase().replace('/', "\\").contains(r"\windowsapps\")
 }
 
 impl Permissions {
@@ -177,5 +206,14 @@ mod tests {
     fn a_name_that_is_not_one_program_is_refused_without_an_allowlist_too() {
         assert!(Permissions::default().check_app(r#""a.exe" "b.exe""#).is_err());
         assert!(Permissions::default().check_app(r"C:\Program Files\a b.exe").is_ok());
+        assert!(Permissions::default().check_app(r"\\?\C:\Autodesk\Revit.exe").is_ok());
+        assert!(Permissions::default().check_app(r"C:\Autodesk\Rev?t.exe").is_err());
+    }
+
+    #[test]
+    fn an_argument_comes_back_whole() {
+        for (a, q) in [("plain", "plain"), ("", r#""""#), ("a b", r#""a b""#), (r"C:\a b\", r#""C:\a b\\""#), (r#"{"a":1}"#, r#""{\"a\":1}""#), ("a\tb", "\"a\tb\""), (r"C:\a\", r"C:\a\")] {
+            assert_eq!(quote_arg(a), q);
+        }
     }
 }

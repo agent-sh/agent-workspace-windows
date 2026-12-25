@@ -1676,11 +1676,8 @@ impl Server {
         if let Some(b) = self.guard_unless(p.dry_run) {
             return b;
         }
-        let argv = p.command.clone().unwrap_or_default();
-        let shell = p.terminal_program.clone().unwrap_or_else(|| "cmd.exe".into());
-        let (exe, args) = if argv.is_empty() { (shell, vec![]) } else { (argv[0].clone(), argv[1..].to_vec()) };
         if p.dry_run.unwrap_or(false) {
-            return match ws::command_line(&exe, &args, &self.perms) {
+            return match crate::term::program_of(&step_of("run_in_terminal", &p)).and_then(|(exe, args)| ws::command_line(&exe, &args, &self.perms)) {
                 Ok(line) => text(json!({"dry_run": true, "would_run": line, "terminal_id": p.terminal_id, "cwd": p.cwd, "size": [p.cols.unwrap_or(120), p.rows.unwrap_or(30)], "backend": "ConPTY in the workspace daemon"})),
                 Err(e) => fail(e),
             };

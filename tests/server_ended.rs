@@ -52,11 +52,38 @@ impl Server {
     }
 }
 
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// Ends the workspace and removes the test's state, also when a check fails.
+struct Cleanup {
+    home: std::path::PathBuf,
+    id: String,
+}
+
+impl Drop for Cleanup {
+    fn drop(&mut self) {
+        Server::start(&self.home).tool("workspace_stop", json!({"id": self.id}));
+        std::thread::sleep(Duration::from_secs(1));
+        let _ = std::fs::remove_dir_all(&self.home);
+    }
+}
+
+fn is_ours(pid: &Value) -> bool {
+    let out = Command::new("tasklist").args(["/FI", &format!("PID eq {pid}"), "/NH"]).output().unwrap();
+    String::from_utf8_lossy(&out.stdout).contains("agent-workspace")
+}
+
 #[test]
 fn a_workspace_outlives_a_server_ended_with_its_process_tree() {
     let home = std::env::temp_dir().join(format!("agentws-test-{}", std::process::id()));
     std::fs::create_dir_all(&home).unwrap();
     let id = format!("outlive{}", std::process::id());
+    let _cleanup = Cleanup { home: home.clone(), id: id.clone() };
     let mut a = Server::start(&home);
     let started = a.tool("workspace_start", json!({"id": id, "acknowledge_hidden_workspace": true, "open_viewer": true}));
     assert_eq!(started["daemon"], "running", "{started}");
@@ -65,6 +92,10 @@ fn a_workspace_outlives_a_server_ended_with_its_process_tree() {
     let before = a.tool("workspace_status", json!({"id": id}));
     assert_eq!(before["apps"][0]["running"], true, "{before}");
 
+    let log = std::fs::read_to_string(home.join("agent-workspace-windows").join(&id).join("events.jsonl")).unwrap();
+    let daemon = log.lines().map(|l| serde_json::from_str::<Value>(l).unwrap()).find(|e| e["kind"] == "daemon_start").unwrap()["detail"]["pid"].clone();
+    assert!(is_ours(&daemon) && is_ours(&started["viewer"]["pid"]));
+
     let ended = Command::new("taskkill").args(["/T", "/F", "/PID", &a.child.id().to_string()]).output().unwrap();
     assert!(ended.status.success(), "{ended:?}");
     a.child.wait().unwrap();
@@ -72,14 +103,9 @@ fn a_workspace_outlives_a_server_ended_with_its_process_tree() {
 
     let mut b = Server::start(&home);
     let after = b.tool("workspace_status", json!({"id": id}));
-    let viewer_runs = {
-        let out = Command::new("tasklist").args(["/FI", &format!("PID eq {}", started["viewer"]["pid"]), "/NH"]).output().unwrap();
-        String::from_utf8_lossy(&out.stdout).contains("agent-workspace")
-    };
-    b.tool("workspace_stop", json!({"id": id}));
-    let _ = b.child.kill();
     assert_eq!(after["live"], true, "{after}");
     assert_eq!(after["apps"][0]["running"], true, "{after}");
     assert_eq!(after["apps"][0]["pid"], before["apps"][0]["pid"]);
-    assert!(viewer_runs, "the viewer went with the server");
+    assert!(is_ours(&daemon), "the daemon went with the server");
+    assert!(is_ours(&started["viewer"]["pid"]), "the viewer went with the server");
 }

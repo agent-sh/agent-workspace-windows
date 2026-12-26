@@ -231,6 +231,33 @@ pub fn check_fields(step: &Value) -> Result<()> {
     if let Some((k, _)) = given.iter().find(|(k, v)| !v.is_null() && !known(k)) {
         bail!("{action} has no field {k:?}; it takes {}", if own.is_empty() { "none".to_string() } else { own.join(", ") });
     }
+    // Only the names: a value may still be a recipe's placeholder.
+    if let Some(w) = given.get("window").filter(|w| !w.is_null()) {
+        ws::plain_window(&mut w.clone())?;
+    }
+    Ok(())
+}
+
+/// Refuse values that no run could take, once a recipe's placeholders are filled in.
+pub fn check_values(step: &Value) -> Result<()> {
+    let action = s(step, "action").unwrap_or("").to_ascii_lowercase();
+    let own = fields_of(&action).unwrap_or_default();
+    if own.contains(&"window") {
+        window_match(step)?;
+    }
+    if action == "keys" && !s(step, "keys").is_some_and(is_chord) {
+        plain_run(step)?;
+    } else if own.contains(&"repeat") {
+        repeat_of(step)?;
+    }
+    Ok(())
+}
+
+/// A run of single keys takes no repeat and no modifiers.
+fn plain_run(step: &Value) -> Result<()> {
+    if repeat_of(step)? != 1 || !modifiers(step)?.is_empty() {
+        bail!("keys {:?} are pressed one after the other, once each: repeat and modifiers need \"key\", or a chord such as \"ctrl+z\"", s(step, "keys").unwrap_or(""));
+    }
     Ok(())
 }
 
@@ -425,6 +452,7 @@ pub fn run(id: &str, step: &Value, ctx: &mut Ctx, perms: &Permissions) -> Result
             // A run of plain keys, such as a Revit shortcut "VG" or "ZF".
             let (_m, _d, mut w) = target(id, step, ctx)?;
             let seq = s(step, "keys").ok_or_else(|| anyhow!("keys needs \"keys\""))?;
+            plain_run(step)?;
             if seq.chars().all(|c| c.is_ascii_alphabetic()) {
                 w = main_of_panel(step, &_d, w);
             }
@@ -1268,6 +1296,21 @@ mod tests {
         for (n, reads) in [(json!(1), Some(1)), (json!("3"), Some(3)), (json!(4000), Some(4000)), (Value::Null, Some(1)), (json!(0), None), (json!(4001), None), (json!(4_294_967_295u32), None), (json!(1.5), None)] {
             assert_eq!(repeat_of(&json!({"action": "key", "key": "down", "repeat": n})).ok(), reads, "repeat {n}");
         }
+    }
+
+    #[test]
+    fn a_run_of_letters_does_not_pass_over_repeat_or_modifiers() {
+        for (step, fine) in [
+            (json!({"action": "keys", "keys": "VG"}), true),
+            (json!({"action": "keys", "keys": "VG", "repeat": 1, "modifiers": []}), true),
+            (json!({"action": "keys", "keys": "VG", "repeat": 2}), false),
+            (json!({"action": "keys", "keys": "VG", "repeat": -1}), false),
+            (json!({"action": "keys", "keys": "s", "modifiers": ["ctrl"]}), false),
+        ] {
+            assert_eq!(plain_run(&step).is_ok(), fine, "{step}");
+            assert_eq!(check_values(&step).is_ok(), fine, "{step}");
+        }
+        assert!(check_values(&json!({"action": "keys", "keys": "ctrl+z", "repeat": 3})).is_ok());
     }
 
     #[test]

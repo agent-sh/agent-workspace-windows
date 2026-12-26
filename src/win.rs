@@ -344,11 +344,27 @@ fn started_as(pid: u32, start: Start, access: u32) -> Option<ProcessHandle> {
 /// When the process that has this pid now was made (see times): 0 when there is none, None when
 /// Windows does not say.
 pub fn made(pid: u32) -> Option<u64> {
+    made_where(pid, |_| true)
+}
+
+fn made_where(pid: u32, fits: impl FnOnce(HANDLE) -> bool) -> Option<u64> {
     let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
     if h.is_null() {
         return (last_error() == ERROR_INVALID_PARAMETER).then_some(0);
     }
-    times(ProcessHandle(h).0).map(|t| t[0])
+    let h = ProcessHandle(h);
+    if fits(h.0) {
+        times(h.0).map(|t| t[0])
+    } else {
+        Some(0)
+    }
+}
+
+/// The same for a program that was started in a job: 0 also when the pid is by now that of a
+/// process outside it.
+pub fn made_in(job: &Job, pid: u32) -> Option<u64> {
+    let mut inside = 0;
+    made_where(pid, |h| unsafe { IsProcessInJob(h, job.0, &mut inside) == 0 || inside != 0 })
 }
 
 struct ProcessHandle(HANDLE);

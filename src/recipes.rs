@@ -21,7 +21,7 @@ pub struct BatchOut {
 }
 
 /// Why no further step may run now: live control is not active, or the workspace was stopped.
-fn halted(id: &str) -> Option<String> {
+pub fn halted(id: &str) -> Option<String> {
     if let Some(why) = crate::server::blocked() {
         return Some(why);
     }
@@ -79,7 +79,7 @@ pub fn batch(id: &str, steps: &[Value], stop_on_error: bool, screenshot_at_end: 
         bail!("at most 200 steps per batch");
     }
     // A step with a bad condition or a field nobody reads is refused before anything runs.
-    let rules = steps.iter().enumerate().map(|(n, s)| rules_of(s).map_err(|e| anyhow!("step {n}: {e}"))).collect::<Result<Vec<_>>>()?;
+    let rules = steps.iter().enumerate().map(|(n, s)| actions::check_values(s).and_then(|_| rules_of(s)).map_err(|e| anyhow!("step {n}: {e}"))).collect::<Result<Vec<_>>>()?;
     let mut ctx = Ctx { recordable, ..Default::default() };
     let mut results = vec![];
     let mut all_ok = true;
@@ -608,6 +608,26 @@ mod tests {
         assert_eq!((kept.runs, kept.fails, ws::get_clipboard(&ws.id).unwrap().as_str()), (3, 0, ""));
         let r = Recipe { name: "new".into(), ..kept };
         assert!(save(None, &dir.0, r, None, false).unwrap_err().to_string().starts_with("step 1: close_window has no field"));
+    }
+
+    #[test]
+    fn a_target_or_repeat_that_cannot_be_read_stops_everything_before_it() {
+        let ws = crate::testkit::Workspace::on_paper("badvalue", false, vec![]);
+        for (bad, why) in [
+            (json!({"action": "close_window", "window": {"name": "Options"}}), "no field \"name\""),
+            (json!({"action": "close_window", "window": {"window_id": "the form"}}), "window_id must be a whole number"),
+            (json!({"action": "click", "x": 1, "y": 2, "pid": "excel"}), "pid must be a whole number"),
+            (json!({"action": "key", "key": "down", "repeat": 0}), "repeat must be"),
+            (json!({"action": "keys", "keys": "VG", "repeat": 3}), "\"VG\""),
+        ] {
+            let e = batch(&ws.id, &[json!({"action": "set_clipboard", "text": "ran"}), bad.clone()], true, false, None, &Permissions::default(), false).map(|b| b.report).map_err(|e| e.to_string());
+            assert!(e.as_ref().is_err_and(|e| e.starts_with("step 1: ") && e.contains(why)), "{bad}: {e:?}");
+            assert_eq!(ws::get_clipboard(&ws.id).unwrap(), "", "{bad}: the step before it ran");
+        }
+        // Saved with a wrong name in "window"; a placeholder there is filled in later.
+        assert!(rules_of(&json!({"action": "close_window", "window": {"name": "Options"}})).is_err());
+        assert!(rules_of(&json!({"action": "close_window", "window": {"window_id": "{{id}}"}})).is_ok());
+        assert!(rules_of(&json!({"action": "close_window", "window": "{{title}}"})).is_ok());
     }
 
     #[test]

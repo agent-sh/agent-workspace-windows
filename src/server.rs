@@ -1758,7 +1758,7 @@ impl Server {
         let id = id_of(&p.id);
         let r = (|| -> anyhow::Result<Value> {
             let m = ws::load(&id)?;
-            let a = ws::find_app(&m, &p.app_id)?;
+            let a = ws::live_app(&m, &p.app_id)?;
             let t0 = std::time::Instant::now();
             let timeout = p.timeout_ms.unwrap_or(30_000);
             let mut code = if a.runs() { win::wait_pid(a.pid, timeout).unwrap_or(None) } else { None };
@@ -2304,6 +2304,20 @@ mod tests {
         assert!(paused.contains("the user set live control to paused") && paused.contains("paused from the viewer"), "{paused}");
         let broken = blocked_by(&state("")).unwrap();
         assert!(broken.contains("control.json cannot be read") && !broken.contains("the user set"), "nobody set it: {broken}");
+    }
+
+    #[test]
+    fn waiting_by_name_means_the_start_that_still_runs() {
+        // The second start handed over to the first one and ended.
+        let first = ws::App { started: ws::now(), ..app("app-1", "excel", std::process::id()) };
+        let ws = Workspace::on_paper("waitagain", false, vec![first, app("app-2", "excel", 4_000_000_000)]);
+        let wait = |app_id: &str| -> Value {
+            let p = WaitAppParams { id: Some(ws.id.clone()), app_id: app_id.into(), timeout_ms: Some(50), kill_on_timeout: None };
+            serde_json::from_str(&Server { perms: Permissions::default() }.workspace_wait_app(Parameters(p)).content[0].as_text().unwrap().text).unwrap()
+        };
+        let (by_name, by_id) = (wait("excel"), wait("app-2"));
+        assert_eq!((&by_name["app_id"], &by_name["exited"]), (&json!("app-1"), &json!(false)), "{by_name}");
+        assert_eq!(by_id["exited"], true, "{by_id}");
     }
 
     #[test]

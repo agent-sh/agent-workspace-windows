@@ -305,7 +305,7 @@ fn list_one(dir: &std::path::Path) -> Vec<Value> {
         for e in rd.flatten() {
             let p = e.path();
             if p.extension().map(|x| x == "json").unwrap_or(false) {
-                if let Ok(r) = fs::read_to_string(&p).map_err(anyhow::Error::from).and_then(|s| parse(&s)) {
+                if let Ok(r) = fs::read_to_string(&p).map_err(anyhow::Error::from).and_then(|s| parse(&s, &p.file_stem().unwrap_or_default().to_string_lossy())) {
                     out.push(json!({"name": r.name, "use_when": r.use_when, "params": r.params, "steps": r.steps.len(), "runs": r.runs, "fails": r.fails, "broken": r.fails_in_a_row >= 2, "last_ok": r.last_ok}));
                 }
             }
@@ -326,14 +326,20 @@ pub fn get(dir: &std::path::Path, name: &str) -> Result<Recipe> {
 fn find(dir: &std::path::Path, name: &str) -> Result<Option<Recipe>> {
     let p = path_of(dir, name)?;
     match fs::read_to_string(&p) {
-        Ok(s) => parse(&s).map(Some).map_err(|e| anyhow!("{} is not a valid recipe: {e}", p.display())),
+        Ok(s) => parse(&s, &slug(name)?).map(Some).map_err(|e| anyhow!("{} is not a valid recipe: {e}", p.display())),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => bail!("could not read {}: {e}", p.display()),
     }
 }
 
-fn parse(s: &str) -> Result<Recipe> {
-    Ok(serde_json::from_str(s.trim_start_matches('\u{feff}'))?)
+/// The recipe in a file. The name of the file is the one it is run and saved under, so it wins
+/// over another name inside, as in a copy of a recipe.
+fn parse(s: &str, stem: &str) -> Result<Recipe> {
+    let mut r: Recipe = serde_json::from_str(s.trim_start_matches('\u{feff}'))?;
+    if slug(&r.name).ok() != Some(stem.to_lowercase()) {
+        r.name = stem.to_string();
+    }
+    Ok(r)
 }
 
 pub fn put(dir: &std::path::Path, r: &Recipe) -> Result<PathBuf> {
@@ -639,6 +645,25 @@ mod tests {
         // Asked for, it is written over: that is how the agent repairs it.
         assert!(save(None, &dir.0, recipe("export", json!({"action": "wait"})), None, true).unwrap().2);
         assert_eq!(get(&dir.0, "export").unwrap().steps[0]["action"], "wait");
+    }
+
+    #[test]
+    fn running_a_copy_leaves_the_original_alone() {
+        let dir = Folder::new("copy");
+        let on = Workspace::on_paper("recipecopy", false, vec![]);
+        put(&dir.0, &recipe("a", json!({"action": "wait", "ms": 1}))).unwrap();
+        // b.json is a copy of a.json with another step; the name inside is still "a".
+        fs::write(dir.0.join("b.json"), serde_json::to_string(&recipe("a", json!({"action": "wait", "ms": 2}))).unwrap()).unwrap();
+        assert!(play(&on.id, &dir, "b").unwrap().ok);
+        assert_eq!(get(&dir.0, "a").unwrap().steps[0]["ms"], 1, "running b replaced a.json with the steps of b");
+        assert_eq!(get(&dir.0, "b").unwrap().runs, 1);
+        // Both can be seen and run.
+        let mut names: Vec<String> = list(&dir.0).iter().map(|r| r["name"].as_str().unwrap().to_string()).collect();
+        names.sort();
+        assert_eq!(names, ["a", "b"]);
+        // A name that is only written another way than its file stays as it was given.
+        put(&dir.0, &recipe("Export PDF", json!({"action": "wait", "ms": 1}))).unwrap();
+        assert_eq!(get(&dir.0, "export pdf").unwrap().name, "Export PDF");
     }
 
     #[test]

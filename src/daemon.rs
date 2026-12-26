@@ -102,15 +102,34 @@ fn connect(id: &str, wait: Duration) -> Result<std::fs::File> {
     }
 }
 
+/// How long an answer may take. A ping is answered at once. The longest step known is a walk
+/// through all controls of a large program, more than a minute; one that takes much longer, and
+/// was not told to wait, will not end by itself.
+fn patience(req: &Value) -> Duration {
+    let Some(step) = req.get("step") else { return Duration::from_secs(10) };
+    let told = |k: &str| step.get(k).and_then(|v| v.as_u64().or_else(|| v.as_str()?.trim().parse().ok())).unwrap_or(0);
+    let keys = step["keys"].as_array().map_or(0, |k| k.len() as u64);
+    Duration::from_secs(180) + Duration::from_millis(told("timeout_ms").saturating_add(told("wait_ms")).saturating_add(told("delay_ms").saturating_mul(keys)))
+}
+
 /// Send one request to the daemon and read its answer.
 pub fn call(id: &str, req: &Value, wait: Duration) -> Result<Value> {
+    call_within(id, req, wait, patience(req))
+}
+
+fn call_within(id: &str, req: &Value, wait: Duration, patience: Duration) -> Result<Value> {
     let f = connect(id, wait)?;
     let mut w = f.try_clone()?;
     writeln!(w, "{req}")?;
     w.flush()?;
-    let mut r = BufReader::new(f);
-    let mut line = String::new();
-    r.read_line(&mut line)?;
+    // A pipe has no read timeout. A thread that is left behind ends with the daemon's answer, or
+    // with the daemon.
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut line = String::new();
+        let _ = tx.send(BufReader::new(f).read_line(&mut line).map(|_| line));
+    });
+    let line = rx.recv_timeout(patience).map_err(|_| anyhow!("the workspace daemon did not answer within {} s; the step may still be running. If every step fails like this, workspace_stop ends it", patience.as_secs()))??;
     Ok(serde_json::from_str(line.trim())?)
 }
 
@@ -126,4 +145,32 @@ pub fn ensure(m: &ws::Manifest) -> Result<()> {
     call(&m.id, &json!({"ping": 1}), Duration::from_secs(5)).map_err(|e| anyhow!("daemon (pid {pid}) did not answer: {e}"))?;
     ws::event(&m.id, "daemon_start", json!({"pid": pid}));
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testkit::within;
+
+    #[test]
+    fn a_daemon_that_never_answers_is_given_up() {
+        let id = format!("silent{}", std::process::id());
+        let name = win::wide(&pipe_name(&id));
+        let pipe = unsafe { CreateNamedPipeW(name.as_ptr(), PIPE_ACCESS_DUPLEX, PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT, 1, 1 << 16, 1 << 16, 0, std::ptr::null()) };
+        assert_ne!(pipe, INVALID_HANDLE_VALUE);
+        let req = json!({"ping": 1});
+        let r = within(Duration::from_secs(5), move || call_within(&id, &req, Duration::from_secs(1), Duration::from_millis(300)));
+        unsafe { CloseHandle(pipe) };
+        assert!(r.as_ref().is_some_and(|r| r.as_ref().is_err_and(|e| e.to_string().contains("did not answer"))), "{r:?}");
+    }
+
+    #[test]
+    fn a_step_that_was_told_to_wait_gets_that_time_too() {
+        let s = |step: Value| patience(&json!({"step": step})).as_secs();
+        assert_eq!(s(json!({"action": "click"})), 180);
+        assert_eq!(s(json!({"action": "ui_wait", "timeout_ms": 600_000})), 780);
+        assert_eq!(s(json!({"action": "ui_wait", "timeout_ms": "60000"})), 240);
+        assert_eq!(s(json!({"action": "terminal_input", "keys": ["Up", "Up", "Enter"], "delay_ms": 2000})), 186);
+        assert_eq!(patience(&json!({"ping": 1})).as_secs(), 10);
+    }
 }

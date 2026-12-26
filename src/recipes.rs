@@ -7,7 +7,7 @@
 use crate::actions::{self, Ctx};
 use crate::ws::{self, Shot};
 use crate::Permissions;
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{anyhow, bail, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::fs;
@@ -267,7 +267,7 @@ pub fn draft(id: &str, goal: &str, since: u64) -> Result<Kept> {
         strip_session_ids(s);
     }
     let now = ws::now();
-    let old = get_one(&drafts(&dir), &name).ok();
+    let old = find(&drafts(&dir), &name)?;
     let by_position = steps.iter().any(|s| ["x", "x1", "from_x"].iter().any(|k| !s[*k].is_null()));
     let r = Recipe {
         name: name.clone(),
@@ -305,7 +305,7 @@ fn list_one(dir: &std::path::Path) -> Vec<Value> {
         for e in rd.flatten() {
             let p = e.path();
             if p.extension().map(|x| x == "json").unwrap_or(false) {
-                if let Ok(r) = fs::read_to_string(&p).map_err(anyhow::Error::from).and_then(|s| Ok(serde_json::from_str::<Recipe>(&s)?)) {
+                if let Ok(r) = fs::read_to_string(&p).map_err(anyhow::Error::from).and_then(|s| parse(&s)) {
                     out.push(json!({"name": r.name, "use_when": r.use_when, "params": r.params, "steps": r.steps.len(), "runs": r.runs, "fails": r.fails, "broken": r.fails_in_a_row >= 2, "last_ok": r.last_ok}));
                 }
             }
@@ -315,16 +315,25 @@ fn list_one(dir: &std::path::Path) -> Vec<Value> {
 }
 
 pub fn get(dir: &std::path::Path, name: &str) -> Result<Recipe> {
-    if path_of(dir, name)?.exists() {
-        return get_one(dir, name);
+    if let Some(r) = find(dir, name)? {
+        return Ok(r);
     }
-    get_one(&drafts(dir), name).map_err(|_| anyhow::anyhow!("no recipe {name:?} in {}", dir.display()))
+    find(&drafts(dir), name)?.ok_or_else(|| anyhow!("no recipe {name:?} in {}", dir.display()))
 }
 
-fn get_one(dir: &std::path::Path, name: &str) -> Result<Recipe> {
+/// None when the folder has no such recipe. One that is there and cannot be read is an error, so
+/// that nobody takes its place for free.
+fn find(dir: &std::path::Path, name: &str) -> Result<Option<Recipe>> {
     let p = path_of(dir, name)?;
-    let s = fs::read_to_string(&p).with_context(|| format!("no recipe {name:?} in {}", dir.display()))?;
-    Ok(serde_json::from_str(&s)?)
+    match fs::read_to_string(&p) {
+        Ok(s) => parse(&s).map(Some).map_err(|e| anyhow!("{} is not a valid recipe: {e}", p.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => bail!("could not read {}: {e}", p.display()),
+    }
+}
+
+fn parse(s: &str) -> Result<Recipe> {
+    Ok(serde_json::from_str(s.trim_start_matches('\u{feff}'))?)
 }
 
 pub fn put(dir: &std::path::Path, r: &Recipe) -> Result<PathBuf> {
@@ -553,12 +562,14 @@ pub fn save(id: Option<&str>, dir: &std::path::Path, mut r: Recipe, from_events_
     for s in r.steps.iter_mut() {
         stripped |= strip_session_ids(s);
     }
-    let existing = get_one(dir, &r.name).ok();
-    if existing.is_some() && !replace {
-        bail!("recipe {:?} exists; pass replace=true to update it (its run counts are kept)", r.name);
-    }
+    let existing = match find(dir, &r.name) {
+        Ok(Some(_)) if !replace => bail!("recipe {:?} exists; pass replace=true to update it (its run counts are kept)", r.name),
+        Err(e) if !replace => bail!("{e}; repair the file, or pass replace=true to write over it"),
+        old => old,
+    };
+    let replaced = !matches!(existing, Ok(None));
     let now = ws::now();
-    if let Some(old) = &existing {
+    if let Ok(Some(old)) = &existing {
         r.runs = old.runs;
         r.fails = old.fails;
         r.last_ok = old.last_ok;
@@ -570,7 +581,7 @@ pub fn save(id: Option<&str>, dir: &std::path::Path, mut r: Recipe, from_events_
     r.updated = now;
     let p = put(dir, &r)?;
     let _ = fs::remove_file(path_of(&drafts(dir), &r.name)?);
-    Ok((p, r, existing.is_some(), stripped))
+    Ok((p, r, replaced, stripped))
 }
 
 #[cfg(test)]
@@ -608,6 +619,26 @@ mod tests {
             }
         }
         assert!(blamed.is_empty(), "no step ran, and the recipe is marked broken when the workspace was {blamed:?}");
+    }
+
+    #[test]
+    fn a_recipe_that_cannot_be_read_is_not_overwritten() {
+        let dir = Folder::new("unreadable");
+        let text = serde_json::to_string(&recipe("export", json!({"action": "key", "key": "enter"}))).unwrap();
+        let mut kept = vec![];
+        for (kind, old) in [("as saved", text.clone()), ("byte order mark", format!("\u{feff}{text}")), ("a comma too many", text.replace("}]", "},]"))] {
+            let file = dir.0.join("export.json");
+            fs::write(&file, &old).unwrap();
+            let r = save(None, &dir.0, recipe("export", json!({"action": "wait"})), None, false);
+            kept.push((kind, r.is_err() && fs::read_to_string(&file).unwrap() == old));
+        }
+        assert_eq!(kept, [("as saved", true), ("byte order mark", true), ("a comma too many", true)], "saved over without replace=true");
+        // The reply names what is wrong with the file.
+        let e = get(&dir.0, "export").unwrap_err().to_string();
+        assert!(e.contains("export.json is not a valid recipe") && e.contains("line 1"), "{e}");
+        // Asked for, it is written over: that is how the agent repairs it.
+        assert!(save(None, &dir.0, recipe("export", json!({"action": "wait"})), None, true).unwrap().2);
+        assert_eq!(get(&dir.0, "export").unwrap().steps[0]["action"], "wait");
     }
 
     #[test]

@@ -10,6 +10,9 @@ use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::System::Diagnostics::ToolHelp::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
+/// The name of this server in Claude's settings.
+const ENTRY: &str = "agent-workspace";
+
 /// What a build's setup says and sets up (AW_SETUP_PROFILE at build time; see build.rs).
 struct Profile {
     apps: Vec<String>,
@@ -110,15 +113,36 @@ fn write_config(cfg_path: &Path, exe: &Path, perm: &Path, recipes: &Path) -> Res
     let mut cfg = read_config(cfg_path)?.unwrap_or_else(|| json!({}));
     let servers = cfg.as_object_mut().unwrap().entry("mcpServers").or_insert_with(|| Value::Object(Map::new()));
     let servers = servers.as_object_mut().ok_or_else(|| anyhow!("mcpServers is not an object"))?;
-    servers.insert(
-        "agent-workspace".into(),
-        json!({
-            "command": exe,
-            "args": ["mcp", "--permissions", perm],
-            "env": {"AGENT_WORKSPACE_RECIPES": recipes}
-        }),
-    );
+    let entry = servers.entry(ENTRY).or_insert_with(|| json!({}));
+    set_up_entry(entry, exe, perm, recipes);
     save_config(cfg_path, &cfg)
+}
+
+/// Point the server's entry at this program. What the user set in it stays: a folder, a
+/// permissions file and any other argument, variable or field.
+fn set_up_entry(entry: &mut Value, exe: &Path, perm: &Path, recipes: &Path) {
+    if !entry.is_object() {
+        *entry = json!({});
+    }
+    entry["command"] = json!(exe);
+    if !entry["env"].is_object() {
+        entry["env"] = json!({});
+    }
+    let env = entry["env"].as_object_mut().unwrap();
+    env.entry("AGENT_WORKSPACE_RECIPES").or_insert_with(|| json!(recipes));
+    let limit_in_env = env.contains_key("AGENT_WORKSPACE_PERMISSIONS");
+    if !entry["args"].is_array() {
+        entry["args"] = json!([]);
+    }
+    let args = entry["args"].as_array_mut().unwrap();
+    if args.first() != Some(&json!("mcp")) {
+        args.insert(0, json!("mcp"));
+    }
+    // --permissions wins over the variable, so it must not join a limit the user set there.
+    let limit = limit_in_env || args.iter().filter_map(|a| a.as_str()).any(|a| a == "--permissions" || a.starts_with("--permissions="));
+    if !limit {
+        args.extend([json!("--permissions"), json!(perm)]);
+    }
 }
 
 /// Quit Claude Desktop and start it again so it loads the new server. Returns false if it could
@@ -229,6 +253,34 @@ mod tests {
             let kept = now == bytes || String::from_utf8_lossy(&now).contains("notes.exe");
             assert!(kept, "{kind}: the user's other server is gone, and setup said {r:?}. The file is now {}", String::from_utf8_lossy(&now));
             assert!(r.is_err(), "{kind}: setup did nothing and said that it worked");
+        }
+    }
+
+    #[test]
+    fn a_second_install_keeps_what_the_user_added_to_the_entry() {
+        let old = r#"{"mcpServers":{"agent-workspace":{"command":"C:\\old\\aw.exe","args":["mcp"],"env":{"AGENT_WORKSPACE_NOTES":"D:\\notes"}}}}"#;
+        let (r, now) = install_over(old.as_bytes());
+        r.unwrap();
+        let now: Value = serde_json::from_slice(&now).unwrap();
+        let entry = &now["mcpServers"]["agent-workspace"];
+        assert_eq!(entry["command"], r"C:\new\aw.exe");
+        assert_eq!(entry["env"]["AGENT_WORKSPACE_NOTES"], r"D:\notes", "{entry}");
+        // What this build needs and the entry did not have is added.
+        assert_eq!((&entry["args"], &entry["env"]["AGENT_WORKSPACE_RECIPES"]), (&json!(["mcp", "--permissions", r"C:\new\permissions.json"]), &json!(r"C:\new\recipes")));
+    }
+
+    #[test]
+    fn a_second_install_keeps_the_limit_and_the_folder_named_in_the_entry() {
+        for (args, env) in [
+            (json!(["mcp", "--permissions", r"D:\mine.json"]), json!({"AGENT_WORKSPACE_RECIPES": r"D:\recipes"})),
+            (json!(["mcp", r"--permissions=D:\mine.json"]), json!({"AGENT_WORKSPACE_RECIPES": r"D:\recipes"})),
+            (json!(["mcp"]), json!({"AGENT_WORKSPACE_PERMISSIONS": r"D:\mine.json", "AGENT_WORKSPACE_RECIPES": r"D:\recipes"})),
+        ] {
+            let old = json!({"mcpServers": {"agent-workspace": {"command": r"C:\old\aw.exe", "args": args, "env": env, "disabled": true}}});
+            let (r, now) = install_over(old.to_string().as_bytes());
+            r.unwrap();
+            let now: Value = serde_json::from_slice(&now).unwrap();
+            assert_eq!(now["mcpServers"]["agent-workspace"], json!({"command": r"C:\new\aw.exe", "args": args, "env": env, "disabled": true}));
         }
     }
 }

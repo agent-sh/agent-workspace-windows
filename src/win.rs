@@ -954,10 +954,14 @@ pub fn activate(h: HWND) {
 }
 
 pub fn post_chars(target: HWND, text: &str) {
-    for u in text.encode_utf16() {
-        let ch = if u == b'\n' as u16 { 13 } else { u };
+    for ch in chars_of(text) {
         unsafe { PostMessageW(target, WM_CHAR, ch as WPARAM, 1) };
     }
+}
+
+/// What a keyboard would send for a text: a line break is one Enter, \r\n too.
+fn chars_of(text: &str) -> Vec<u16> {
+    text.replace("\r\n", "\n").encode_utf16().map(|u| if u == b'\n' as u16 { 13 } else { u }).collect()
 }
 
 /// Virtual-key code for a key name such as "enter", "f5", "a", "ctrl".
@@ -1513,6 +1517,15 @@ pub fn get_text_utf16(h: HWND) -> Vec<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_line_break_is_one_enter_however_it_is_written() {
+        let expected = [b'a' as u16, 13, b'b' as u16];
+        assert_eq!(chars_of("a\nb"), expected);
+        assert_eq!(chars_of("a\r\nb"), expected, "Enter is sent twice for \\r\\n");
+        assert_eq!(chars_of("a\rb"), expected);
+        assert_eq!(chars_of("\r\n\r\n"), [13, 13], "an empty line stays");
+    }
 
     #[test]
     fn a_group_box_is_not_a_button() {

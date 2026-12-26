@@ -295,6 +295,11 @@ pub fn key_bytes(k: &str) -> Result<Vec<u8>> {
     bail!("unknown key {k:?}; use names such as Enter, Escape, Tab, Up, C-c, or send text")
 }
 
+/// \r is Enter, so \r\n would be Enter and one more line break.
+fn typed(text: &str) -> String {
+    text.replace("\r\n", "\r")
+}
+
 /// Send text, then keys, into the terminal's input; optional delay_ms between keys.
 pub fn input(id: &str, step: &Value) -> Result<Value> {
     let keys: Vec<String> = step.get("keys").and_then(|k| k.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
@@ -309,7 +314,7 @@ pub fn input(id: &str, step: &Value) -> Result<Value> {
         bail!("terminal {tid:?} has exited");
     }
     if !text.is_empty() {
-        win::write_handle(pty.input, text.as_bytes())?;
+        win::write_handle(pty.input, typed(text).as_bytes())?;
     }
     for (i, b) in seqs.iter().enumerate() {
         if i > 0 && delay > 0 {
@@ -323,6 +328,12 @@ pub fn input(id: &str, step: &Value) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_windows_line_break_is_one_enter() {
+        assert_eq!(typed("dir\r\ncd ..\r\n"), "dir\rcd ..\r");
+        assert_eq!(typed("a\nb\r"), "a\nb\r");
+    }
 
     #[test]
     fn a_terminal_starts_the_program_that_was_checked() {

@@ -80,9 +80,10 @@ pub fn run(id: &str, step: &Value) -> Result<Value> {
     let pty = Arc::new(win::spawn_pty(&m.desktop, &line, s(step, "cwd"), &job, &env, cols as i16, rows as i16)?);
     let screen = Arc::new(Mutex::new(vt100::Parser::new(std::num::NonZeroU16::new(rows).unwrap_or(std::num::NonZeroU16::MIN), std::num::NonZeroU16::new(cols).unwrap_or(std::num::NonZeroU16::MIN), 2000)));
     {
-        let (rpty, screen, path) = (pty.clone(), screen.clone(), out_log.clone());
+        let (rpty, screen) = (pty.clone(), screen.clone());
+        // Numbers start again in a fresh workspace: the log of an earlier app-1 is not this one's.
+        let mut log = std::fs::File::create(&out_log).ok();
         std::thread::spawn(move || {
-            let mut log = std::fs::OpenOptions::new().create(true).append(true).open(&path).ok();
             let mut buf = vec![0u8; 16384];
             while let Ok(k) = win::read_handle(rpty.output, &mut buf) {
                 if k == 0 {
@@ -345,5 +346,31 @@ mod tests {
         assert_eq!(p(json!({"command": [1, "b.exe"], "terminal_program": "a.exe"})).unwrap().0, "1");
         assert!(p(json!({"command": [null, "b.exe"], "terminal_program": "a.exe"})).is_err());
         assert!(p(json!({"command": "a.exe"})).is_err());
+    }
+
+    #[test]
+    fn a_terminal_log_starts_with_its_own_session() {
+        let w = crate::testkit::Workspace::start("termlog");
+        let log = |word: &str| {
+            // To the console itself: Wine gives a console program no other way to it.
+            run(&w.id, &json!({"command": ["cmd.exe", "/c", format!("echo {word}> CON")], "terminal_id": word})).unwrap();
+            let t0 = std::time::Instant::now();
+            loop {
+                let r = ws::read_app_log(&w.id, "app-1", "stdout", 4000).unwrap();
+                let text = r["stdout"]["text"].as_str().unwrap_or("").to_string();
+                if text.contains(word) || t0.elapsed() > Duration::from_secs(10) {
+                    return text;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        };
+        let text = log("first");
+        assert!(text.contains("first"), "{text:?}");
+        // Stopped and started again: the numbers of the apps start again too.
+        ws::stop(&w.id, false).unwrap();
+        ws::start(&w.id, None, None, None).unwrap();
+        let text = log("second");
+        assert!(text.contains("second"), "{text:?}");
+        assert!(!text.contains("first"), "app-1 of this session shows the output of app-1 of the session before: {text:?}");
     }
 }

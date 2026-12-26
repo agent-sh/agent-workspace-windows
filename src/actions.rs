@@ -926,8 +926,8 @@ pub fn clipboard_chord(key: &str, mods: &[u16]) -> Option<&'static str> {
 fn read_selection(id: &str, ctx: &mut Ctx, m: &ws::Manifest, w: &win::WinInfo, cut: bool) -> Result<(String, &'static str, Option<String>)> {
     // A cut deletes only a selection the private clipboard can hold: not empty, at most 64 KiB.
     let fits = |t: &str| !t.is_empty() && t.len() <= ws::CLIPBOARD_MAX;
-    if is_workspace_browser(m, w) {
-        let (t, deleted) = crate::browser::selection(id, cut, ws::CLIPBOARD_MAX)?;
+    if let Some(browser) = browser_of(m, w) {
+        let (t, deleted) = crate::browser::selection(id, &browser, cut, ws::CLIPBOARD_MAX)?;
         return Ok((t, if cut && deleted { "browser_selection+delete" } else { "browser_selection" }, None));
     }
     let t = win::focus_of(keyboard_target(m, w, ctx)?);
@@ -983,8 +983,10 @@ fn clipboard_shortcut(id: &str, step: &Value, ctx: &mut Ctx, op: &str, m: &ws::M
     Ok(json!({"shortcut": op, "route": route, "chars": text.chars().count(), "to_class": class, "window": w.title, "clipboard": "workspace (private); the user's clipboard was not used"}))
 }
 
-fn is_workspace_browser(m: &ws::Manifest, w: &win::WinInfo) -> bool {
-    w.class.starts_with("Chrome_WidgetWin") && crate::browser::list(m).iter().any(|b| b.pid == w.pid || win::process_image(w.pid).eq_ignore_ascii_case(&win::process_image(b.pid)))
+/// The app_id of the workspace browser that a window belongs to. A window of another process of
+/// the same program is one of another browser: its text must not go to or come from this one.
+fn browser_of(m: &ws::Manifest, w: &win::WinInfo) -> Option<String> {
+    w.class.starts_with("Chrome_WidgetWin").then(|| crate::browser::list(m).into_iter().find(|b| b.pid == w.pid))?.map(|b| b.app_id)
 }
 
 /// Insert text at the focus of a workspace window without the shared clipboard: a workspace
@@ -1008,9 +1010,12 @@ fn paste(id: &str, step: &Value, ctx: &mut Ctx) -> Result<Value> {
     let (m, _d, w) = target(id, step, ctx)?;
     ctx.last_window = Some(w.window_id);
     let wanted = s(step, "method").unwrap_or("auto");
-    let is_browser = is_workspace_browser(&m, &w);
-    if wanted == "browser" || (wanted == "auto" && is_browser) {
-        let r = crate::browser::insert_text(id, &text)?;
+    let browser = browser_of(&m, &w);
+    if wanted == "browser" && browser.is_none() {
+        bail!("nothing was pasted: {:?} is no window of a workspace browser; name one with a window filter, or use browser_type", w.title);
+    }
+    if let Some(browser) = browser.filter(|_| wanted == "browser" || wanted == "auto") {
+        let r = crate::browser::insert_text(id, &browser, &text)?;
         return Ok(json!({"pasted_chars": text.chars().count(), "method": "browser_insert_text", "detail": r, "window": w.title}));
     }
     let t = win::focus_of(keyboard_target(&m, &w, ctx)?);
@@ -1386,5 +1391,36 @@ mod tests {
         assert_eq!(clipboard_chord("c", &[ctrl, alt]), None);
         assert_eq!(clipboard_chord("s", &[ctrl]), None);
         assert_eq!(clipboard_chord("v", &[ctrl, shift]), None);
+    }
+
+    #[test]
+    fn cut_and_paste_reach_the_browser_of_the_window() {
+        use crate::testkit::{value, Browser, Folder, Window, Workspace};
+        let page = || Browser::start(|method, _| if method == "Runtime.evaluate" { value(json!({"text": "x", "deleted": true})) } else { json!({}) });
+        let (dir, ws) = (Folder::new("twobrowsers"), Workspace::start("twobrowsers"));
+        let window = Window::open(&ws.desktop(), "Chrome_WidgetWin_1", true);
+        let mut wrong = vec![];
+        for place in ["newer", "older"] {
+            for (what, step) in [("paste", json!({"action": "paste", "text": "x"})), ("cut", json!({"action": "key", "key": "ctrl+x"}))] {
+                // The window belongs to one browser. The other has a pid without a window here.
+                let (owner, other) = (page(), page());
+                let (first, second) = if place == "newer" { ((&other, 4), (&owner, std::process::id())) } else { ((&owner, std::process::id()), (&other, 4)) };
+                ws.set_apps(vec![first.0.app("app-1", first.1, &dir.0.join("1")), second.0.app("app-2", second.1, &dir.0.join("2"))]);
+                let (id, mut step) = (ws.id.clone(), step);
+                step["window_id"] = json!(window.hwnd as i64);
+                let r = win::on_desktop(&ws.desktop(), move || run(&id, &step, &mut Ctx::default(), &Permissions::default())).unwrap();
+                assert!(r.is_ok(), "{what} in the {place} browser: {r:?}");
+                if owner.calls().is_empty() || !other.calls().is_empty() {
+                    wrong.push(format!("{what} in the {place} browser went to the other one, and the reply was {}", r.unwrap()));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+        // A window of a browser that is not the workspace's own: nothing goes to the one that is.
+        let own = page();
+        ws.set_apps(vec![own.app("app-1", 4, &dir.0.join("1"))]);
+        let (id, step) = (ws.id.clone(), json!({"action": "paste", "text": "x", "method": "browser", "window_id": window.hwnd as i64}));
+        let r = win::on_desktop(&ws.desktop(), move || run(&id, &step, &mut Ctx::default(), &Permissions::default())).unwrap();
+        assert!(r.is_err() && own.calls().is_empty(), "{r:?}");
     }
 }

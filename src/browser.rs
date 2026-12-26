@@ -921,10 +921,10 @@ pub fn targets_report(id: &str, step: &Value) -> Result<Value> {
     Ok(json!({"browsers": out}))
 }
 
-/// Insert text into the focused field of a workspace browser page (used by paste).
-pub fn insert_text(id: &str, text: &str) -> Result<Value> {
+/// Insert text into the focused field of the page in front in this browser (used by paste).
+pub fn insert_text(id: &str, app_id: &str, text: &str) -> Result<Value> {
     let mut last = None;
-    let (_b, t, mut w) = page(id, &json!({}), &mut last)?;
+    let (_b, t, mut w) = page(id, &json!({"app_id": app_id}), &mut last)?;
     w.call("Input.insertText", json!({"text": text}))?;
     Ok(json!({"target_id": t["target_id"]}))
 }
@@ -955,11 +955,11 @@ const SELECTION_JS: &str = r##"(() => {
   return { text: t, deleted };
 })()"##;
 
-/// The selected text of the page in front (the focused field's selection, else the page
+/// The selected text of the page in front in this browser (the focused field's selection, else the page
 /// selection), read through DevTools; with cut, an editable selection that fits in max_bytes is deleted.
-pub fn selection(id: &str, cut: bool, max_bytes: usize) -> Result<(String, bool)> {
+pub fn selection(id: &str, app_id: &str, cut: bool, max_bytes: usize) -> Result<(String, bool)> {
     let mut last = None;
-    let (_b, _t, mut w) = page(id, &json!({}), &mut last)?;
+    let (_b, _t, mut w) = page(id, &json!({"app_id": app_id}), &mut last)?;
     let v = w.eval(&SELECTION_JS.replace("__CUT__", if cut { "true" } else { "false" }).replace("__MAX__", &max_bytes.to_string()))?;
     Ok((v["text"].as_str().unwrap_or("").to_string(), v["deleted"] == true))
 }

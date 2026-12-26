@@ -309,11 +309,20 @@ pub fn status(id: &str) -> Result<Value> {
 
 // ---------------------------------------------------------------- apps
 
-/// What reg.exe says, or None when it did not do what it was asked. An error when it did not run.
+/// What reg.exe says, or None when it did not do what it was asked, as for a value that is not set.
+/// An error when it did not run properly.
 fn reg_output(args: &[&str]) -> Result<Option<String>> {
     use std::os::windows::process::CommandExt;
     let o = std::process::Command::new("reg.exe").args(args).creation_flags(0x0800_0000).output().context("reg.exe did not run")?;
-    Ok(o.status.success().then(|| String::from_utf8_lossy(&o.stdout).to_string()))
+    reg_answer(o.status.code(), &o.stdout)
+}
+
+fn reg_answer(code: Option<i32>, out: &[u8]) -> Result<Option<String>> {
+    match code {
+        Some(0) => Ok(Some(String::from_utf8_lossy(out).to_string())),
+        Some(1) => Ok(None),
+        _ => bail!("reg.exe did not run ({code:?})"),
+    }
 }
 
 fn reg(args: &[&str]) -> bool {
@@ -463,6 +472,10 @@ pub fn start_command(args: &[String]) -> u32 {
     let Some(s) = std::env::var(START_ENV).ok().and_then(|v| serde_json::from_str::<ProgramStart>(&v).ok()) else { return 0 };
     std::env::remove_var(START_ENV);
     let started = load(id).and_then(|m| {
+        // A stop may have come after the server looked.
+        if m.stopped {
+            bail!(stopped_message(&m));
+        }
         let job = win::open_job(&m.job).ok_or_else(|| anyhow!("workspace job is gone; restart the workspace"))?;
         win::launch_logged(&m.desktop, &s.line, s.cwd.as_deref(), &job, &s.env, &s.out, &s.err)
     });
@@ -1087,7 +1100,7 @@ mod tests {
     fn a_name_used_again_means_the_app_started_last_that_runs() {
         const ENDED: u32 = 4_000_000_000;
         let me = std::process::id();
-        let app = |app_id: &str, pid: u32| App { started: now(), ..app(app_id, "excel", pid) };
+        let app = |app_id: &str, pid: u32| App { started: now(), process_made: win::made(pid), ..app(app_id, "excel", pid) };
         for (first, second, meant, why) in [
             (ENDED, me, me, "started again after the first one ended"),
             (me, ENDED, me, "the second start handed over to the first one and ended"),
@@ -1204,7 +1217,7 @@ mod tests {
         let other = std::thread::spawn(move || {
             let lock = win::named_lock("Local\\agentws-wpf-setting");
             held.send(lock.is_some()).unwrap();
-            std::thread::sleep(Duration::from_millis(300));
+            std::thread::sleep(Duration::from_millis(100));
             update(&id, |m| m.stopped = true).unwrap();
         });
         assert!(is_held.recv().unwrap());
@@ -1212,6 +1225,27 @@ mod tests {
         other.join().unwrap();
         let e = r.err().map(|e| e.to_string()).unwrap_or_default();
         assert!(e.contains("is stopped") && key.value().is_none(), "the program would start in a stopped workspace: {e:?}, {:?}", key.value());
+    }
+
+    #[test]
+    fn no_program_starts_in_a_workspace_that_was_just_stopped() {
+        let ws = Workspace::start("juststopped");
+        update(&ws.id, |m| m.stopped = true).unwrap();
+        let (out, err) = log_paths(&ws.id, "app-1").unwrap();
+        let line = crate::line_for("ping.exe", &["-n", "30", "127.0.0.1"].map(String::from)).unwrap();
+        std::env::set_var(START_ENV, serde_json::to_string(&ProgramStart { line, cwd: None, env: vec![], out, err: err.clone() }).unwrap());
+        assert_eq!(start_command(&["program".into(), ws.id.clone()]), 0, "a program runs in a workspace that nobody watches");
+        let why = fs::read_to_string(err).unwrap();
+        assert!(why.contains("is stopped"), "{why}");
+    }
+
+    #[test]
+    fn only_an_answer_of_reg_exe_says_that_a_value_is_not_set() {
+        assert_eq!(reg_answer(Some(0), b"x").unwrap().as_deref(), Some("x"));
+        assert_eq!(reg_answer(Some(1), b"").unwrap(), None);
+        // It did not get to look: no room for another process, or ended from outside.
+        assert!(reg_answer(Some(0xC000_0142u32 as i32), b"").is_err());
+        assert!(reg_answer(None, b"").is_err());
     }
 
     #[test]

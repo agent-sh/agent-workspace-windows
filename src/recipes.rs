@@ -402,6 +402,9 @@ pub fn run(id: &str, dir: &std::path::Path, name: &str, args: Map<String, Value>
         let end = leftover[pos..].find("}}").map(|e| pos + e + 2).unwrap_or(pos + 10).min(leftover.len());
         bail!("recipe {name:?} has a placeholder with no value: {}", &leftover[pos..end]);
     }
+    for (n, s) in steps.iter().enumerate() {
+        actions::check_values(s).map_err(|e| anyhow!("recipe {name:?} cannot run, step {n}: {e}. Nothing ran. If the saved step is wrong, save the recipe again with recipe_save and replace=true"))?;
+    }
     let mut out = batch(id, &steps, true, true, max_width, perms, recordable)?;
     let now = ws::now();
     if out.ok {
@@ -528,7 +531,9 @@ pub fn save(id: Option<&str>, dir: &std::path::Path, mut r: Recipe, from_events_
                 ws::plain_window(w)?;
             }
         }
-        rules_of(s).map_err(|e| anyhow!("step {n}: {e}"))?;
+        // A placeholder has its value only when the recipe runs.
+        let open = s.to_string().contains("{{");
+        rules_of(s).and_then(|_| if open { Ok(()) } else { actions::check_values(s) }).map_err(|e| anyhow!("step {n}: {e}"))?;
     }
     check_lasting_targets(&r.steps)?;
     let mut stripped = false;
@@ -628,6 +633,19 @@ mod tests {
         assert!(rules_of(&json!({"action": "close_window", "window": {"name": "Options"}})).is_err());
         assert!(rules_of(&json!({"action": "close_window", "window": {"window_id": "{{id}}"}})).is_ok());
         assert!(rules_of(&json!({"action": "close_window", "window": "{{title}}"})).is_ok());
+    }
+
+    #[test]
+    fn a_step_that_can_never_run_is_not_saved_and_an_old_one_says_how_to_repair_it() {
+        use crate::testkit::{Folder, Workspace};
+        let (ws, dir) = (Workspace::on_paper("neverruns", false, vec![]), Folder::new("neverruns"));
+        let recipe = |repeat: Value| -> Recipe { serde_json::from_value(json!({"name": "letters", "steps": [{"action": "keys", "keys": "VG", "class_contains": "Form", "repeat": repeat}]})).unwrap() };
+        let saved = save(None, &dir.0, recipe(json!(3)), None, false).map(|r| r.0).map_err(|e| e.to_string());
+        assert!(saved.as_ref().is_err_and(|e| e.starts_with("step 0: ")), "{saved:?}");
+        save(None, &dir.0, recipe(json!("{{n}}")), None, true).unwrap();
+        put(&dir.0, &recipe(json!(3))).unwrap();
+        let e = run(&ws.id, &dir.0, "letters", Map::new(), None, &Permissions::default(), false).map(|b| b.report).unwrap_err().to_string();
+        assert!(["\"letters\"", "step 0", "Nothing ran", "recipe_save"].iter().all(|w| e.contains(w)), "{e}");
     }
 
     #[test]

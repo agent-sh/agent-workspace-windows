@@ -2309,7 +2309,7 @@ mod tests {
     #[test]
     fn waiting_by_name_means_the_start_that_still_runs() {
         // The second start handed over to the first one and ended.
-        let first = ws::App { started: ws::now(), ..app("app-1", "excel", std::process::id()) };
+        let first = ws::App { process_made: win::made(std::process::id()), ..app("app-1", "excel", std::process::id()) };
         let ws = Workspace::on_paper("waitagain", false, vec![first, app("app-2", "excel", 4_000_000_000)]);
         let wait = |app_id: &str| -> Value {
             let p = WaitAppParams { id: Some(ws.id.clone()), app_id: app_id.into(), timeout_ms: Some(50), kill_on_timeout: None };

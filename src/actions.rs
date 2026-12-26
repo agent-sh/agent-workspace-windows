@@ -100,10 +100,7 @@ fn session_named_window(id: &str, step: &Value, ctx: &mut Ctx) -> Option<(win::W
     if !crate::recipes::session_only_target(step) {
         return None;
     }
-    let mut wm = window_match(step);
-    if wm.pid.is_none() {
-        wm.pid = i(step, "pid").map(|p| p as u32).or_else(|| step.get("window").and_then(|w| i(w, "pid")).map(|p| p as u32));
-    }
+    let wm = window_match(step).ok()?;
     let (m, d) = ws::open(id).ok()?;
     let visible = win::list_windows(&d, false);
     if let Some(w) = ws::find_windows_ext(&m, &d, &wm, true).ok()?.into_iter().next() {
@@ -145,7 +142,7 @@ pub fn private_field(action: &str) -> Option<&'static str> {
 /// Origin of the step's window (for window-relative coordinates), waiting up to timeout_ms
 /// for it; (0, 0) when the step names no window.
 fn window_origin(id: &str, step: &Value, ctx: &mut Ctx) -> Result<(i32, i32)> {
-    let wm = window_match(step);
+    let wm = window_match(step)?;
     if wm.is_empty() {
         return Ok((0, 0));
     }
@@ -158,30 +155,32 @@ fn s<'a>(v: &'a Value, k: &str) -> Option<&'a str> {
     v.get(k).and_then(|x| x.as_str())
 }
 fn i(v: &Value, k: &str) -> Option<i64> {
-    v.get(k).and_then(|x| x.as_i64().or_else(|| x.as_str().and_then(|s| s.trim().parse().ok())))
+    v.get(k).and_then(whole)
+}
+fn whole(v: &Value) -> Option<i64> {
+    v.as_i64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
 }
 fn b(v: &Value, k: &str) -> Option<bool> {
     v.get(k).and_then(|x| x.as_bool())
 }
 
-pub fn window_match(step: &Value) -> WindowMatch {
-    let mut wm: WindowMatch = step.get("window").filter(|w| w.is_object()).and_then(|w| serde_json::from_value(w.clone()).ok()).unwrap_or_default();
-    if wm.window_id.is_none() {
-        wm.window_id = i(step, "window_id");
-    }
-    if wm.title_contains.is_none() {
-        wm.title_contains = s(step, "title_contains").map(String::from);
-    }
-    if wm.class_contains.is_none() {
-        wm.class_contains = s(step, "class_contains").map(String::from);
-    }
-    if wm.pid.is_none() {
-        wm.pid = i(step, "pid").map(|p| p as u32);
-    }
-    if wm.app.is_none() {
-        wm.app = s(step, "app").or_else(|| s(step, "app_id")).map(String::from);
-    }
-    wm
+/// The window a step names, in "window" or in fields of its own. Numbers may come as text. A value
+/// that cannot be read is an error: left out, the step would act on whatever window is on top.
+pub fn window_match(step: &Value) -> Result<WindowMatch> {
+    let mut nested = step.get("window").filter(|w| !w.is_null()).cloned().unwrap_or(json!({}));
+    ws::plain_window(&mut nested)?;
+    let given = |v: &Value, k: &str| v.get(k).filter(|x| !x.is_null()).cloned();
+    let get = |k: &str| given(&nested, k).or_else(|| given(step, k));
+    let text = |k: &str, v: Option<Value>| v.map(|v| v.as_str().map(String::from).ok_or_else(|| anyhow!("{k} must be text, not {v}"))).transpose();
+    let number = |k: &str| get(k).map(|v| whole(&v).ok_or_else(|| anyhow!("{k} must be a whole number, not {v}"))).transpose();
+    let app = [&nested, step].into_iter().find_map(|v| given(v, "app").or_else(|| given(v, "app_id")));
+    Ok(WindowMatch {
+        window_id: number("window_id")?,
+        title_contains: text("title_contains", get("title_contains"))?,
+        class_contains: text("class_contains", get("class_contains"))?,
+        pid: number("pid")?.map(|p| u32::try_from(p).map_err(|_| anyhow!("{p} is no pid"))).transpose()?,
+        app: text("app", app)?,
+    })
 }
 
 fn selector(step: &Value) -> Selector {
@@ -207,7 +206,7 @@ fn modifiers(step: &Value) -> Result<Vec<u16>> {
 /// Target window for keyboard and UIA steps: explicit match, else the last one used, else the top window.
 fn target(id: &str, step: &Value, ctx: &Ctx) -> Result<(ws::Manifest, win::Desktop, win::WinInfo)> {
     let (m, d) = ws::open(id)?;
-    let mut wm = window_match(step);
+    let mut wm = window_match(step)?;
     if wm.is_empty() {
         if let Some(last) = ctx.last_window {
             if win::is_window(win::hwnd(last)) {
@@ -417,7 +416,7 @@ pub fn run(id: &str, step: &Value, ctx: &mut Ctx, perms: &Permissions) -> Result
         "wait_ready" => {
             let quiet = i(step, "quiet_ms").unwrap_or(400).clamp(100, 10_000) as u64;
             let timeout = i(step, "timeout_ms").unwrap_or(30_000).clamp(0, 600_000) as u64;
-            let named = window_match(step);
+            let named = window_match(step)?;
             let (last, launched) = (ctx.last_window, ctx.launched);
             let mut found: Option<win::WinInfo> = None;
             // A program that is starting may have no window yet, or only one that closes again.
@@ -455,12 +454,12 @@ pub fn run(id: &str, step: &Value, ctx: &mut Ctx, perms: &Permissions) -> Result
             run_command(&m, &w, what, exact, ctx)?
         }
         "wait_window" => {
-            let w = ws::wait_window(id, &window_match(step), i(step, "timeout_ms").unwrap_or(10_000) as u64)?;
+            let w = ws::wait_window(id, &window_match(step)?, i(step, "timeout_ms").unwrap_or(10_000) as u64)?;
             ctx.last_window = Some(w.window_id);
             json!({"window": w})
         }
         "wait_window_gone" => {
-            let wm = window_match(step);
+            let wm = window_match(step)?;
             let t0 = Instant::now();
             let timeout = i(step, "timeout_ms").unwrap_or(10_000) as u64;
             loop {
@@ -528,7 +527,7 @@ pub fn run(id: &str, step: &Value, ctx: &mut Ctx, perms: &Permissions) -> Result
         }
         "raise_window" | "minimize_window" | "show_window" => {
             let (m, d) = ws::open(id)?;
-            let mut wm = window_match(step);
+            let mut wm = window_match(step)?;
             if wm.is_empty() {
                 wm.window_id = ctx.last_window;
             }
@@ -619,7 +618,7 @@ pub fn run(id: &str, step: &Value, ctx: &mut Ctx, perms: &Permissions) -> Result
                 (None, None, None, None) => None,
                 _ => bail!("to enlarge a part give x, y, width and height"),
             };
-            let l = crate::look::look(id, &window_match(step), region, i(step, "max_width").map(|v| v as u32), s(step, "output_path").map(String::from))?;
+            let l = crate::look::look(id, &window_match(step)?, region, i(step, "max_width").map(|v| v as u32), s(step, "output_path").map(String::from))?;
             let mut d = l.detail;
             d["path"] = json!(l.shot.path);
             d["scale"] = json!(l.shot.scale);
@@ -629,7 +628,7 @@ pub fn run(id: &str, step: &Value, ctx: &mut Ctx, perms: &Permissions) -> Result
             d
         }
         "screenshot" => {
-            let wm = window_match(step);
+            let wm = window_match(step)?;
             let shot = ws::screenshot(id, if wm.is_empty() { None } else { Some(&wm) }, i(step, "max_width").map(|v| v as u32), None)?;
             let d = json!({"path": shot.path, "width": shot.width, "height": shot.height, "scale": shot.scale, "notes": shot.notes});
             ctx.shots.push(shot);
@@ -725,7 +724,7 @@ fn press_letters(tgt: windows_sys::Win32::Foundation::HWND, seq: &str, revit: bo
 /// window locked.
 fn main_of_panel(step: &Value, d: &win::Desktop, w: win::WinInfo) -> win::WinInfo {
     let panel = w.title.is_empty() && w.class.starts_with("HwndWrapper[") && !win::is_text_input(win::focus_of(win::hwnd(w.window_id)));
-    if !panel || !window_match(step).is_empty() {
+    if !panel || window_match(step).map_or(true, |wm| !wm.is_empty()) {
         return w;
     }
     let main = win::list_windows(d, false).into_iter().find(|o| o.pid == w.pid && crate::look::is_revit(o));
@@ -1067,13 +1066,43 @@ mod tests {
 
     #[test]
     fn top_level_window_fields_are_read() {
-        let wm = window_match(&json!({"action": "key", "class_contains": "Notepad", "title_contains": "doc", "pid": 5, "app_id": "form"}));
+        let wm = window_match(&json!({"action": "key", "class_contains": "Notepad", "title_contains": "doc", "pid": 5, "app_id": "form"})).unwrap();
         assert_eq!(wm.class_contains.as_deref(), Some("Notepad"));
         assert_eq!(wm.title_contains.as_deref(), Some("doc"));
         assert_eq!(wm.pid, Some(5));
         assert_eq!(wm.app.as_deref(), Some("form"));
-        let nested = window_match(&json!({"action": "key", "window": {"class_contains": "Edit"}, "class_contains": "Other"}));
+        let nested = window_match(&json!({"action": "key", "window": {"class_contains": "Edit"}, "class_contains": "Other"})).unwrap();
         assert_eq!(nested.class_contains.as_deref(), Some("Edit"));
+    }
+
+    #[test]
+    fn a_nested_window_takes_the_same_numbers_as_a_flat_one() {
+        for target in [json!({"window_id": 132456, "pid": 5, "title_contains": "Budget"}), json!({"window_id": "132456", "pid": " 5", "title_contains": "Budget"})] {
+            let mut flat = target.clone();
+            flat["action"] = json!("close_window");
+            for step in [flat, json!({"action": "close_window", "window": target})] {
+                let wm = window_match(&step).unwrap();
+                assert_eq!((wm.window_id, wm.pid, wm.title_contains.as_deref()), (Some(132456), Some(5), Some("Budget")), "{step}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_target_that_cannot_be_read_is_an_error_and_not_the_window_on_top() {
+        for bad in [json!({"window_id": "the form"}), json!({"window_id": 1.5}), json!({"pid": -4}), json!({"pid": [5]}), json!({"title_contains": 2027}), json!({"class_contains": ["Edit"]}), json!({"app": 1}), json!({"app_id": {}})] {
+            let mut flat = bad.clone();
+            flat["action"] = json!("close_window");
+            assert!(window_match(&flat).is_err(), "{flat}");
+            assert!(window_match(&json!({"action": "close_window", "window": bad})).is_err(), "nested {bad}");
+        }
+        for bad in [json!({"titel": "Budget"}), json!(["Budget"]), json!(7), json!(" ")] {
+            assert!(window_match(&json!({"action": "close_window", "window": bad})).is_err(), "{bad}");
+        }
+        let both = window_match(&json!({"action": "key", "app": "flat", "window": {"app_id": "nested", "app": null}})).unwrap();
+        assert_eq!(both.app.as_deref(), Some("nested"));
+        for none in [json!({"action": "close_window"}), json!({"action": "close_window", "window": null, "title_contains": null}), json!({"action": "close_window", "window": {"pid": null}})] {
+            assert!(window_match(&none).unwrap().is_empty(), "{none}");
+        }
     }
 
     #[test]

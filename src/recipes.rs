@@ -67,7 +67,7 @@ fn open_window(id: &str, wm: &ws::WindowMatch) -> Result<Option<crate::win::WinI
             return Ok(None);
         }
     }
-    Ok(ws::find_windows(&m, &d, wm).into_iter().next())
+    Ok(ws::find_windows(&m, &d, wm)?.into_iter().next())
 }
 
 #[allow(clippy::too_many_arguments)]

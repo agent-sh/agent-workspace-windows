@@ -391,7 +391,7 @@ pub fn kill_app(id: &str, target: &str, dry_run: bool) -> Result<Value> {
         .apps
         .iter()
         .find(|a| a.app_id == target || a.name.as_deref() == Some(target) || a.pid.to_string() == target)
-        .ok_or_else(|| anyhow!("no app {target:?} in workspace {id}"))?;
+        .ok_or_else(|| no_app(&m, target))?;
     if dry_run {
         return Ok(json!({"dry_run": true, "would_kill": app}));
     }
@@ -481,26 +481,35 @@ impl WindowMatch {
     }
 }
 
-pub fn find_windows(m: &Manifest, d: &Desktop, wm: &WindowMatch) -> Vec<WinInfo> {
+pub fn find_windows(m: &Manifest, d: &Desktop, wm: &WindowMatch) -> Result<Vec<WinInfo>> {
     find_windows_ext(m, d, wm, wm.window_id.is_some())
 }
 
 /// find_windows, optionally with hidden windows (to show them again).
-pub fn find_windows_ext(m: &Manifest, d: &Desktop, wm: &WindowMatch, include_hidden: bool) -> Vec<WinInfo> {
-    let app_pid = wm.app.as_ref().and_then(|a| m.apps.iter().find(|x| &x.app_id == a || x.name.as_ref() == Some(a)).map(|x| x.pid));
-    win::list_windows(d, include_hidden)
+pub fn find_windows_ext(m: &Manifest, d: &Desktop, wm: &WindowMatch, include_hidden: bool) -> Result<Vec<WinInfo>> {
+    fitting(m, wm, win::list_windows(d, include_hidden))
+}
+
+/// Those of the windows that fit. An app this workspace never started is an error: its name must
+/// neither fit every window nor pass for an app whose window has closed.
+pub fn fitting(m: &Manifest, wm: &WindowMatch, windows: Vec<WinInfo>) -> Result<Vec<WinInfo>> {
+    let app_pid = match &wm.app {
+        Some(a) => Some(m.apps.iter().find(|x| &x.app_id == a || x.name.as_ref() == Some(a)).ok_or_else(|| no_app(m, a))?.pid),
+        None => None,
+    };
+    Ok(windows
         .into_iter()
         .filter(|w| wm.window_id.map(|id| id == w.window_id).unwrap_or(true))
         .filter(|w| wm.title_contains.as_ref().map(|t| w.title.to_lowercase().contains(&t.to_lowercase())).unwrap_or(true))
         .filter(|w| wm.class_contains.as_ref().map(|t| w.class.to_lowercase().contains(&t.to_lowercase())).unwrap_or(true))
         .filter(|w| wm.pid.map(|p| p == w.pid).unwrap_or(true))
         .filter(|w| app_pid.map(|p| p == w.pid).unwrap_or(true))
-        .collect()
+        .collect())
 }
 
 /// One window: the match, or the topmost window when the match is empty.
 pub fn resolve(m: &Manifest, d: &Desktop, wm: &WindowMatch) -> Result<WinInfo> {
-    let found = find_windows(m, d, wm);
+    let found = find_windows(m, d, wm)?;
     found.into_iter().next().ok_or_else(|| {
         if wm.is_empty() { anyhow!("the workspace has no visible window") } else { anyhow!("no window in the workspace matches {}", serde_json::to_string(wm).unwrap_or_default()) }
     })
@@ -510,7 +519,7 @@ pub fn wait_window(id: &str, wm: &WindowMatch, timeout_ms: u64) -> Result<WinInf
     let t0 = Instant::now();
     loop {
         let (m, d) = open(id)?;
-        if let Some(w) = find_windows(&m, &d, wm).into_iter().next() {
+        if let Some(w) = find_windows(&m, &d, wm)?.into_iter().next() {
             return Ok(w);
         }
         if t0.elapsed() > Duration::from_millis(timeout_ms) {
@@ -838,7 +847,12 @@ pub fn find_app(m: &Manifest, target: &str) -> Result<App> {
         .rev()
         .find(|a| a.app_id == target || a.name.as_deref() == Some(target) || a.pid.to_string() == target)
         .cloned()
-        .ok_or_else(|| anyhow!("no app {target:?} in workspace {}", m.id))
+        .ok_or_else(|| no_app(m, target))
+}
+
+fn no_app(m: &Manifest, target: &str) -> anyhow::Error {
+    let known: Vec<String> = m.apps.iter().rev().take(5).map(|a| a.name.as_ref().map(|n| format!("{n:?} ({})", a.app_id)).unwrap_or(a.app_id.clone())).collect();
+    anyhow!("no app {target:?} in workspace {}; {}", m.id, if known.is_empty() { "it has started none".to_string() } else { format!("started last: {}", known.join(", ")) })
 }
 
 /// The end of an app's stdout or stderr log; works after the workspace stopped while its state folder exists.
@@ -914,6 +928,28 @@ pub fn artifacts(id: &str, existing_only: bool) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testkit::{app, Workspace};
+
+    fn window(pid: u32) -> WinInfo {
+        WinInfo { window_id: 1, title: "Budget".into(), class: "XLMAIN".into(), pid, x: 0, y: 0, width: 10, height: 10, visible: true, minimized: false, z: 0 }
+    }
+
+    /// The pids of the windows that belong to an app, out of those of three programs.
+    fn windows_of(ws: &Workspace, name: &str) -> Result<Vec<u32>> {
+        let wm = WindowMatch { app: Some(name.into()), ..Default::default() };
+        Ok(fitting(&load(&ws.id)?, &wm, [100, 200, 300].map(window).to_vec())?.iter().map(|w| w.pid).collect())
+    }
+
+    #[test]
+    fn an_app_the_workspace_does_not_know_has_no_windows() {
+        let ws = Workspace::on_paper("unknown", false, vec![app("app-1", "excel", 100)]);
+        assert_eq!(windows_of(&ws, "excel").unwrap(), [100]);
+        assert_eq!(windows_of(&ws, "app-1").unwrap(), [100]);
+        for name in ["excell", "Excel", "app-2"] {
+            let e = windows_of(&ws, name).map_err(|e| e.to_string());
+            assert!(e.as_ref().is_err_and(|e| e.contains(name) && e.contains("\"excel\" (app-1)")), "{name} fits {e:?}");
+        }
+    }
 
     #[derive(Deserialize)]
     struct Params {

@@ -106,17 +106,12 @@ fn session_named_window(id: &str, step: &Value, ctx: &mut Ctx) -> Option<(win::W
     }
     let (m, d) = ws::open(id).ok()?;
     let visible = win::list_windows(&d, false);
-    if let Some(w) = ws::find_windows_ext(&m, &d, &wm, true).into_iter().next() {
+    if let Some(w) = ws::find_windows_ext(&m, &d, &wm, true).ok()?.into_iter().next() {
         ctx.named_windows.retain(|x| x.window_id != w.window_id);
         ctx.named_windows.push(w.clone());
         return Some((w, visible));
     }
-    ctx.named_windows
-        .iter()
-        .rev()
-        .find(|x| wm.window_id.map(|i| i == x.window_id).unwrap_or(true) && wm.pid.map(|p| p == x.pid).unwrap_or(true))
-        .cloned()
-        .map(|w| (w, visible))
+    ws::fitting(&m, &wm, ctx.named_windows.clone()).ok()?.pop().map(|w| (w, visible))
 }
 
 fn add_lasting_target(step: &mut Value, fields: &[(&'static str, String)]) {
@@ -437,7 +432,7 @@ pub fn run(id: &str, step: &Value, ctx: &mut Ctx, perms: &Permissions) -> Result
                             None => wm.pid = launched.filter(|p| matches!(win::wait_pid(*p, 0), Ok(None))),
                         }
                     }
-                    found = ws::find_windows(&m, &d, &wm).into_iter().next();
+                    found = ws::find_windows(&m, &d, &wm)?.into_iter().next();
                 }
                 Ok(found.as_ref().map(|w| win::hwnd(w.window_id)))
             })?;
@@ -470,7 +465,7 @@ pub fn run(id: &str, step: &Value, ctx: &mut Ctx, perms: &Permissions) -> Result
             let timeout = i(step, "timeout_ms").unwrap_or(10_000) as u64;
             loop {
                 let (m, d) = ws::open(id)?;
-                if ws::find_windows(&m, &d, &wm).is_empty() {
+                if ws::find_windows(&m, &d, &wm)?.is_empty() {
                     break;
                 }
                 if t0.elapsed() > Duration::from_millis(timeout) {
@@ -541,7 +536,7 @@ pub fn run(id: &str, step: &Value, ctx: &mut Ctx, perms: &Permissions) -> Result
             let t0 = Instant::now();
             let timeout = i(step, "timeout_ms").unwrap_or(0).max(0) as u64;
             let w = loop {
-                if let Some(w) = ws::find_windows_ext(&m, &d, &wm, include_hidden).into_iter().next() {
+                if let Some(w) = ws::find_windows_ext(&m, &d, &wm, include_hidden)?.into_iter().next() {
                     break w;
                 }
                 if t0.elapsed() >= Duration::from_millis(timeout) {
@@ -1079,6 +1074,34 @@ mod tests {
         assert_eq!(wm.app.as_deref(), Some("form"));
         let nested = window_match(&json!({"action": "key", "window": {"class_contains": "Edit"}, "class_contains": "Other"}));
         assert_eq!(nested.class_contains.as_deref(), Some("Edit"));
+    }
+
+    #[test]
+    fn a_misspelt_app_is_an_error_and_no_window_is_touched() {
+        use crate::testkit::{app, within, Window, Workspace};
+        let ws = Workspace::start("misspelt");
+        ws.set_apps(vec![app("app-1", "form", std::process::id())]);
+        let window = Window::open(&ws.desktop(), "Form", true);
+        let act = |step: Value| {
+            let (id, name) = (ws.id.clone(), ws.desktop());
+            within(Duration::from_secs(5), move || win::on_desktop(&name, move || run(&id, &step, &mut Ctx::default(), &Permissions::default())).unwrap())
+        };
+        for action in ["close_window", "minimize_window", "wait_window", "wait_window_gone", "wait_ready", "screenshot"] {
+            let r = act(json!({"action": action, "app": "from"})).unwrap_or_else(|| panic!("{action} waits for the windows of an app that nobody started"));
+            assert!(r.as_ref().is_err_and(|e| e.to_string().contains("no app \"from\"")), "{action}: {r:?}");
+            assert!(win::is_window(window.handle()), "{action} closed the window on top");
+        }
+        assert_eq!(act(json!({"action": "wait_window", "app": "form"})).unwrap().unwrap()["window"]["window_id"], window.hwnd as i64);
+    }
+
+    #[test]
+    fn a_closed_window_is_logged_as_that_of_its_own_app() {
+        use crate::testkit::{app, Workspace};
+        let ws = Workspace::start("closed");
+        ws.set_apps(vec![app("app-1", "one", 100), app("app-2", "two", 200)]);
+        let mut ctx = Ctx { named_windows: vec![win::WinInfo { pid: 100, ..w(1, "One", "One") }, win::WinInfo { pid: 200, ..w(2, "Two", "Two") }], ..Default::default() };
+        let mut named = |app: &str| session_named_window(&ws.id, &json!({"action": "wait_window_gone", "app": app}), &mut ctx).map(|(w, _)| w.title);
+        assert_eq!((named("app-1").as_deref(), named("app-2").as_deref(), named("app-3")), (Some("One"), Some("Two"), None));
     }
 
     #[test]

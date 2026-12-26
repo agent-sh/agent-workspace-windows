@@ -1192,9 +1192,8 @@ impl Server {
     #[tool(name = "workspace_list_windows", description = "Windows in the workspace, top of the stack first, with window_id, title, class, pid and position. Filter by title_contains, class_contains, pid or app.", annotations(read_only_hint = true, open_world_hint = false))]
     fn workspace_list_windows(&self, Parameters(p): Parameters<WindowsParams>) -> CallToolResult {
         let id = id_of(&p.id);
-        match ws::open(&id) {
-            Ok((m, d)) => {
-                let mut v = if p.window.is_empty() { win::list_windows(&d, p.include_hidden.unwrap_or(false)) } else { ws::find_windows(&m, &d, &p.window) };
+        match ws::open(&id).and_then(|(m, d)| if p.window.is_empty() { Ok(win::list_windows(&d, p.include_hidden.unwrap_or(false))) } else { ws::find_windows(&m, &d, &p.window) }) {
+            Ok(mut v) => {
                 v.truncate(60);
                 text(json!({"windows": v}))
             }

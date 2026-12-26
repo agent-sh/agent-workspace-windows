@@ -357,7 +357,7 @@ fn export(id: &str, d: &win::Desktop, w: &WinInfo, canvas: HWND, width: i32) -> 
 pub fn look(id: &str, wm: &ws::WindowMatch, region: Option<Region>, max_width: Option<u32>, output_path: Option<String>) -> Result<Looked> {
     let t0 = Instant::now();
     let (m, d) = ws::open(id)?;
-    let w = ws::find_windows(&m, &d, wm)
+    let w = ws::find_windows(&m, &d, wm)?
         .into_iter()
         .find(is_revit)
         .ok_or_else(|| anyhow!("no Revit window in workspace {id}; other programs show up in workspace_screenshot"))?;

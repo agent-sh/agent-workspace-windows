@@ -33,6 +33,18 @@ pub struct App {
     pub stderr_log: Option<PathBuf>,
 }
 
+impl App {
+    /// Its pid alone does not tell: once it has ended, the pid may be that of any other program.
+    pub fn runs(&self) -> bool {
+        win::started_runs(self.pid, self.started)
+    }
+
+    /// End it, if it still runs.
+    pub fn end(&self) -> bool {
+        win::kill_started(self.pid, self.started)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Manifest {
     pub id: String,
@@ -243,7 +255,7 @@ pub fn stop_as(id: &str, dry_run: bool, by_user: bool) -> Result<Value> {
         })?
         .0
     };
-    let alive: Vec<&App> = m.apps.iter().filter(|a| win::process_alive(a.pid)).collect();
+    let alive: Vec<&App> = m.apps.iter().filter(|a| a.runs()).collect();
     let pids: Vec<u32> = win::open_job(&m.job).map(|j| win::job_pids(&j)).unwrap_or_default();
     let summary = json!({"apps_running": alive.iter().map(|a| json!({"app_id": a.app_id, "name": a.name, "pid": a.pid})).collect::<Vec<_>>(), "job_processes": pids});
     if dry_run {
@@ -253,9 +265,7 @@ pub fn stop_as(id: &str, dry_run: bool, by_user: bool) -> Result<Value> {
         win::terminate_job(&j);
     }
     for a in &m.apps {
-        if win::process_alive(a.pid) {
-            win::kill_pid(a.pid);
-        }
+        a.end();
     }
     keep().lock().unwrap().remove(id);
     event(id, "workspace_stop", summary.clone());
@@ -269,7 +279,7 @@ pub fn list() -> Vec<Value> {
             let id = e.file_name().to_string_lossy().to_string();
             if let Ok(m) = load(&id) {
                 let live = !m.stopped && win::open_desktop(&m.desktop).is_ok();
-                let running = m.apps.iter().filter(|a| win::process_alive(a.pid)).count();
+                let running = m.apps.iter().filter(|a| a.runs()).count();
                 out.push(json!({"id": id, "live": live, "stopped": m.stopped, "purpose": m.purpose, "apps_running": running, "created": m.created}));
             }
         }
@@ -283,7 +293,7 @@ pub fn status(id: &str) -> Result<Value> {
     let apps: Vec<Value> = m
         .apps
         .iter()
-        .map(|a| json!({"app_id": a.app_id, "name": a.name, "pid": a.pid, "command": a.command, "running": win::process_alive(a.pid), "software_render": a.software_render}))
+        .map(|a| json!({"app_id": a.app_id, "name": a.name, "pid": a.pid, "command": a.command, "running": a.runs(), "software_render": a.software_render}))
         .collect();
     let windows = if live { win::list_windows(&win::open_desktop(&m.desktop)?, false) } else { vec![] };
     Ok(json!({"id": m.id, "live": live, "purpose": m.purpose, "desktop": m.desktop, "size": [m.width, m.height], "apps": apps, "windows": windows, "user_desktop": win::input_desktop_name(), "event_sequence": m.event_seq}))
@@ -484,7 +494,7 @@ pub fn kill_app(id: &str, target: &str, dry_run: bool) -> Result<Value> {
     if dry_run {
         return Ok(json!({"dry_run": true, "would_kill": app}));
     }
-    let ok = win::kill_pid(app.pid);
+    let ok = app.end();
     event(id, "kill_app", json!({"app_id": app.app_id, "pid": app.pid, "ok": ok}));
     Ok(json!({"killed": ok, "app": app}))
 }
@@ -858,7 +868,7 @@ pub fn cleanup_stale(only: Option<&str>, dry_run: bool) -> Result<Value> {
                 continue;
             };
             let desktop_live = win::open_desktop(&m.desktop).is_ok();
-            let running: Vec<u32> = m.apps.iter().filter(|a| win::process_alive(a.pid)).map(|a| a.pid).collect();
+            let running: Vec<u32> = m.apps.iter().filter(|a| a.runs()).map(|a| a.pid).collect();
             let job_pids: Vec<u32> = win::open_job(&m.job).map(|j| win::job_pids(&j)).unwrap_or_default();
             let stale = m.stopped || (!desktop_live && running.is_empty() && job_pids.is_empty());
             if !stale {
@@ -938,7 +948,7 @@ pub fn find_app(m: &Manifest, target: &str) -> Result<App> {
 /// The one of them that has windows and can be ended: the last that still runs. A program that
 /// hands a second start over to its first one leaves the older app running.
 fn live_app(m: &Manifest, target: &str) -> Result<App> {
-    called(m, target).find(|a| win::process_alive(a.pid)).cloned().map_or_else(|| find_app(m, target), Ok)
+    called(m, target).find(|a| a.runs()).cloned().map_or_else(|| find_app(m, target), Ok)
 }
 
 fn called<'a>(m: &'a Manifest, target: &'a str) -> impl Iterator<Item = &'a App> {
@@ -964,7 +974,7 @@ pub fn read_app_log(id: &str, app: &str, stream: &str, tail_bytes: u64) -> Resul
             None => json!({"text": "", "note": "this app was started by an older version, without a log"}),
         }
     };
-    let mut out = json!({"app_id": a.app_id, "name": a.name, "kind": a.kind, "running": win::process_alive(a.pid), "workspace_stopped": m.stopped});
+    let mut out = json!({"app_id": a.app_id, "name": a.name, "kind": a.kind, "running": a.runs(), "workspace_stopped": m.stopped});
     match stream {
         "stdout" => out["stdout"] = one(&a.stdout_log),
         "stderr" => out["stderr"] = one(&a.stderr_log),
@@ -1050,12 +1060,13 @@ mod tests {
     fn a_name_used_again_means_the_app_started_last_that_runs() {
         const ENDED: u32 = 4_000_000_000;
         let me = std::process::id();
+        let app = |app_id: &str, pid: u32| App { started: now(), ..app(app_id, "excel", pid) };
         for (first, second, meant, why) in [
             (ENDED, me, me, "started again after the first one ended"),
             (me, ENDED, me, "the second start handed over to the first one and ended"),
             (ENDED, ENDED + 4, ENDED + 4, "both ended"),
         ] {
-            let ws = Workspace::on_paper("again", false, vec![app("app-1", "excel", first), app("app-2", "excel", second)]);
+            let ws = Workspace::on_paper("again", false, vec![app("app-1", first), app("app-2", second)]);
             let wm = WindowMatch { app: Some("excel".into()), ..Default::default() };
             let found = fitting(&load(&ws.id).unwrap(), &wm, vec![window(first), window(second)]).unwrap();
             assert_eq!(found.iter().map(|w| w.pid).collect::<Vec<_>>(), [meant], "windows, when {why}");
@@ -1069,6 +1080,64 @@ mod tests {
         max_depth: Option<usize>,
         #[serde(flatten)]
         window: WindowMatch,
+    }
+
+    /// A program of the user, outside every workspace, waiting for input.
+    struct Theirs(std::process::Child);
+
+    impl Theirs {
+        fn start() -> Theirs {
+            let c = std::process::Command::new("cmd.exe").stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::null()).spawn().unwrap();
+            Theirs(c)
+        }
+
+        fn alive(&mut self) -> bool {
+            std::thread::sleep(Duration::from_millis(300));
+            self.0.try_wait().unwrap().is_none()
+        }
+    }
+
+    impl Drop for Theirs {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    /// A workspace with a command of its own still running, and an app that ended long ago and
+    /// whose pid now belongs to a program of the user.
+    fn with_a_reused_pid(name: &str, theirs: &Theirs) -> (crate::testkit::Workspace, u32) {
+        use crate::testkit::{app, Workspace};
+        let ws = Workspace::start(name);
+        let ping: Vec<String> = ["-n", "30", "127.0.0.1"].map(String::from).to_vec();
+        let r = run_app(&ws.id, "ping.exe", &ping, None, &[], None, 300, 1000, false, &crate::Permissions::default()).unwrap();
+        assert_eq!(r["still_running"], true, "{r}");
+        let mut m = load(&ws.id).unwrap();
+        let own = m.apps[0].pid;
+        m.apps.push(app("app-9", "excel", theirs.0.id()));
+        save(&m).unwrap();
+        (ws, own)
+    }
+
+    #[test]
+    fn stopping_ends_only_programs_of_the_workspace() {
+        let mut theirs = Theirs::start();
+        let (ws, own) = with_a_reused_pid("reusedstop", &theirs);
+        assert!(theirs.alive());
+        stop(&ws.id, false).unwrap();
+        assert!(!win::process_alive(own), "the workspace's own command still runs");
+        assert!(theirs.alive(), "workspace_stop ended a program of the user that got the pid of an app that had ended");
+    }
+
+    #[test]
+    fn killing_an_app_that_ended_leaves_its_pid_alone() {
+        let mut theirs = Theirs::start();
+        let (ws, own) = with_a_reused_pid("reusedkill", &theirs);
+        let _ = kill_app(&ws.id, "excel", false);
+        assert!(theirs.alive(), "workspace_kill_app ended a program of the user that got the pid of an app that had ended");
+        kill_app(&ws.id, &own.to_string(), false).unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!win::process_alive(own), "the workspace's own command still runs");
     }
 
     #[test]

@@ -100,7 +100,8 @@ fn registry_row(id: &str, pid: u32) -> std::path::PathBuf {
 }
 
 /// Registered viewers (started by this program), with whether each still runs. A pid counts as
-/// the viewer only while it still runs the recorded program.
+/// the viewer only while it still is the recorded start of the recorded program: the MCP server
+/// and the daemon are the same program.
 pub fn registry(id: Option<&str>) -> Vec<(std::path::PathBuf, serde_json::Value)> {
     let mut out = vec![];
     if let Ok(rd) = std::fs::read_dir(ws::root().join("viewers")) {
@@ -112,7 +113,7 @@ pub fn registry(id: Option<&str>) -> Vec<(std::path::PathBuf, serde_json::Value)
             }
             let pid = v["pid"].as_u64().unwrap_or(0) as u32;
             let image = win::process_image(pid);
-            let live = win::process_alive(pid) && image.eq_ignore_ascii_case(v["exe"].as_str().unwrap_or(""));
+            let live = win::started_runs(pid, v["started"].as_u64().unwrap_or(0)) && image.eq_ignore_ascii_case(v["exe"].as_str().unwrap_or(""));
             v["running"] = serde_json::json!(live);
             v["stale"] = serde_json::json!(!live);
             out.push((e.path(), v));
@@ -132,7 +133,7 @@ pub fn close(id: Option<&str>, all: bool, dry_run: bool) -> anyhow::Result<serde
         let running = v["running"] == true;
         if !dry_run {
             if running {
-                win::kill_pid(pid);
+                win::kill_started(pid, v["started"].as_u64().unwrap_or(0));
             }
             let _ = std::fs::remove_file(&path);
         }
@@ -434,4 +435,25 @@ pub fn run(id: &str) -> Result<()> {
     }
     let _ = std::fs::remove_file(registry_row(id, std::process::id()));
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_pid_that_went_to_another_copy_of_this_program_is_no_viewer() {
+        let ws = crate::testkit::Workspace::on_paper("reusedviewer", false, vec![]);
+        let me = std::process::id();
+        let row = registry_row(&ws.id, me);
+        std::fs::create_dir_all(row.parent().unwrap()).unwrap();
+        let running = |started: u64| {
+            let v = serde_json::json!({"id": ws.id, "pid": me, "exe": std::env::current_exe().unwrap(), "started": started});
+            std::fs::write(&row, v.to_string()).unwrap();
+            registry(Some(&ws.id))[0].1["running"] == true
+        };
+        let (now, long_ago) = (running(ws::now()), running(1));
+        std::fs::remove_file(&row).unwrap();
+        assert!(now && !long_ago, "started now: {now}, started long ago: {long_ago}");
+    }
 }

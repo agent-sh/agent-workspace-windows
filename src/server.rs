@@ -1189,7 +1189,7 @@ impl Server {
     #[tool(name = "workspace_list_apps", description = "Apps launched in the workspace and whether they still run.", annotations(read_only_hint = true, open_world_hint = false))]
     fn workspace_list_apps(&self, Parameters(p): Parameters<IdOnly>) -> CallToolResult {
         match ws::load(&id_of(&p.id)) {
-            Ok(m) => text(json!({"apps": m.apps.iter().map(|a| json!({"app_id": a.app_id, "name": a.name, "pid": a.pid, "command": a.command, "running": win::process_alive(a.pid)})).collect::<Vec<_>>()})),
+            Ok(m) => text(json!({"apps": m.apps.iter().map(|a| json!({"app_id": a.app_id, "name": a.name, "pid": a.pid, "command": a.command, "running": a.runs()})).collect::<Vec<_>>()})),
             Err(e) => fail(e),
         }
     }
@@ -1739,15 +1739,15 @@ impl Server {
             let a = ws::find_app(&m, &p.app_id)?;
             let t0 = std::time::Instant::now();
             let timeout = p.timeout_ms.unwrap_or(30_000);
-            let mut code = if win::process_alive(a.pid) { win::wait_pid(a.pid, timeout).unwrap_or(None) } else { None };
-            let ended = !win::process_alive(a.pid);
+            let mut code = if a.runs() { win::wait_pid(a.pid, timeout).unwrap_or(None) } else { None };
+            let ended = !a.runs();
             if ended && code.is_none() && a.kind == "terminal" {
                 // the daemon still holds the terminal's process handle
                 code = actions::via_daemon(&id, &json!({"action": "terminal_read", "terminal_id": a.name})).ok().and_then(|v| v["exit_code"].as_u64()).map(|c| c as u32);
             }
             let mut killed = false;
             if !ended && kill {
-                killed = win::kill_pid(a.pid);
+                killed = a.end();
                 ws::event(&id, "kill_app", json!({"app_id": a.app_id, "pid": a.pid, "reason": "wait_app timeout"}));
             }
             Ok(json!({"app_id": a.app_id, "name": a.name, "pid": a.pid, "exited": ended, "exit_code": code, "timed_out": !ended, "killed_on_timeout": killed, "ms": t0.elapsed().as_millis() as u64}))
@@ -2175,7 +2175,7 @@ impl Server {
         match ws::load(id) {
             Ok(m) => {
                 let live = !m.stopped && win::open_desktop(&m.desktop).is_ok();
-                let apps: Vec<Value> = m.apps.iter().filter(|a| win::process_alive(a.pid)).map(|a| json!({"app_id": a.app_id, "name": a.name, "pid": a.pid})).collect();
+                let apps: Vec<Value> = m.apps.iter().filter(|a| a.runs()).map(|a| json!({"app_id": a.app_id, "name": a.name, "pid": a.pid})).collect();
                 let windows: Vec<Value> = if live {
                     win::open_desktop(&m.desktop).map(|d| win::list_windows(&d, false).into_iter().take(15).map(|w| json!({"window_id": w.window_id, "title": w.title, "class": w.class, "pid": w.pid, "minimized": w.minimized})).collect()).unwrap_or_default()
                 } else {
@@ -2261,6 +2261,7 @@ pub async fn serve(perms: Permissions) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testkit::{app, Workspace};
 
     #[test]
     fn a_control_file_that_cannot_be_read_is_not_a_resume() {
@@ -2271,5 +2272,19 @@ mod tests {
             assert_ne!(control_from(file).mode, "active", "the file is {what}, and the agent may act although the user paused it");
         }
         assert_eq!(control_from(Ok(r#"{"mode":"active"}"#.into())).mode, "active");
+    }
+
+    #[test]
+    fn waiting_for_an_app_that_ended_leaves_its_pid_alone() {
+        let mut theirs = std::process::Command::new("cmd.exe").stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::null()).spawn().unwrap();
+        let ws = Workspace::on_paper("reusedwait", false, vec![app("app-1", "excel", theirs.id())]);
+        let p = WaitAppParams { id: Some(ws.id.clone()), app_id: "excel".into(), timeout_ms: Some(300), kill_on_timeout: Some(true) };
+        let r = Server { perms: Permissions::default() }.workspace_wait_app(Parameters(p));
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let alive = theirs.try_wait().unwrap().is_none();
+        let _ = (theirs.kill(), theirs.wait());
+        assert!(alive, "workspace_wait_app ended a program of the user that got the pid of an app that had ended");
+        let r: Value = serde_json::from_str(&r.content[0].as_text().unwrap().text).unwrap();
+        assert_eq!((&r["exited"], &r["killed_on_timeout"]), (&json!(true), &json!(false)), "{r}");
     }
 }

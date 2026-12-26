@@ -314,6 +314,43 @@ pub fn kill_pid(pid: u32) -> bool {
     }
 }
 
+/// The program that was started under this pid and noted at this time (seconds since 1970), if the
+/// pid is still its own. Windows gives the pid of a program that ended to the next one, which may
+/// be the user's. The time is noted after the start, which may take half a minute.
+fn started_as(pid: u32, noted: u64, access: u32) -> Option<ProcessHandle> {
+    let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | access, 0, pid) };
+    let h = (!h.is_null()).then_some(ProcessHandle(h))?;
+    const TO_1970_S: u64 = 11_644_473_600;
+    let made = (times(h.0)?[0] / 10_000_000).checked_sub(TO_1970_S)?;
+    (made <= noted + 5 && noted <= made + 120).then_some(h)
+}
+
+struct ProcessHandle(HANDLE);
+
+impl Drop for ProcessHandle {
+    fn drop(&mut self) {
+        unsafe { CloseHandle(self.0) };
+    }
+}
+
+pub fn started_runs(pid: u32, noted: u64) -> bool {
+    let mut code = 0u32;
+    started_as(pid, noted, 0).is_some_and(|h| unsafe { GetExitCodeProcess(h.0, &mut code) != 0 } && code == STILL_ACTIVE as u32)
+}
+
+pub fn kill_started(pid: u32, noted: u64) -> bool {
+    started_as(pid, noted, PROCESS_TERMINATE).is_some_and(|h| unsafe { TerminateProcess(h.0, 1) != 0 })
+}
+
+/// When a process was made and ended, and the processor time it used in the kernel and outside
+/// it, in units of 100 ns (the first two since 1601).
+fn times(h: HANDLE) -> Option<[u64; 4]> {
+    let mut t: [FILETIME; 4] = unsafe { std::mem::zeroed() };
+    let [made, exit, kernel, user] = &mut t;
+    let ok = unsafe { GetProcessTimes(h, made, exit, kernel, user) } != 0;
+    ok.then(|| t.map(|f| (u64::from(f.dwHighDateTime) << 32) | u64::from(f.dwLowDateTime)))
+}
+
 pub fn process_image(pid: u32) -> String {
     unsafe {
         let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
@@ -477,12 +514,9 @@ fn cpu_ms(pid: u32) -> Option<u64> {
         if h.is_null() {
             return None;
         }
-        let mut t: [FILETIME; 4] = std::mem::zeroed();
-        let [made, exit, kernel, user] = &mut t;
-        let ok = GetProcessTimes(h, made, exit, kernel, user) != 0;
+        let t = times(h);
         CloseHandle(h);
-        let ms = |f: &FILETIME| ((u64::from(f.dwHighDateTime) << 32) | u64::from(f.dwLowDateTime)) / 10_000;
-        ok.then(|| ms(kernel) + ms(user))
+        t.map(|[_, _, kernel, user]| kernel / 10_000 + user / 10_000)
     }
 }
 

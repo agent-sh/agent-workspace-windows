@@ -4,7 +4,7 @@ A hidden Windows desktop that an AI agent controls over MCP. Apps run there, nev
 
 ## How it works
 
-- **Workspace** = a named Win32 desktop (`CreateDesktop`) in the user's session plus a job object that holds every app launched into it. `workspace_stop` ends the job.
+- **Workspace** = a named Win32 desktop (`CreateDesktop`) in the user's session plus a job object that holds every app launched into it. `workspace_stop` ends the job. An app is known by its pid and its start time, so a program that got the pid of an app that had ended is never taken for it.
 - **Daemon** = one helper process per workspace, started inside that desktop and job, reached over a named pipe (`\\.\pipe\agentws-<id>`). Input and UI Automation run there, like the per-display daemon on Linux. It also keeps the desktop alive.
 - **A server that ends** = the daemon, the viewer and launched programs are no descendants of the MCP server, so a client that ends its server with the whole process tree (`taskkill /T`, for example after a long call), or that quits, leaves the workspace and unsaved work in place, and the next server picks it up. It runs until `workspace_stop`, Stop in the viewer or sign-out. A `workspace_run_app` command is still a child of its server and ends with its process tree. The daemon and the viewer keep the exe open: stop the workspaces before replacing it by hand.
 - **Screenshots** = every window captured with `PrintWindow(PW_RENDERFULLCONTENT)` and composited in stacking order.

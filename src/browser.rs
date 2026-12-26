@@ -638,10 +638,17 @@ fn max_text(step: &Value) -> usize {
 
 /// Wait until a new document finished loading (or the time is up).
 fn wait_load(w: &mut Ws, origin_before: f64, timeout: Duration) -> bool {
+    wait_load_begun(w, origin_before, timeout, timeout)
+}
+
+/// As wait_load, but give up when no new page has begun within `begin`.
+fn wait_load_begun(w: &mut Ws, origin_before: f64, begin: Duration, timeout: Duration) -> bool {
     let t0 = Instant::now();
-    while t0.elapsed() < timeout {
+    let mut begun = false;
+    while t0.elapsed() < if begun { timeout } else { begin.min(timeout) } {
         if let Ok(v) = w.eval("({o: performance.timeOrigin, s: document.readyState})") {
-            if v["o"].as_f64().unwrap_or(origin_before) != origin_before && v["s"] == "complete" {
+            begun = v["o"].as_f64().unwrap_or(origin_before) != origin_before;
+            if begun && v["s"] == "complete" {
                 return true;
             }
         }
@@ -751,6 +758,42 @@ pub fn click(id: &str, step: &Value, last: &mut Option<String>) -> Result<Value>
     Ok(out)
 }
 
+/// Before Enter: note the events it causes. Whether a script of the page takes one shows only
+/// after all its handlers ran, so the events themselves are kept.
+const WATCH_ENTER_JS: &str = r##"(() => {
+  const seen = window.__awEnter = { submit: null, keys: [] };
+  const once = { capture: true, once: true };
+  addEventListener("submit", (e) => { seen.submit = e; }, once);
+  for (const type of ["keydown", "keypress"]) addEventListener(type, (e) => { seen.keys.push(e); }, once);
+  return true;
+})()"##;
+
+const ENTER_TAKEN_JS: &str = r##"(() => {
+  const seen = window.__awEnter;
+  if (!seen) return "browser";
+  if (seen.submit) return seen.submit.defaultPrevented ? "script" : "browser";
+  return seen.keys.some((e) => e.defaultPrevented) ? "script" : null;
+})()"##;
+
+/// Who took the Enter that was sent: the browser, which sends the form and loads the answer as a
+/// new page, a script of the page, or no one.
+#[derive(PartialEq)]
+enum Taken {
+    Browser,
+    Script,
+    NoOne,
+}
+
+fn enter_taken(w: &mut Ws) -> Taken {
+    match w.eval(ENTER_TAKEN_JS) {
+        Ok(v) if v == "browser" => Taken::Browser,
+        Ok(Value::Null | Value::Bool(false)) => Taken::NoOne,
+        Ok(_) => Taken::Script,
+        // No answer: the page is changing.
+        Err(_) => Taken::Browser,
+    }
+}
+
 pub fn type_text(id: &str, step: &Value, last: &mut Option<String>) -> Result<Value> {
     let text = step.get("text").and_then(|x| x.as_str()).ok_or_else(|| anyhow!("browser_type needs \"text\""))?;
     let (_b, t, mut w) = page(id, step, last)?;
@@ -774,8 +817,10 @@ pub fn type_text(id: &str, step: &Value, last: &mut Option<String>) -> Result<Va
         method = "dom_value";
     }
     let mut submitted = false;
+    let mut script = false;
     if flag(step, "submit").unwrap_or(false) {
         let before_o = origin(&mut w);
+        w.eval(WATCH_ENTER_JS)?;
         for (ty, extra) in [("rawKeyDown", json!({})), ("char", json!({"text": "\r"})), ("keyUp", json!({}))] {
             let mut p = json!({"type": ty, "key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13, "nativeVirtualKeyCode": 13});
             if let (Value::Object(a), Value::Object(b)) = (&mut p, extra) {
@@ -784,11 +829,15 @@ pub fn type_text(id: &str, step: &Value, last: &mut Option<String>) -> Result<Va
             w.call("Input.dispatchKeyEvent", p)?;
         }
         std::thread::sleep(Duration::from_millis(250));
-        let o = w.eval("performance.timeOrigin").ok().and_then(|v| v.as_f64());
-        if o.map(|o| o == before_o).unwrap_or(false) {
+        let mut taken = enter_taken(&mut w);
+        if taken == Taken::NoOne {
             let _ = w.eval(r#"(() => { const f = window.__awTarget && window.__awTarget.form; if (f) { f.requestSubmit ? f.requestSubmit() : f.submit(); return true; } return false; })()"#);
+            taken = enter_taken(&mut w);
         }
-        wait_load(&mut w, before_o, timeout_of(step, 15_000));
+        script = taken == Taken::Script;
+        // A script may show the answer in the same page, or open a new one when it has it.
+        let timeout = timeout_of(step, 15_000);
+        wait_load_begun(&mut w, before_o, if taken == Taken::Browser { timeout } else { Duration::from_secs(2) }, timeout);
         submitted = true;
     }
     let mut target = found.clone();
@@ -796,6 +845,9 @@ pub fn type_text(id: &str, step: &Value, last: &mut Option<String>) -> Result<Va
         o.remove("origin");
     }
     let mut out = json!({"typed_chars": text.chars().count(), "method": method, "into": target, "submitted": submitted, "ms": t0.elapsed().as_millis() as u64, "target_id": t["target_id"]});
+    if script {
+        out["note"] = json!("a script of the page took Enter, and the form was not sent a second time: see in the page what it did");
+    }
     if flag(step, "snapshot").unwrap_or(submitted) {
         out["snapshot"] = snapshot_with(&mut w, max_text(step))?;
     }
@@ -909,4 +961,26 @@ pub fn selection(id: &str, cut: bool, max_bytes: usize) -> Result<(String, bool)
     let (_b, _t, mut w) = page(id, &json!({}), &mut last)?;
     let v = w.eval(&SELECTION_JS.replace("__CUT__", if cut { "true" } else { "false" }).replace("__MAX__", &max_bytes.to_string()))?;
     Ok((v["text"].as_str().unwrap_or("").to_string(), v["deleted"] == true))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testkit::{Folder, FormPage, Workspace};
+    use std::sync::atomic::Ordering;
+
+    #[test]
+    fn a_form_that_a_script_sends_is_sent_once() {
+        // The first page does nothing on Enter, and there the form still has to be sent.
+        for (enter_sends, name) in [(false, "enteroff"), (true, "enteron")] {
+            let (page, browser) = FormPage::open(enter_sends);
+            let dir = Folder::new(name);
+            let ws = Workspace::on_paper(name, false, vec![browser.app("app-1", 4, &dir.0)]);
+            let step = json!({"action": "browser_type", "selector": "#m", "text": "hello", "submit": true, "snapshot": false});
+            let r = type_text(&ws.id, &step, &mut None).unwrap();
+            assert_eq!(r["submitted"], true, "{r}");
+            assert_eq!(page.sent.load(Ordering::SeqCst), 1, "times the form was sent, when Enter in the field sends it: {enter_sends}");
+            assert!(r["ms"].as_u64().unwrap() < 8000, "waited for a new page that never comes: {r}");
+        }
+    }
 }

@@ -582,7 +582,8 @@ pub struct BrowserTypeParams {
     pub text: String,
     /// Empty the field first.
     pub clear: Option<bool>,
-    /// Press Enter afterwards (submits the form) and wait for the page.
+    /// Press Enter afterwards (submits the form) and wait for the page. When a script of the page takes Enter,
+    /// a new page is waited for only if it begins within 2 s.
     pub submit: Option<bool>,
     /// Return a page snapshot (default: only when submit=true).
     pub snapshot: Option<bool>,

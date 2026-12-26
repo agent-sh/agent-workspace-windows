@@ -142,6 +142,47 @@ impl Drop for Window {
     }
 }
 
+const HANGS: &str = "AGENT_WORKSPACE_TEST_HANGS";
+
+/// Another program with a window that has stopped answering: this test program, run again.
+pub struct HungProgram(std::process::Child);
+
+impl HungProgram {
+    pub fn start(desktop: &str, class: &str) -> (HungProgram, i64) {
+        let mut c = std::process::Command::new(std::env::current_exe().unwrap());
+        c.args(["--ignored", "--exact", "testkit::the_program_that_hangs"]).env(HANGS, format!("{desktop} {class}")).stdout(std::process::Stdio::null());
+        let p = HungProgram(c.spawn().unwrap());
+        let (name, class, pid, t0) = (desktop.to_string(), class.to_string(), p.0.id(), std::time::Instant::now());
+        // Wine shows a thread only the windows of its own desktop.
+        let find = move || loop {
+            if let Some(w) = win::list_windows(&win::open_desktop(&name).unwrap(), false).into_iter().find(|w| w.pid == pid && w.class == class) {
+                return w.window_id;
+            }
+            assert!(t0.elapsed() < Duration::from_secs(20), "the other program has no window");
+            std::thread::sleep(Duration::from_millis(30));
+        };
+        (p, win::on_desktop(desktop, find).unwrap())
+    }
+}
+
+impl Drop for HungProgram {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[test]
+#[ignore = "HungProgram runs it"]
+fn the_program_that_hangs() {
+    if let Ok(v) = std::env::var(HANGS) {
+        let (desktop, class) = v.split_once(' ').unwrap();
+        let _window = Window::open(desktop, class, false);
+        std::thread::sleep(Duration::from_secs(120));
+        std::process::exit(0);
+    }
+}
+
 /// Run f on a thread of its own. None when it did not come back in time.
 pub fn within<R: Send + 'static>(time: Duration, f: impl FnOnce() -> R + Send + 'static) -> Option<R> {
     let (tx, rx) = mpsc::channel();

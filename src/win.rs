@@ -5,6 +5,7 @@ use anyhow::{anyhow, bail, Result};
 use serde::Serialize;
 use std::ffi::c_void;
 use std::ptr::{null, null_mut};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Gdi::*;
@@ -546,7 +547,21 @@ pub fn send_click(h: HWND) {
 /// SendMessage that gives up on a program that hangs, instead of hanging with it.
 unsafe fn ask(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<usize> {
     let mut out: usize = 0;
-    (SendMessageTimeoutW(h, msg, wp, lp, SMTO_ABORTIFHUNG, 5_000, &mut out) != 0).then_some(out)
+    (SendMessageTimeoutW(h, msg, wp, lp, SMTO_ABORTIFHUNG, ANSWER_MS, &mut out) != 0).then_some(out)
+}
+
+/// How long a program may take to answer: Windows itself calls one that takes longer "not responding".
+const ANSWER_MS: u32 = 5_000;
+
+/// For calls that wait for the program without a limit of their own.
+fn answers(h: HWND) -> bool {
+    unsafe { ask(h, WM_NULL, 0, 0) }.is_some()
+}
+
+/// Move, size or stack a window of another program. One that hangs does it once it goes on.
+fn place(h: HWND, after: HWND, (x, y, w, hh): (i32, i32, i32, i32), flags: SET_WINDOW_POS_FLAGS) -> bool {
+    let later = if answers(h) { 0 } else { SWP_ASYNCWINDOWPOS };
+    unsafe { SetWindowPos(h, after, x, y, w, hh, SWP_NOACTIVATE | flags | later) != 0 }
 }
 
 /// Processor time a process has used, in milliseconds.
@@ -670,7 +685,7 @@ pub fn is_window(h: HWND) -> bool {
 }
 
 pub fn move_window(h: HWND, x: i32, y: i32, w: i32, hh: i32) -> bool {
-    unsafe { MoveWindow(h, x, y, w, hh, 1) != 0 }
+    place(h, null_mut(), (x, y, w, hh), SWP_NOZORDER)
 }
 
 pub fn close_window(h: HWND) -> bool {
@@ -683,8 +698,38 @@ pub fn screen_size() -> (i32, i32) {
 
 // ---------------------------------------------------------------- capture
 
-/// BGRA pixels of one window, captured with PrintWindow(PW_RENDERFULLCONTENT).
-pub fn capture_window(h: HWND) -> Result<(i32, i32, Vec<u8>)> {
+type Picture = Result<(i32, i32, Vec<u8>)>;
+
+/// BGRA pixels of one window. The window's program draws them, so the capture has a thread of its
+/// own that is left behind when the program hangs, one for a window, until it goes on or ends.
+pub fn capture_window(h: HWND) -> Picture {
+    static LEFT: Mutex<Vec<isize>> = Mutex::new(vec![]);
+    let left = || LEFT.lock().unwrap_or_else(|e| e.into_inner());
+    let raw = h as isize;
+    let hangs = || anyhow!("not in the picture, its program does not answer. If it is only busy, use wait_ready and take the picture again");
+    if left().contains(&raw) {
+        return Err(hangs());
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    let desktop = unsafe { GetThreadDesktop(GetCurrentThreadId()) } as isize;
+    std::thread::spawn(move || {
+        unsafe { SetThreadDesktop(desktop as HDESK) };
+        let _ = tx.send(print_window(raw as HWND));
+        left().retain(|x| *x != raw);
+    });
+    if let Ok(r) = rx.recv_timeout(Duration::from_millis(ANSWER_MS.into())) {
+        return r;
+    }
+    // It may have come just now: then its thread has passed, or will pass, the line that clears it.
+    let mut left = left();
+    rx.try_recv().unwrap_or_else(|_| {
+        left.push(raw);
+        Err(hangs())
+    })
+}
+
+/// PrintWindow(PW_RENDERFULLCONTENT). It waits for the window's program.
+fn print_window(h: HWND) -> Picture {
     let r = rect(h);
     let (w, hh) = (r.right - r.left, r.bottom - r.top);
     if w <= 0 || hh <= 0 {
@@ -840,7 +885,7 @@ pub fn post_click(d: &Desktop, sx: i32, sy: i32, button: Button, count: u32) -> 
         Button::Middle => (WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MBUTTONDBLCLK, MK_MBUTTON),
     };
     unsafe {
-        let hit = SendMessageW(target, WM_NCHITTEST, 0, make_lparam(sx, sy));
+        let hit = ask(target, WM_NCHITTEST, 0, make_lparam(sx, sy)).unwrap_or(HTCLIENT as usize) as isize;
         PostMessageW(target, WM_SETCURSOR, target as WPARAM, ((down as isize) << 16) | (hit & 0xffff));
         PostMessageW(target, WM_MOUSEMOVE, 0, lp);
         for i in 0..count.max(1) {
@@ -982,6 +1027,9 @@ pub fn on_desktop<R: Send + 'static>(desktop: &str, f: impl FnOnce() -> R + Send
 
 /// Move keyboard focus to a control in another thread (call on a thread of the same desktop).
 pub fn focus_control(h: HWND) -> bool {
+    if !answers(h) {
+        return false;
+    }
     let (_, ttid) = window_pid(h);
     let me = unsafe { GetCurrentThreadId() };
     unsafe {
@@ -1024,8 +1072,9 @@ pub fn press_button(h: HWND) -> bool {
 /// Give a top-level window activation and focus without touching the user's desktop.
 pub fn activate(h: HWND) {
     unsafe {
-        SendMessageW(h, WM_ACTIVATE, WA_ACTIVE as WPARAM, 0);
-        SendMessageW(h, WM_SETFOCUS, 0, 0);
+        if ask(h, WM_ACTIVATE, WA_ACTIVE as WPARAM, 0).is_some() {
+            ask(h, WM_SETFOCUS, 0, 0);
+        }
     }
 }
 
@@ -1349,7 +1398,7 @@ pub fn decode_console(bytes: &[u8]) -> String {
 
 /// Put a window on top of the workspace's stacking order without activating it.
 pub fn raise(h: HWND) -> bool {
-    unsafe { SetWindowPos(h, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW) != 0 }
+    place(h, HWND_TOP, (0, 0, 0, 0), SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW)
 }
 
 pub fn minimize(h: HWND) -> bool {
@@ -1377,13 +1426,11 @@ pub fn thread_active(h: HWND) -> Option<(HWND, HWND)> {
     Some((gi.hwndActive, gi.hwndFocus))
 }
 
-/// Insert text at the caret of an Edit or RichEdit control (EM_REPLACESEL, undoable).
+/// Insert text at the caret of an Edit or RichEdit control (EM_REPLACESEL, undoable). False when
+/// its program did not take it.
 pub fn replace_sel(h: HWND, text: &str) -> bool {
     let w = wide(&text.replace("\r\n", "\n").replace('\n', "\r\n"));
-    unsafe {
-        SendMessageW(h, 0x00C2, 1, w.as_ptr() as LPARAM); // EM_REPLACESEL
-    }
-    true
+    unsafe { ask(h, 0x00C2, 1, w.as_ptr() as LPARAM) }.is_some() // EM_REPLACESEL
 }
 
 /// Wait for a process by pid. Ok(Some(code)) when it ended within ms, Ok(None) on timeout.
@@ -1573,24 +1620,25 @@ pub fn wait_handle(h: HANDLE) {
 
 /// The selection of an Edit control (UTF-16 indexes), read from EM_GETSEL's return value;
 /// None when the control is longer than that value can tell (65535 characters).
-pub fn edit_selection(h: HWND) -> Option<(usize, usize)> {
-    let r = unsafe { SendMessageW(h, 0x00B0, 0, 0) } as usize; // EM_GETSEL
+pub fn edit_selection(h: HWND) -> Result<Option<(usize, usize)>> {
+    let r = unsafe { ask(h, 0x00B0, 0, 0) }.ok_or_else(no_answer)?; // EM_GETSEL
     let (a, b) = (r & 0xffff, (r >> 16) & 0xffff);
-    let len = unsafe { SendMessageW(h, WM_GETTEXTLENGTH, 0, 0) } as usize;
-    if len >= 0xffff {
-        return None;
-    }
-    Some((a.min(b), a.max(b)))
+    let len = unsafe { ask(h, WM_GETTEXTLENGTH, 0, 0) }.ok_or_else(no_answer)?;
+    Ok((len < 0xffff).then_some((a.min(b), a.max(b))))
+}
+
+fn no_answer() -> anyhow::Error {
+    anyhow!("the program does not answer")
 }
 
 /// A control's text as UTF-16 units (indexes match EM_GETSEL).
-pub fn get_text_utf16(h: HWND) -> Vec<u16> {
+pub fn get_text_utf16(h: HWND) -> Result<Vec<u16>> {
     unsafe {
-        let n = SendMessageW(h, WM_GETTEXTLENGTH, 0, 0) as usize;
+        let n = ask(h, WM_GETTEXTLENGTH, 0, 0).ok_or_else(no_answer)?;
         let mut buf = vec![0u16; n + 1];
-        let got = SendMessageW(h, WM_GETTEXT, (n + 1) as WPARAM, buf.as_mut_ptr() as LPARAM) as usize;
+        let got = ask(h, WM_GETTEXT, (n + 1) as WPARAM, buf.as_mut_ptr() as LPARAM).ok_or_else(no_answer)?;
         buf.truncate(got.min(n));
-        buf
+        Ok(buf)
     }
 }
 
@@ -1624,5 +1672,62 @@ mod tests {
         assert!(is_group_box("Button", 0x5000_0007));
         assert!(!is_group_box("Button", 0x5000_0001));
         assert!(!is_group_box("Edit", 0x5000_0007));
+    }
+
+    #[test]
+    fn a_program_that_hangs_does_not_hang_us() {
+        use crate::testkit::{within, Window, Workspace};
+        type Act = fn(HWND, &Desktop);
+        const ACTS: [(&str, Act); 10] = [
+            ("click", |_, d| {
+                let _ = post_click(d, 50, 50, Button::Left, 1);
+            }),
+            ("activate", |h, _| activate(h)),
+            ("paste into a field", |h, _| {
+                replace_sel(h, "x");
+            }),
+            ("read a selection", |h, _| {
+                let _ = edit_selection(h);
+            }),
+            ("read a field", |h, _| {
+                let _ = get_text_utf16(h);
+            }),
+            ("take a picture", |h, _| {
+                let _ = capture_window(h);
+            }),
+            ("raise", |h, _| {
+                raise(h);
+            }),
+            ("move", |h, _| {
+                move_window(h, 20, 20, 300, 200);
+            }),
+            ("focus a control", |h, _| {
+                focus_control(h);
+            }),
+            ("press a chord", |h, _| {
+                let _ = post_key(h, VK_F5, &[VK_CONTROL], 1);
+            }),
+        ];
+        // As a control, the same calls on a program that answers.
+        for answers in [true, false] {
+            let ws = Workspace::start(if answers { "answers" } else { "hangs" });
+            let window = Window::open(&ws.desktop(), "Form", answers);
+            let waits: Vec<_> = ACTS
+                .map(|(what, act)| {
+                    let (h, name) = (window.hwnd, ws.desktop());
+                    // Two messages of ask() may take 5 s each.
+                    let call = move || on_desktop(&name, { let name = name.clone(); move || act(h as HWND, &open_desktop(&name).unwrap()) });
+                    (what, std::thread::spawn(move || within(Duration::from_secs(12), call).is_none()))
+                })
+                .into_iter()
+                .collect();
+            let stuck: Vec<&str> = waits.into_iter().filter_map(|(what, t)| t.join().unwrap().then_some(what)).collect();
+            assert!(stuck.is_empty(), "no answer after 12 s, with a program that answers: {answers}: {stuck:?}");
+            // Its next picture does not wait for it again, and leaves no second thread behind.
+            let (h, t0) = (window.hwnd, Instant::now());
+            let r = on_desktop(&ws.desktop(), move || capture_window(h as HWND).map(|p| (p.0, p.1)).map_err(|e| e.to_string())).unwrap();
+            let expected = if answers { r == Ok((300, 200)) } else { r.as_ref().is_err_and(|e| e.contains("does not answer")) };
+            assert!(expected && t0.elapsed() < Duration::from_secs(2), "answers: {answers}: {r:?} after {:?}", t0.elapsed());
+        }
     }
 }

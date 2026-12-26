@@ -935,12 +935,13 @@ fn read_selection(id: &str, ctx: &mut Ctx, m: &ws::Manifest, w: &win::WinInfo, c
     let lc = cls.to_ascii_lowercase();
     // Plain Edit controls (WinForms TextBox included); RichEdit counts line breaks differently, so it goes through UIA.
     if lc == "edit" || lc.contains(".edit.") {
-        if let Some((a, b)) = win::edit_selection(t) {
-            let all = win::get_text_utf16(t);
+        if let Some((a, b)) = win::edit_selection(t)? {
+            let all = win::get_text_utf16(t)?;
             let (a, b) = (a.min(all.len()), b.min(all.len()));
             let text = String::from_utf16_lossy(&all[a..b]);
-            if cut && fits(&text) {
-                win::replace_sel(t, "");
+            if cut && fits(&text) && !win::replace_sel(t, "") {
+                std::fs::write(ws::clipboard_path(id), &text)?;
+                bail!("the program does not answer. It may still delete the selection when it goes on; the text is in the workspace clipboard");
             }
             return Ok((text, if cut { "edit_em_getsel+em_replacesel" } else { "edit_em_getsel" }, Some(cls)));
         }
@@ -1017,7 +1018,9 @@ fn paste(id: &str, step: &Value, ctx: &mut Ctx) -> Result<Value> {
     // Edit, RichEdit and their superclasses (WinForms TextBox is WindowsForms10.EDIT.*).
     let edit_like = cls == "edit" || cls.starts_with("richedit") || cls.contains(".edit.") || cls.contains(".richedit");
     let method = if (wanted == "auto" || wanted == "replace_sel") && edit_like {
-        win::replace_sel(t, &text);
+        if !win::replace_sel(t, &text) {
+            bail!("{:?} did not take the text: its program does not answer. It may still take it when it goes on, so look before you paste again", w.title);
+        }
         "em_replacesel"
     } else if wanted == "auto" || wanted == "chars" {
         win::post_chars(t, &text);
@@ -1353,6 +1356,19 @@ mod tests {
         let ctrl = win::vk("ctrl").unwrap();
         for (key, mods, leaves) in [("s", vec![ctrl], true), ("o", vec![ctrl], true), ("f7", vec![], true), ("z", vec![ctrl], false), ("a", vec![ctrl], false), ("enter", vec![], false), ("delete", vec![], false), ("f", vec![], false)] {
             assert_eq!(program_chord(key, &mods), leaves, "{key}");
+        }
+    }
+
+    #[test]
+    fn a_step_on_a_program_that_hangs_ends_and_claims_nothing() {
+        use crate::testkit::{within, HungProgram, Workspace};
+        let ws = Workspace::start("hangsteps");
+        let (_program, window) = HungProgram::start(&ws.desktop(), "Form.EDIT.1");
+        for step in [json!({"action": "paste", "text": "x"}), json!({"action": "key", "key": "ctrl+x"}), json!({"action": "key", "key": "ctrl+c"})] {
+            let (id, name, mut s) = (ws.id.clone(), ws.desktop(), step.clone());
+            s["window_id"] = json!(window);
+            let r = within(Duration::from_secs(12), move || win::on_desktop(&name, move || run(&id, &s, &mut Ctx::default(), &Permissions::default())).unwrap());
+            assert!(r.as_ref().is_some_and(|r| r.as_ref().is_err_and(|e| e.to_string().contains("does not answer"))), "{step}: {r:?}");
         }
     }
 

@@ -179,7 +179,7 @@ impl Permissions {
             apps: Vec<String>,
         }
         let text = std::fs::read_to_string(&p).with_context(|| format!("could not read the permissions file {p}"))?;
-        let f: File = serde_json::from_str(&text).with_context(|| format!("the permissions file {p} must be {{\"apps\": [\"name.exe\"]}}, or {{\"apps\": []}} for no limit"))?;
+        let f: File = serde_json::from_str(text.trim_start_matches('\u{feff}')).with_context(|| format!("the permissions file {p} must be {{\"apps\": [\"name.exe\"]}}, or {{\"apps\": []}} for no limit"))?;
         let apps: Vec<String> = f.apps.iter().map(|a| a.to_lowercase()).collect();
         Ok(Self { configured: true, path: Some(p), restricted: !apps.is_empty(), apps })
     }
@@ -323,5 +323,11 @@ mod tests {
         }
         // A key the server does not know, next to the list, is no reason to refuse the file.
         assert!(load("note", r#"{"note":"for the office","apps":["revit.exe"]}"#).unwrap().restricted);
+    }
+
+    #[test]
+    fn a_permissions_file_may_start_with_a_byte_order_mark() {
+        let p = load("bom", "\u{feff}{\"apps\":[\"revit.exe\"]}");
+        assert!(p.as_ref().is_ok_and(|p| p.restricted), "the server does not start: {p:?}");
     }
 }

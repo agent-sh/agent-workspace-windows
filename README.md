@@ -103,3 +103,5 @@ Version 0.4.0. Cross-compiled from Linux: `cargo build --release --target x86_64
 ```
 
 `agent-workspace-windows doctor` checks the machine. Double-clicked, the exe installs itself for the current user and adds itself to Claude Desktop; build with `AW_SETUP_PROFILE=profile.json` (apps, recipe folder, dialog text, `rtl`) and `AW_BUNDLE_GUIDES=dir` (skills to install into `%USERPROFILE%\\.claude\\skills`) to tailor it. Options: `--permissions FILE` (`{"apps": ["revit.exe"]}` limits what can be launched), `AGENT_WORKSPACE_RECIPES` (recipe folder), `AGENT_WORKSPACE_NOTES` (learned notes).
+
+Setup can run again over an older copy. It keeps what you added to its entry in Claude's config, and a list of allowed apps that is already on the PC, in `%LOCALAPPDATA%\AgentWorkspace\permissions.json`. A build with a list of its own sets it only when there is no list yet or the list is empty, and setup says when it kept another one; delete the file to get the build's list.

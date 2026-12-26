@@ -22,6 +22,7 @@ struct Profile {
     ask: String,
     done: String,
     done_reopen: String,
+    apps_kept: String,
     failed: String,
 }
 
@@ -36,6 +37,7 @@ fn profile() -> Profile {
         ask: s("ask", "Install the agent workspace for Claude on this PC?\n\nClaude will be able to work in apps in a hidden window of its own, without moving your mouse.\nClaude will close and reopen by itself."),
         done: s("done", "Installed. Claude has reopened and is ready."),
         done_reopen: s("done_reopen", "Installed.\nIf Claude is open, quit it (also from the icon by the clock) and open it again."),
+        apps_kept: s("apps_kept", "Setup kept the list of allowed apps that was already on this PC:"),
         failed: s("failed", "Setup did not finish. Send a screenshot of this message to whoever set this up."),
     }
 }
@@ -145,6 +147,29 @@ fn set_up_entry(entry: &mut Value, exe: &Path, perm: &Path, recipes: &Path) {
     }
 }
 
+/// The app allowlist this build sets up (empty = no limit). A list already on this PC stays,
+/// because it may be the user's; only one that is empty, so sets no limit, gets this build's.
+/// Returns whether a list other than this build's was kept.
+fn write_permissions(path: &Path, apps: &[String]) -> Result<bool> {
+    let ours = json!({"apps": apps});
+    match std::fs::read(path) {
+        Ok(b) => {
+            let there: Option<Value> = serde_json::from_slice(b.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&b)).ok();
+            if there.as_ref() == Some(&ours) {
+                return Ok(false);
+            }
+            // One that cannot be read may hold a limit too.
+            if there != Some(json!({"apps": []})) {
+                return Ok(true);
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e).with_context(|| format!("could not read {}", path.display())),
+    }
+    std::fs::write(path, serde_json::to_vec_pretty(&ours)?)?;
+    Ok(false)
+}
+
 /// Quit Claude Desktop and start it again so it loads the new server. Returns false if it could
 /// not be restarted (then the user is asked to open it).
 fn restart_claude() -> bool {
@@ -183,8 +208,12 @@ pub fn run() -> Result<()> {
         return Ok(());
     }
     match install() {
-        Ok(restarted) => {
-            msg(if restarted { &p.done } else { &p.done_reopen }, MB_OK | MB_ICONINFORMATION);
+        Ok(i) => {
+            let mut text = if i.restarted { p.done } else { p.done_reopen };
+            if let Some(list) = i.apps_kept {
+                text += &format!("\n\n{}\n{}", p.apps_kept, list.display());
+            }
+            msg(&text, MB_OK | MB_ICONINFORMATION);
             Ok(())
         }
         Err(e) => {
@@ -194,7 +223,14 @@ pub fn run() -> Result<()> {
     }
 }
 
-pub fn install() -> Result<bool> {
+pub struct Installed {
+    /// Claude Desktop was closed and opened again.
+    pub restarted: bool,
+    /// The list of allowed apps that was on this PC and differs from this build's.
+    pub apps_kept: Option<PathBuf>,
+}
+
+pub fn install() -> Result<Installed> {
     let dir = env_path("LOCALAPPDATA")?.join("AgentWorkspace");
     std::fs::create_dir_all(&dir)?;
     let target = dir.join("agent-workspace-windows.exe");
@@ -211,7 +247,7 @@ pub fn install() -> Result<bool> {
     }
     let p = profile();
     let perm = dir.join("permissions.json");
-    std::fs::write(&perm, serde_json::to_vec_pretty(&json!({"apps": p.apps}))?)?;
+    let apps_kept = write_permissions(&perm, &p.apps)?.then(|| perm.clone());
     let mut recipes = env_path("USERPROFILE")?;
     for part in p.recipes.split(['\\', '/']).filter(|x| !x.is_empty()) {
         recipes.push(part);
@@ -222,7 +258,7 @@ pub fn install() -> Result<bool> {
     write_config(&cfg, &target, &perm, &recipes)?;
     let log = format!("installed {} at {}; config {}; skill files {} in {}\n", env!("CARGO_PKG_VERSION"), target.display(), cfg.display(), guides, crate::guides::skills_dir().display());
     let _ = std::fs::write(dir.join("install.log"), log);
-    Ok(restart_claude())
+    Ok(Installed { restarted: restart_claude(), apps_kept })
 }
 
 #[cfg(test)]
@@ -281,6 +317,37 @@ mod tests {
             r.unwrap();
             let now: Value = serde_json::from_slice(&now).unwrap();
             assert_eq!(now["mcpServers"]["agent-workspace"], json!({"command": r"C:\new\aw.exe", "args": args, "env": env, "disabled": true}));
+        }
+    }
+
+    #[test]
+    fn a_second_install_keeps_the_user_s_app_limit() {
+        let f = Folder::new("allowlist");
+        let path = f.0.join("permissions.json");
+        let load = || crate::Permissions::load(Some(path.display().to_string())).unwrap();
+        write_permissions(&path, &["revit.exe".into()]).unwrap();
+        assert!(load().check_app("cmd.exe").is_err(), "a first install sets this build's list");
+
+        std::fs::write(&path, r#"{"apps": ["excel.exe"]}"#).unwrap();
+        write_permissions(&path, &[]).unwrap();
+        assert!(load().check_app("cmd.exe").is_err(), "the limit the user set is gone: {:?}", load());
+    }
+
+    #[test]
+    fn setup_says_when_it_kept_another_list_of_apps() {
+        let f = Folder::new("allowlist-kept");
+        let path = f.0.join("permissions.json");
+        let setup = |there: &str| {
+            std::fs::write(&path, there).unwrap();
+            let kept = write_permissions(&path, &["revit.exe".into()]).unwrap();
+            (kept, std::fs::read_to_string(&path).unwrap())
+        };
+        // No limit yet: this build's list is set.
+        let (kept, now) = setup(r#"{"apps": []}"#);
+        assert!(!kept && now.contains("revit.exe"), "{now}");
+        assert!(!setup(&now).0, "the same list is nothing to report");
+        for users in [r#"{"apps": ["excel.exe"]}"#, "\u{feff}{\"apps\": [\"excel.exe\"]}", r#"{"app": ["excel.exe"]}"#, r#"{"apps": ["excel.exe""#] {
+            assert_eq!(setup(users), (true, users.to_string()));
         }
     }
 }

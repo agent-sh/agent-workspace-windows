@@ -214,8 +214,11 @@ async fn main() -> Result<()> {
         // Double-clicked (no arguments): set up for this user.
         None => installer::run(),
         Some("install") => {
-            let restarted = installer::install()?;
-            println!("installed; Claude restarted: {restarted}");
+            let i = installer::install()?;
+            println!("installed; Claude restarted: {}", i.restarted);
+            if let Some(list) = i.apps_kept {
+                println!("kept the list of allowed apps in {}", list.display());
+            }
             Ok(())
         }
         Some("doctor") => {

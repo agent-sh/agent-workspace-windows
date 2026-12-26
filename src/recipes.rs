@@ -381,36 +381,47 @@ pub fn steps_from_events(id: &str, since: u64) -> Result<(Vec<Value>, Vec<String
     Ok((steps, params))
 }
 
-fn fill(v: &Value, params: &Map<String, Value>) -> Value {
-    match v {
+/// v with every {{name}} replaced by its parameter. The values put in are not looked at again, so
+/// they may hold braces of their own.
+fn fill(v: &Value, params: &Map<String, Value>) -> Result<Value> {
+    Ok(match v {
         Value::String(s) => {
             // A string that is exactly one placeholder keeps the parameter's own type.
-            if let Some(k) = s.strip_prefix("{{").and_then(|x| x.strip_suffix("}}")) {
-                if let Some(p) = params.get(k.trim()) {
-                    return p.clone();
-                }
+            if let Some(p) = s.strip_prefix("{{").and_then(|x| x.strip_suffix("}}")).and_then(|k| params.get(k.trim())) {
+                return Ok(p.clone());
             }
-            let mut out = s.clone();
-            for (k, p) in params {
-                let val = match p {
-                    Value::String(x) => x.clone(),
-                    other => other.to_string(),
-                };
-                out = out.replace(&format!("{{{{{k}}}}}"), &val);
-            }
-            Value::String(out)
+            Value::String(fill_text(s, params)?)
         }
-        Value::Array(a) => Value::Array(a.iter().map(|x| fill(x, params)).collect()),
-        Value::Object(o) => Value::Object(o.iter().map(|(k, x)| (k.clone(), fill(x, params))).collect()),
+        Value::Array(a) => Value::Array(a.iter().map(|x| fill(x, params)).collect::<Result<_>>()?),
+        Value::Object(o) => Value::Object(o.iter().map(|(k, x)| Ok((fill_text(k, params)?, fill(x, params)?))).collect::<Result<_>>()?),
         other => other.clone(),
+    })
+}
+
+fn fill_text(s: &str, params: &Map<String, Value>) -> Result<String> {
+    let (mut out, mut rest) = (String::new(), s);
+    while let Some(at) = rest.find("{{") {
+        // Of more than two braces the last two open the placeholder: {{{n}}} is {2}.
+        let open = at + rest[at..].chars().take_while(|c| *c == '{').count();
+        out.push_str(&rest[..open - 2]);
+        let after = &rest[open..];
+        let (key, after) = after.split_once("}}").ok_or_else(|| anyhow!("a placeholder with no end: {{{{{}", after.chars().take(20).collect::<String>()))?;
+        match params.get(key.trim()) {
+            Some(Value::String(x)) => out.push_str(x),
+            Some(other) => out.push_str(&other.to_string()),
+            None => bail!("a placeholder with no value: {{{{{key}}}}}"),
+        }
+        rest = after;
     }
+    out.push_str(rest);
+    Ok(out)
 }
 
 pub fn run(id: &str, dir: &std::path::Path, name: &str, args: Map<String, Value>, max_width: Option<u32>, perms: &Permissions, recordable: bool) -> Result<BatchOut> {
     let mut r = get(dir, name)?;
     let mut params = r.params.clone();
-    for (k, v) in args {
-        params.insert(k, v);
+    for (k, v) in &args {
+        params.insert(k.clone(), v.clone());
     }
     for (n, s) in r.steps.iter().enumerate() {
         actions::check_fields(s).map_err(|e| anyhow!("recipe {name:?} was saved with a field that does nothing, step {n}: {e}. Nothing ran. Save it again with recipe_save and replace=true, with the right field or without it"))?;
@@ -419,12 +430,13 @@ pub fn run(id: &str, dir: &std::path::Path, name: &str, args: Map<String, Value>
     if !missing.is_empty() {
         bail!("recipe {name:?} needs values for {missing:?}");
     }
-    let steps: Vec<Value> = r.steps.iter().map(|s| fill(s, &params)).collect();
-    let leftover = serde_json::to_string(&steps)?;
-    if let Some(pos) = leftover.find("{{") {
-        let end = leftover[pos..].find("}}").map(|e| pos + e + 2).unwrap_or(pos + 10).min(leftover.len());
-        bail!("recipe {name:?} has a placeholder with no value: {}", &leftover[pos..end]);
+    let bad = |e| anyhow!("recipe {name:?} has {e}");
+    // A default may be made of other parameters; a value that came with the call is taken as it is.
+    let given = params.clone();
+    for (k, v) in r.params.iter().filter(|(k, _)| !args.contains_key(*k)) {
+        params.insert(k.clone(), fill(v, &given).map_err(bad)?);
     }
+    let steps = r.steps.iter().map(|s| fill(s, &params)).collect::<Result<Vec<_>>>().map_err(bad)?;
     for (n, s) in steps.iter().enumerate() {
         actions::check_values(s).map_err(|e| anyhow!("recipe {name:?} cannot run, step {n}: {e}. Nothing ran. If the saved step is wrong, save the recipe again with recipe_save and replace=true"))?;
     }
@@ -664,6 +676,55 @@ mod tests {
         // A name that is only written another way than its file stays as it was given.
         put(&dir.0, &recipe("Export PDF", json!({"action": "wait", "ms": 1}))).unwrap();
         assert_eq!(get(&dir.0, "export pdf").unwrap().name, "Export PDF");
+    }
+
+    #[test]
+    fn a_placeholder_without_an_end_is_an_error_in_any_language() {
+        let dir = Folder::new("placeholder");
+        for text in ["{{ hello there", "{{ \u{5e9}\u{5dc}\u{5d5}\u{5dd}"] {
+            put(&dir.0, &recipe("greet", json!({"action": "type", "text": text}))).unwrap();
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| play("no-such-workspace", &dir, "greet").map(|_| ())));
+            assert!(r.is_ok_and(|r| r.is_err_and(|e| e.to_string().contains("placeholder"))), "{text:?} panics, and the client gets no answer");
+        }
+    }
+
+    #[test]
+    fn a_value_may_hold_two_braces() {
+        let dir = Folder::new("braces");
+        let on = Workspace::on_paper("recipebraces", false, vec![]);
+        let mut r = recipe("letter", json!({"action": "set_clipboard", "text": "{{text}}"}));
+        r.params.insert("text".into(), Value::Null);
+        put(&dir.0, &r).unwrap();
+        for text in ["Dear Dana", "Dear {{first_name}}"] {
+            let args = Map::from_iter([("text".to_string(), json!(text))]);
+            let out = run(&on.id, &dir.0, "letter", args, None, &Permissions::default(), false);
+            assert!(out.as_ref().is_ok_and(|o| o.ok), "{text:?}: {:?}", out.err());
+            assert_eq!(ws::get_clipboard(&on.id).unwrap(), text);
+        }
+    }
+
+    #[test]
+    fn placeholders_are_filled_once_and_none_is_left() {
+        let dir = Folder::new("fill");
+        let on = Workspace::on_paper("recipefill", false, vec![]);
+        let mut r = recipe("save", json!({"action": "set_clipboard", "text": "{{file}}, {{ n }} times"}));
+        r.params = Map::from_iter([("dir".to_string(), json!("C:\\out")), ("file".to_string(), json!("{{dir}}\\a.pdf")), ("n".to_string(), json!(2))]);
+        put(&dir.0, &r).unwrap();
+        let filled = |args: Value| {
+            let out = run(&on.id, &dir.0, "save", args.as_object().unwrap().clone(), None, &Permissions::default(), false)?;
+            assert!(out.ok);
+            ws::get_clipboard(&on.id)
+        };
+        // A default may name another parameter; what the caller gives is plain text.
+        assert_eq!(filled(json!({})).unwrap(), "C:\\out\\a.pdf, 2 times");
+        assert_eq!(filled(json!({"dir": "D:"})).unwrap(), "D:\\a.pdf, 2 times");
+        assert_eq!(filled(json!({"file": "{{dir}}"})).unwrap(), "{{dir}}, 2 times");
+        r.steps[0]["text"] = json!("{\"n\":{{{n}}}}");
+        put(&dir.0, &r).unwrap();
+        assert_eq!(filled(json!({})).unwrap(), "{\"n\":{2}}");
+        r.steps[0]["text"] = json!("{{folder}}");
+        put(&dir.0, &r).unwrap();
+        assert!(filled(json!({})).unwrap_err().to_string().contains("no value: {{folder}}"));
     }
 
     #[test]

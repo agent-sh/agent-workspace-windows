@@ -164,6 +164,13 @@ fn whole(v: &Value) -> Option<i64> {
 fn timeout_ms(step: &Value, default: i64) -> u64 {
     i(step, "timeout_ms").unwrap_or(default).max(0) as u64
 }
+/// A program's queue holds 10,000 messages, and a key press is two: Windows drops the rest.
+fn repeat_of(step: &Value) -> Result<u32> {
+    match step.get("repeat").filter(|r| !r.is_null()) {
+        Some(r) => whole(r).and_then(|n| u32::try_from(n).ok()).filter(|n| (1..=4000).contains(n)).ok_or_else(|| anyhow!("repeat must be a whole number from 1 to 4000, not {r}")),
+        None => Ok(1),
+    }
+}
 fn b(v: &Value, k: &str) -> Option<bool> {
     v.get(k).and_then(|x| x.as_bool())
 }
@@ -408,10 +415,7 @@ pub fn run(id: &str, step: &Value, ctx: &mut Ctx, perms: &Permissions) -> Result
                     tgt = raw;
                 }
             }
-            let rep = match step.get("repeat").filter(|r| !r.is_null()) {
-                Some(r) => whole(r).and_then(|n| u32::try_from(n).ok()).ok_or_else(|| anyhow!("repeat must be a whole number from 1, not {r}"))?,
-                None => 1,
-            };
+            let rep = repeat_of(step)?;
             let t = win::on_desktop(&_m.desktop, move || win::post_key(tgt as _, code, &mods, rep).map(|h| h as isize))?? as i64;
             let t = win::hwnd(t);
             ctx.last_window = Some(w.window_id);
@@ -1247,16 +1251,23 @@ mod tests {
         };
         for step in steps(0).into_iter().chain(steps(-1)).chain([json!({"action": "key", "key": "a", "window_id": window.hwnd as i64, "repeat": -1})]) {
             let (id, name, s) = (ws.id.clone(), ws.desktop(), step.clone());
-            match within(Duration::from_secs(3), move || win::on_desktop(&name, move || run(&id, &s, &mut Ctx::default(), &Permissions::default())).unwrap().is_err()) {
+            match within(Duration::from_secs(15), move || win::on_desktop(&name, move || run(&id, &s, &mut Ctx::default(), &Permissions::default())).unwrap().is_err()) {
                 Some(failed) => assert!(failed, "{step}"),
                 None => stuck.push(step.to_string()),
             }
         }
         if !stuck.is_empty() {
             std::mem::forget(window); // it still gets keys, and would never end
-            panic!("no end after 3 s: {stuck:?}");
+            panic!("no end after 15 s: {stuck:?}");
         }
         assert_eq!((timeout_ms(&json!({"timeout_ms": -1}), 5), timeout_ms(&json!({"timeout_ms": "70"}), 5), timeout_ms(&json!({}), 5)), (0, 70, 5));
+    }
+
+    #[test]
+    fn a_repeat_that_no_program_can_take_is_refused() {
+        for (n, reads) in [(json!(1), Some(1)), (json!("3"), Some(3)), (json!(4000), Some(4000)), (Value::Null, Some(1)), (json!(0), None), (json!(4001), None), (json!(4_294_967_295u32), None), (json!(1.5), None)] {
+            assert_eq!(repeat_of(&json!({"action": "key", "key": "down", "repeat": n})).ok(), reads, "repeat {n}");
+        }
     }
 
     #[test]

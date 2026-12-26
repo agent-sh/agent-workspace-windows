@@ -110,7 +110,7 @@ pub fn run(id: &str, step: &Value) -> Result<Value> {
     }
     let app = ws::register_app(
         id,
-        ws::App { app_id, name: Some(tid.clone()), pid: pty.pid, command: line.clone(), started: ws::now(), kind: "terminal".into(), stdout_log: Some(out_log), ..Default::default() },
+        ws::App { app_id, name: Some(tid.clone()), pid: pty.pid, command: line.clone(), started: ws::now(), process_made: win::made(pty.pid), kind: "terminal".into(), stdout_log: Some(out_log), ..Default::default() },
     )?;
     terms().lock().unwrap().insert(key(id, &tid), Term { app_id: app.app_id.clone(), pty, screen, cols, rows, command: line.clone(), title: s(step, "title").map(String::from) });
     std::thread::sleep(Duration::from_millis(n(step, "wait_ms").unwrap_or(300).clamp(0, 10_000) as u64));

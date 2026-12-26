@@ -260,13 +260,17 @@ impl Drop for NamedLock {
 
 /// None when Windows gives no lock within 5 s; the caller goes on without it.
 pub fn named_lock(name: &str) -> Option<NamedLock> {
+    named_lock_within(name, 5000)
+}
+
+pub fn named_lock_within(name: &str, ms: u32) -> Option<NamedLock> {
     let name = wide(name);
     unsafe {
         let h = CreateMutexW(null(), 0, name.as_ptr());
         if h.is_null() {
             return None;
         }
-        match WaitForSingleObject(h, 5000) {
+        match WaitForSingleObject(h, ms) {
             WAIT_OBJECT_0 | WAIT_ABANDONED => Some(NamedLock(h)),
             _ => {
                 CloseHandle(h);
@@ -314,15 +318,37 @@ pub fn kill_pid(pid: u32) -> bool {
     }
 }
 
-/// The program that was started under this pid and noted at this time (seconds since 1970), if the
-/// pid is still its own. Windows gives the pid of a program that ended to the next one, which may
-/// be the user's. The time is noted after the start, which may take half a minute.
-fn started_as(pid: u32, noted: u64, access: u32) -> Option<ProcessHandle> {
+/// What tells a process that this program started from a later one with the same pid.
+#[derive(Clone, Copy)]
+pub struct Start {
+    /// When the start was noted, in seconds since 1970. It may take half a minute.
+    pub noted: u64,
+    /// When Windows made the process (see made), where that was noted too.
+    pub made: Option<u64>,
+}
+
+/// The program that was started under this pid, if the pid is still its own. Windows gives the pid
+/// of a program that ended to the next one, which may be the user's.
+fn started_as(pid: u32, start: Start, access: u32) -> Option<ProcessHandle> {
     let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | access, 0, pid) };
     let h = (!h.is_null()).then_some(ProcessHandle(h))?;
+    let made = times(h.0)?[0];
+    if let Some(exactly) = start.made {
+        return (made == exactly).then_some(h);
+    }
     const TO_1970_S: u64 = 11_644_473_600;
-    let made = (times(h.0)?[0] / 10_000_000).checked_sub(TO_1970_S)?;
-    (made <= noted + 5 && noted <= made + 120).then_some(h)
+    let made = (made / 10_000_000).checked_sub(TO_1970_S)?;
+    (made <= start.noted + 5 && start.noted <= made + 120).then_some(h)
+}
+
+/// When the process that has this pid now was made (see times): 0 when there is none, None when
+/// Windows does not say.
+pub fn made(pid: u32) -> Option<u64> {
+    let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if h.is_null() {
+        return (last_error() == ERROR_INVALID_PARAMETER).then_some(0);
+    }
+    times(ProcessHandle(h).0).map(|t| t[0])
 }
 
 struct ProcessHandle(HANDLE);
@@ -333,13 +359,13 @@ impl Drop for ProcessHandle {
     }
 }
 
-pub fn started_runs(pid: u32, noted: u64) -> bool {
+pub fn started_runs(pid: u32, start: Start) -> bool {
     let mut code = 0u32;
-    started_as(pid, noted, 0).is_some_and(|h| unsafe { GetExitCodeProcess(h.0, &mut code) != 0 } && code == STILL_ACTIVE as u32)
+    started_as(pid, start, 0).is_some_and(|h| unsafe { GetExitCodeProcess(h.0, &mut code) != 0 } && code == STILL_ACTIVE as u32)
 }
 
-pub fn kill_started(pid: u32, noted: u64) -> bool {
-    started_as(pid, noted, PROCESS_TERMINATE).is_some_and(|h| unsafe { TerminateProcess(h.0, 1) != 0 })
+pub fn kill_started(pid: u32, start: Start) -> bool {
+    started_as(pid, start, PROCESS_TERMINATE).is_some_and(|h| unsafe { TerminateProcess(h.0, 1) != 0 })
 }
 
 /// When a process was made and ended, and the processor time it used in the kernel and outside

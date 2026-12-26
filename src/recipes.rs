@@ -22,9 +22,8 @@ pub struct BatchOut {
 
 /// Why no further step may run now: live control is not active, or the workspace was stopped.
 fn halted(id: &str) -> Option<String> {
-    let mode = crate::server::control_mode();
-    if mode != "active" {
-        return Some(format!("the user set live control to {mode}"));
+    if let Some(why) = crate::server::blocked() {
+        return Some(why);
     }
     match ws::load(id) {
         Ok(m) if m.stopped => Some(ws::stopped_message(&m)),

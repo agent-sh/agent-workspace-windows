@@ -84,7 +84,7 @@ pub fn spawn(id: &str) -> Result<u32> {
     let exe = std::env::current_exe()?.display().to_string();
     let pid = win::start_apart("viewer", id, None, &[])?;
     let _ = std::fs::create_dir_all(ws::root().join("viewers"));
-    let _ = std::fs::write(registry_row(id, pid), serde_json::json!({"id": id, "pid": pid, "exe": exe, "started": ws::now()}).to_string());
+    let _ = std::fs::write(registry_row(id, pid), serde_json::json!({"id": id, "pid": pid, "exe": exe, "started": ws::now(), "process_made": win::made(pid)}).to_string());
     Ok(pid)
 }
 
@@ -97,6 +97,10 @@ pub fn was_lost(id: &str) -> bool {
 
 fn registry_row(id: &str, pid: u32) -> std::path::PathBuf {
     ws::root().join("viewers").join(format!("{id}-{pid}.json"))
+}
+
+fn start_of(row: &serde_json::Value) -> win::Start {
+    win::Start { noted: row["started"].as_u64().unwrap_or(0), made: row["process_made"].as_u64() }
 }
 
 /// Registered viewers (started by this program), with whether each still runs. A pid counts as
@@ -113,7 +117,7 @@ pub fn registry(id: Option<&str>) -> Vec<(std::path::PathBuf, serde_json::Value)
             }
             let pid = v["pid"].as_u64().unwrap_or(0) as u32;
             let image = win::process_image(pid);
-            let live = win::started_runs(pid, v["started"].as_u64().unwrap_or(0)) && image.eq_ignore_ascii_case(v["exe"].as_str().unwrap_or(""));
+            let live = win::started_runs(pid, start_of(&v)) && image.eq_ignore_ascii_case(v["exe"].as_str().unwrap_or(""));
             v["running"] = serde_json::json!(live);
             v["stale"] = serde_json::json!(!live);
             out.push((e.path(), v));
@@ -133,7 +137,7 @@ pub fn close(id: Option<&str>, all: bool, dry_run: bool) -> anyhow::Result<serde
         let running = v["running"] == true;
         if !dry_run {
             if running {
-                win::kill_started(pid, v["started"].as_u64().unwrap_or(0));
+                win::kill_started(pid, start_of(&v));
             }
             let _ = std::fs::remove_file(&path);
         }

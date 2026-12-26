@@ -22,6 +22,10 @@ pub struct App {
     pub pid: u32,
     pub command: String,
     pub started: u64,
+    /// When Windows made the process (win::made). No other process has both this and the pid.
+    /// Missing for apps saved by older versions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_made: Option<u64>,
     pub software_render: bool,
     /// app, run, terminal (empty for apps saved by older versions).
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -36,12 +40,16 @@ pub struct App {
 impl App {
     /// Its pid alone does not tell: once it has ended, the pid may be that of any other program.
     pub fn runs(&self) -> bool {
-        win::started_runs(self.pid, self.started)
+        win::started_runs(self.pid, self.start())
     }
 
     /// End it, if it still runs.
     pub fn end(&self) -> bool {
-        win::kill_started(self.pid, self.started)
+        win::kill_started(self.pid, self.start())
+    }
+
+    fn start(&self) -> win::Start {
+        win::Start { noted: self.started, made: self.process_made }
     }
 }
 
@@ -131,7 +139,7 @@ fn add_app(id: &str, app: &App) -> Result<()> {
         m.apps.push(app.clone());
     })?;
     if m.stopped {
-        win::kill_pid(app.pid);
+        app.end();
         bail!(stopped_message(&m));
     }
     Ok(())
@@ -344,9 +352,12 @@ fn wpf_marker() -> PathBuf {
 
 /// Held by a launch from "on" to "back". When it is free and there is a marker, a server ended in
 /// between.
-fn wpf_lock() -> Option<win::NamedLock> {
-    win::named_lock("Local\\agentws-wpf-setting")
+fn wpf_lock(wait_ms: u32) -> Option<win::NamedLock> {
+    win::named_lock_within("Local\\agentws-wpf-setting", wait_ms)
 }
+
+/// Longer than a launch can hold the lock: up to 30 s for the start and 4 s for WPF to read the switch.
+const WPF_TURN_MS: u32 = if cfg!(test) { 1000 } else { 40_000 };
 
 fn wpf_left_behind(key: &str) -> Option<WpfSwitch> {
     let s = fs::read_to_string(wpf_marker()).ok()?;
@@ -355,12 +366,13 @@ fn wpf_left_behind(key: &str) -> Option<WpfSwitch> {
 
 struct SoftwareRendering {
     before: WpfSwitch,
-    _alone: Option<win::NamedLock>,
+    _alone: win::NamedLock,
 }
 
-/// Turn WPF software rendering on for the user. Returns what software_rendering_back needs.
-fn software_rendering_on(key: &str) -> SoftwareRendering {
-    let alone = wpf_lock();
+/// Turn WPF software rendering on for the user. Returns what software_rendering_back needs. Without
+/// the lock nothing is touched: another launch's value would pass for the user's own.
+fn software_rendering_on(key: &str) -> Result<SoftwareRendering> {
+    let alone = wpf_lock(WPF_TURN_MS).ok_or_else(|| anyhow!("another launch with software_render=true is still going on; nothing was started, try again"))?;
     let now = wpf_switch(key);
     let before = match wpf_left_behind(key) {
         Some(b) if wpf_switch_on(&now) => b,
@@ -371,7 +383,7 @@ fn software_rendering_on(key: &str) -> SoftwareRendering {
     let _ = fs::create_dir_all(root());
     let _ = serde_json::to_vec(&marker).map(|b| fs::write(&tmp, b).and_then(|_| fs::rename(&tmp, wpf_marker())));
     reg(&["add", key, "/v", WPF_SWITCH, "/t", "REG_DWORD", "/d", "1", "/f"]);
-    SoftwareRendering { before, _alone: alone }
+    Ok(SoftwareRendering { before, _alone: alone })
 }
 
 /// Put the user's own setting back.
@@ -400,7 +412,7 @@ fn restore_wpf_setting_of(key: &str) {
         return;
     }
     // No lock: a launch is going on, and it puts the setting back itself.
-    let Some(_alone) = wpf_lock() else { return };
+    let Some(_alone) = wpf_lock(0) else { return };
     if let Some(before) = wpf_left_behind(key) {
         put_wpf_switch_back(key, &before);
     }
@@ -463,10 +475,13 @@ pub fn launch(id: &str, command: &str, args: &[String], cwd: Option<&str>, name:
     let _ = fs::remove_file(&err);
     let start = [(START_ENV.into(), serde_json::to_string(&spec)?)];
     // WPF draws nothing on a desktop nobody looks at unless it renders in software. The switch is
-    // per user and read when WPF starts, so it is on only around the launch: nothing in between
-    // may return.
-    let switch = software_render.then(|| software_rendering_on(AVALON));
+    // per user and read when WPF starts, so it is on only around the launch: nothing between "on"
+    // and "back" may return.
+    let switch = if software_render { Some(software_rendering_on(AVALON)?) } else { None };
     let res = win::start_apart("program", id, Some((&m.desktop, &job)), &start);
+    // Before the wait below: a program that hands over to another one ends at once, and its pid may
+    // soon be that of a program of the user.
+    let (started, process_made) = (now(), res.as_ref().ok().and_then(|pid| win::made(*pid)));
     if let Some(s) = switch {
         std::thread::sleep(Duration::from_secs(4));
         software_rendering_back(AVALON, s);
@@ -482,7 +497,7 @@ pub fn launch(id: &str, command: &str, args: &[String], cwd: Option<&str>, name:
             bail!("{}", if why.is_empty() { e.to_string() } else { why });
         }
     };
-    let app = App { app_id, name, pid, command: line.clone(), started: now(), software_render, kind: "app".into(), stdout_log: Some(out), stderr_log: Some(err) };
+    let app = App { app_id, name, pid, command: line.clone(), started, process_made, software_render, kind: "app".into(), stdout_log: Some(out), stderr_log: Some(err) };
     add_app(id, &app)?;
     event(id, "launch", json!({"app_id": app.app_id, "pid": pid, "command": line}));
     Ok(app)
@@ -790,7 +805,7 @@ pub fn run_app(id: &str, command: &str, args: &[String], cwd: Option<&str>, env:
     let t0 = Instant::now();
     let env = with_attach_env(&m, env);
     let p = win::spawn_captured(&m.desktop, &line, cwd, &job, &env, &out, &err)?;
-    let app = App { app_id: app_id.clone(), name, pid: p.pid, command: line.clone(), started: now(), kind: "run".into(), stdout_log: Some(out.clone()), stderr_log: Some(err.clone()), ..Default::default() };
+    let app = App { app_id: app_id.clone(), name, pid: p.pid, command: line.clone(), started: now(), process_made: win::made(p.pid), kind: "run".into(), stdout_log: Some(out.clone()), stderr_log: Some(err.clone()), ..Default::default() };
     add_app(id, &app)?;
     let code = win::wait_exit(&p, timeout_ms);
     let mut killed = false;
@@ -1104,6 +1119,14 @@ mod tests {
         }
     }
 
+    /// Whether the process ends; Windows ends it a moment after it was told to.
+    fn ends(pid: u32) -> bool {
+        (0..100).any(|_| {
+            std::thread::sleep(Duration::from_millis(50));
+            !win::process_alive(pid)
+        })
+    }
+
     /// A workspace with a command of its own still running, and an app that ended long ago and
     /// whose pid now belongs to a program of the user.
     fn with_a_reused_pid(name: &str, theirs: &Theirs) -> (crate::testkit::Workspace, u32) {
@@ -1125,7 +1148,7 @@ mod tests {
         let (ws, own) = with_a_reused_pid("reusedstop", &theirs);
         assert!(theirs.alive());
         stop(&ws.id, false).unwrap();
-        assert!(!win::process_alive(own), "the workspace's own command still runs");
+        assert!(ends(own), "the workspace's own command still runs");
         assert!(theirs.alive(), "workspace_stop ended a program of the user that got the pid of an app that had ended");
     }
 
@@ -1136,8 +1159,34 @@ mod tests {
         let _ = kill_app(&ws.id, "excel", false);
         assert!(theirs.alive(), "workspace_kill_app ended a program of the user that got the pid of an app that had ended");
         kill_app(&ws.id, &own.to_string(), false).unwrap();
-        std::thread::sleep(Duration::from_millis(300));
-        assert!(!win::process_alive(own), "the workspace's own command still runs");
+        assert!(ends(own), "the workspace's own command still runs");
+    }
+
+    #[test]
+    fn a_program_that_got_the_pid_within_seconds_is_not_the_app() {
+        let mut theirs = Theirs::start();
+        let made = win::made(theirs.0.id()).unwrap();
+        assert!(made > 0);
+        let of = |process_made: Option<u64>| App { started: now(), process_made, ..app("app-1", "excel", theirs.0.id()) };
+        assert!(of(Some(made)).runs() && of(None).runs());
+        // The app was made a second earlier, or had ended before its time was noted.
+        for other in [of(Some(made - 10_000_000)), of(Some(0))] {
+            assert!(!other.runs() && !other.end(), "{:?} passes for a process made at {made}", other.process_made);
+        }
+        assert!(theirs.alive());
+        // An app notes the time of its own process.
+        let ws = Workspace::start("made");
+        let r = run_app(&ws.id, "ping.exe", &["-n", "30", "127.0.0.1"].map(String::from), None, &[], None, 300, 1000, false, &crate::Permissions::default()).unwrap();
+        let a = load(&ws.id).unwrap().apps[0].clone();
+        assert_eq!((a.process_made, a.runs()), (win::made(a.pid), true), "{r}");
+    }
+
+    #[test]
+    fn a_stop_during_a_launch_leaves_a_program_of_the_user_alone() {
+        let mut theirs = Theirs::start();
+        let ws = Workspace::on_paper("stoppedlaunch", true, vec![]);
+        assert!(add_app(&ws.id, &app("app-1", "excel", theirs.0.id())).is_err());
+        assert!(theirs.alive(), "the pid of a program that had ended already belonged to one of the user");
     }
 
     #[test]
@@ -1206,7 +1255,7 @@ mod tests {
                 key.set(v);
             }
             let old = key.value();
-            let had = software_rendering_on(&key.path);
+            let had = software_rendering_on(&key.path).unwrap();
             assert_eq!(key.value().as_deref(), Some("0x1"));
             software_rendering_back(&key.path, had);
             assert_eq!(key.value(), old, "right: what the user had set");
@@ -1214,11 +1263,36 @@ mod tests {
     }
 
     #[test]
+    fn the_wpf_setting_is_left_alone_while_another_launch_has_it() {
+        let key = Key::new("wpfheld");
+        key.set("0");
+        let ((held, is_held), (done, is_done)) = (std::sync::mpsc::channel(), std::sync::mpsc::channel::<()>());
+        let other = std::thread::spawn(move || {
+            let lock = win::named_lock("Local\\agentws-wpf-setting");
+            held.send(lock.is_some()).unwrap();
+            let _ = is_done.recv();
+        });
+        assert!(is_held.recv().unwrap());
+        let t0 = Instant::now();
+        restore_wpf_setting_of(&key.path);
+        fs::write(wpf_marker(), json!({"key": key.path, "before": null}).to_string()).unwrap();
+        restore_wpf_setting_of(&key.path);
+        let start = t0.elapsed();
+        let _ = software_rendering_on(&key.path);
+        let value = key.value();
+        done.send(()).unwrap();
+        other.join().unwrap();
+        let _ = fs::remove_file(wpf_marker());
+        assert_eq!(value.as_deref(), Some("0x0"), "changed without the lock, so the other launch may take our value for the user's");
+        assert!(start < Duration::from_secs(2), "a server that starts waits {start:?} for a launch of another one");
+    }
+
+    #[test]
     fn a_server_that_ends_during_a_launch_does_not_leave_the_wpf_setting() {
         let key = Key::new("wpfend");
         // The server ends here, before it puts the setting back. The next launch is a new server's.
-        software_rendering_on(&key.path);
-        let had = software_rendering_on(&key.path);
+        drop(software_rendering_on(&key.path).unwrap());
+        let had = software_rendering_on(&key.path).unwrap();
         software_rendering_back(&key.path, had);
         assert_eq!(key.value(), None, "every WPF program of the user now renders in software for good");
     }
@@ -1227,7 +1301,7 @@ mod tests {
     fn the_next_server_puts_the_wpf_setting_back_when_it_starts() {
         let key = Key::new("wpfstart");
         key.set("0");
-        software_rendering_on(&key.path);
+        drop(software_rendering_on(&key.path).unwrap());
         restore_wpf_setting_of(&key.path);
         assert_eq!((key.value().as_deref(), wpf_marker().exists()), (Some("0x0"), false));
         // The user turned it on after that: it is theirs, and stays.
@@ -1236,7 +1310,7 @@ mod tests {
         assert_eq!(key.value().as_deref(), Some("0x1"));
         // They changed it before the next server came.
         key.set("0");
-        software_rendering_on(&key.path);
+        drop(software_rendering_on(&key.path).unwrap());
         assert!(reg(&["delete", &key.path, "/v", WPF_SWITCH, "/f"]));
         restore_wpf_setting_of(&key.path);
         assert_eq!((key.value(), wpf_marker().exists()), (None, false));

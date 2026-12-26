@@ -30,6 +30,9 @@ struct ControlState {
     reason: Option<String>,
     #[serde(default)]
     updated: u64,
+    /// Nobody set this mode: the file could not be read.
+    #[serde(skip)]
+    unreadable: bool,
 }
 
 fn control_path() -> std::path::PathBuf {
@@ -42,25 +45,48 @@ pub fn control_mode() -> String {
 }
 
 fn control() -> ControlState {
-    control_from(std::fs::read_to_string(control_path()))
+    let mut c = control_from(std::fs::read_to_string(control_path()));
+    // It may be on its way to being replaced, or held by a virus scanner for a moment.
+    for _ in 0..3 {
+        if !c.unreadable {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        c = control_from(std::fs::read_to_string(control_path()));
+    }
+    c
 }
 
 /// Without a file nobody ever paused. One that cannot be read may hold a pause, so it counts as
 /// one until the mode is set again.
 fn control_from(file: std::io::Result<String>) -> ControlState {
     let read = match file {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return ControlState { mode: "active".into(), reason: None, updated: 0 },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return ControlState { mode: "active".into(), reason: None, updated: 0, unreadable: false },
         Err(e) => Err(e.to_string()),
         Ok(s) => serde_json::from_str(&s).map_err(|e| e.to_string()),
     };
-    read.unwrap_or_else(|e| ControlState { mode: "paused".into(), reason: Some(format!("control.json cannot be read ({e}), which counts as a pause; resuming writes it anew")), updated: 0 })
+    read.unwrap_or_else(|e| ControlState { mode: "paused".into(), reason: Some(format!("control.json cannot be read ({e}), which counts as a pause; resuming writes it anew")), updated: 0, unreadable: true })
+}
+
+/// Why no action may run now, if live control is not active.
+pub fn blocked() -> Option<String> {
+    blocked_by(&control())
+}
+
+fn blocked_by(c: &ControlState) -> Option<String> {
+    let why = c.reason.as_deref().unwrap_or("no reason given");
+    match c.mode.as_str() {
+        "active" => None,
+        _ if c.unreadable => Some(why.to_string()),
+        mode => Some(format!("the user set live control to {mode} ({why})")),
+    }
 }
 
 pub fn set_control(mode: &str, reason: Option<String>) -> anyhow::Result<()> {
     std::fs::create_dir_all(ws::root())?;
     // In one step, so that nobody reads half a file.
     let tmp = control_path().with_extension(format!("{}.tmp", std::process::id()));
-    std::fs::write(&tmp, serde_json::to_vec_pretty(&ControlState { mode: mode.into(), reason, updated: ws::now() })?)?;
+    std::fs::write(&tmp, serde_json::to_vec_pretty(&ControlState { mode: mode.into(), reason, updated: ws::now(), unreadable: false })?)?;
     std::fs::rename(tmp, control_path())?;
     Ok(())
 }
@@ -239,6 +265,7 @@ pub struct KeyParams {
     pub key: String,
     /// For example "ctrl", "ctrl+shift", "alt".
     pub modifiers: Option<String>,
+    /// 1 to 4000 (default 1).
     pub repeat: Option<u32>,
     #[serde(flatten)]
     pub window: WindowMatch,
@@ -992,12 +1019,7 @@ impl Server {
     }
 
     fn guard(&self) -> Option<CallToolResult> {
-        let c = control();
-        if c.mode == "active" {
-            None
-        } else {
-            Some(fail(format!("the user set this workspace server to {} ({}); actions are blocked until they resume it", c.mode, c.reason.unwrap_or_default())))
-        }
+        blocked().map(|why| fail(format!("{why}; actions are blocked until the user resumes")))
     }
 
     fn step(&self, id: &str, step: Value) -> CallToolResult {
@@ -2272,6 +2294,16 @@ mod tests {
             assert_ne!(control_from(file).mode, "active", "the file is {what}, and the agent may act although the user paused it");
         }
         assert_eq!(control_from(Ok(r#"{"mode":"active"}"#.into())).mode, "active");
+    }
+
+    #[test]
+    fn a_batch_says_why_it_may_not_go_on() {
+        let state = |file: &str| control_from(Ok(file.into()));
+        assert_eq!(blocked_by(&state(r#"{"mode":"active"}"#)), None);
+        let paused = blocked_by(&state(r#"{"mode":"paused","reason":"paused from the viewer","updated":1}"#)).unwrap();
+        assert!(paused.contains("the user set live control to paused") && paused.contains("paused from the viewer"), "{paused}");
+        let broken = blocked_by(&state("")).unwrap();
+        assert!(broken.contains("control.json cannot be read") && !broken.contains("the user set"), "nobody set it: {broken}");
     }
 
     #[test]

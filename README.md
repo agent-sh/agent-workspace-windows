@@ -58,7 +58,7 @@ The 2 s on UI Automation actions is Windows' own behaviour on a desktop that is 
 
 - Needs the user's logged-in session (Claude Desktop runs MCP servers there). An ssh or service session has no desktop to create workspaces in.
 - Revit's drawing area comes out blank in plain screenshots of a hidden desktop; use `workspace_look`. Clicks, keys and shortcuts do reach it. The picture is an export, so it does not show the highlight of selected elements, temporary dimensions or the cursor's preview; the ribbon and Properties show what is selected.
-- WPF apps draw nothing on a hidden desktop unless launched with `software_render=true` (turns WPF software rendering on for the user just around the launch).
+- WPF apps draw nothing on a hidden desktop unless launched with `software_render=true` (turns WPF software rendering on for the user just around the launch, then puts the user's own setting back; if the server ends in between, the next one does that when it starts).
 - WPF ignores posted mouse messages (it reads the real cursor). A single left click in a WPF window therefore presses the control under the point through UI Automation; right clicks, double clicks and drags do not reach WPF. A web page embedded in one (WebView2, such as Revit's Project Browser) takes them all.
 - Microsoft Store apps open on the user's desktop; launch classic programs only (refused by path).
 - The clipboard is shared with the user (window station wide), so the agent has a private workspace clipboard instead and pastes by inserting text. Copy/cut/paste key chords are handled with that private clipboard; an app's own Copy or Paste menu item still uses the shared one. The `keys` step sends plain keys only (no chords).

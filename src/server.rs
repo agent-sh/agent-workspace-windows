@@ -2252,6 +2252,7 @@ fn action_catalog() -> Value {
 impl ServerHandler for Server {}
 
 pub async fn serve(perms: Permissions) -> anyhow::Result<()> {
+    ws::restore_wpf_setting();
     Server { perms }.serve(rmcp::transport::stdio()).await?.waiting().await?;
     Ok(())
 }

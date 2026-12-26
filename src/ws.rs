@@ -291,12 +291,110 @@ pub fn status(id: &str) -> Result<Value> {
 
 // ---------------------------------------------------------------- apps
 
-fn reg(args: &[&str]) -> bool {
+/// What reg.exe says, when it did what it was asked.
+fn reg_output(args: &[&str]) -> Option<String> {
     use std::os::windows::process::CommandExt;
-    std::process::Command::new("reg.exe").args(args).creation_flags(0x0800_0000).output().map(|o| o.status.success()).unwrap_or(false)
+    let o = std::process::Command::new("reg.exe").args(args).creation_flags(0x0800_0000).output().ok()?;
+    o.status.success().then(|| String::from_utf8_lossy(&o.stdout).to_string())
+}
+
+fn reg(args: &[&str]) -> bool {
+    reg_output(args).is_some()
 }
 
 const AVALON: &str = r"HKCU\Software\Microsoft\Avalon.Graphics";
+
+const WPF_SWITCH: &str = "DisableHWAcceleration";
+
+/// The switch as the user has it: its type and value, or None when it is not set.
+type WpfSwitch = Option<(String, String)>;
+
+fn wpf_switch(key: &str) -> WpfSwitch {
+    let out = reg_output(&["query", key, "/v", WPF_SWITCH])?;
+    let row = out.lines().find_map(|l| l.trim().strip_prefix(WPF_SWITCH))?.trim();
+    let (kind, value) = row.split_once(char::is_whitespace).unwrap_or((row, ""));
+    Some((kind.to_string(), value.trim().to_string()))
+}
+
+fn wpf_switch_on(now: &WpfSwitch) -> bool {
+    now.as_ref().is_some_and(|(kind, value)| kind == "REG_DWORD" && value == "0x1")
+}
+
+/// While the switch is on for a launch, this file holds the user's own setting. If the server ends
+/// before it puts that back, the next one finds it here.
+#[derive(Serialize, Deserialize)]
+struct WpfMarker {
+    key: String,
+    before: WpfSwitch,
+}
+
+fn wpf_marker() -> PathBuf {
+    root().join("wpf-setting.json")
+}
+
+/// Held by a launch from "on" to "back". When it is free and there is a marker, a server ended in
+/// between.
+fn wpf_lock() -> Option<win::NamedLock> {
+    win::named_lock("Local\\agentws-wpf-setting")
+}
+
+fn wpf_left_behind(key: &str) -> Option<WpfSwitch> {
+    let s = fs::read_to_string(wpf_marker()).ok()?;
+    serde_json::from_str::<WpfMarker>(&s).ok().filter(|m| m.key == key).map(|m| m.before)
+}
+
+struct SoftwareRendering {
+    before: WpfSwitch,
+    _alone: Option<win::NamedLock>,
+}
+
+/// Turn WPF software rendering on for the user. Returns what software_rendering_back needs.
+fn software_rendering_on(key: &str) -> SoftwareRendering {
+    let alone = wpf_lock();
+    let now = wpf_switch(key);
+    let before = match wpf_left_behind(key) {
+        Some(b) if wpf_switch_on(&now) => b,
+        _ => now,
+    };
+    let marker = WpfMarker { key: key.into(), before: before.clone() };
+    let tmp = wpf_marker().with_extension("tmp");
+    let _ = fs::create_dir_all(root());
+    let _ = serde_json::to_vec(&marker).map(|b| fs::write(&tmp, b).and_then(|_| fs::rename(&tmp, wpf_marker())));
+    reg(&["add", key, "/v", WPF_SWITCH, "/t", "REG_DWORD", "/d", "1", "/f"]);
+    SoftwareRendering { before, _alone: alone }
+}
+
+/// Put the user's own setting back.
+fn software_rendering_back(key: &str, r: SoftwareRendering) {
+    put_wpf_switch_back(key, &r.before);
+}
+
+fn put_wpf_switch_back(key: &str, before: &WpfSwitch) {
+    // Anything but our own value was set by the user in the meantime.
+    if wpf_switch_on(&wpf_switch(key)) {
+        match before {
+            Some((kind, value)) => reg(&["add", key, "/v", WPF_SWITCH, "/t", kind, "/d", value, "/f"]),
+            None => reg(&["delete", key, "/v", WPF_SWITCH, "/f"]),
+        };
+    }
+    let _ = fs::remove_file(wpf_marker());
+}
+
+/// Put back what a server left on when it ended during a launch. Called when a server starts.
+pub fn restore_wpf_setting() {
+    restore_wpf_setting_of(AVALON)
+}
+
+fn restore_wpf_setting_of(key: &str) {
+    if !wpf_marker().exists() {
+        return;
+    }
+    // No lock: a launch is going on, and it puts the setting back itself.
+    let Some(_alone) = wpf_lock() else { return };
+    if let Some(before) = wpf_left_behind(key) {
+        put_wpf_switch_back(key, &before);
+    }
+}
 
 /// Check a program against the allowlist and the Store-app rule, and build its command line.
 pub fn command_line(command: &str, args: &[String], allow: &crate::Permissions) -> Result<String> {
@@ -348,25 +446,20 @@ pub fn launch(id: &str, command: &str, args: &[String], cwd: Option<&str>, name:
     let (m, _d) = open(id)?;
     let line = command_line(command, args, allow)?;
     let job = win::open_job(&m.job).ok_or_else(|| anyhow!("workspace job is gone; restart the workspace"))?;
-    // WPF draws nothing on a desktop nobody looks at unless it renders in software.
-    // The switch is per user and read when WPF starts, so it is on only around the launch.
-    let mut restore: Option<bool> = None;
-    if software_render {
-        let had = reg(&["query", AVALON, "/v", "DisableHWAcceleration"]);
-        reg(&["add", AVALON, "/v", "DisableHWAcceleration", "/t", "REG_DWORD", "/d", "1", "/f"]);
-        restore = Some(had);
-    }
     let app_id = format!("app-{}", m.next_app);
     let (out, err) = log_paths(id, &app_id)?;
     let spec = ProgramStart { line: line.clone(), cwd: cwd.map(String::from), env: with_attach_env(&m, env), out: out.clone(), err: err.clone() };
     // Numbers start again in a fresh workspace: an old log must not pass for this start's error.
     let _ = fs::remove_file(&err);
-    let res = win::start_apart("program", id, Some((&m.desktop, &job)), &[(START_ENV.into(), serde_json::to_string(&spec)?)]);
-    if let Some(had) = restore {
+    let start = [(START_ENV.into(), serde_json::to_string(&spec)?)];
+    // WPF draws nothing on a desktop nobody looks at unless it renders in software. The switch is
+    // per user and read when WPF starts, so it is on only around the launch: nothing in between
+    // may return.
+    let switch = software_render.then(|| software_rendering_on(AVALON));
+    let res = win::start_apart("program", id, Some((&m.desktop, &job)), &start);
+    if let Some(s) = switch {
         std::thread::sleep(Duration::from_secs(4));
-        if !had {
-            reg(&["delete", AVALON, "/v", "DisableHWAcceleration", "/f"]);
-        }
+        software_rendering_back(AVALON, s);
     }
     let pid = match res {
         Ok(pid) => pid,
@@ -1001,5 +1094,82 @@ mod tests {
         assert!(serde_json::from_value::<Params>(json!({"window": {"titel": "Options"}})).is_err());
         let none: Params = serde_json::from_value(json!({})).unwrap();
         assert!(none.window.is_empty());
+    }
+
+    /// A registry key of the test's own, in place of the one WPF reads. One test at a time has one,
+    /// as there is one user setting.
+    struct Key {
+        path: String,
+        _alone: std::sync::MutexGuard<'static, ()>,
+    }
+
+    impl Key {
+        fn new(name: &str) -> Key {
+            static ONE: Mutex<()> = Mutex::new(());
+            let alone = ONE.lock().unwrap_or_else(|e| e.into_inner());
+            crate::testkit::own_state();
+            let k = Key { path: format!(r"HKCU\Software\agentws-test-{name}-{}", std::process::id()), _alone: alone };
+            assert!(reg(&["add", &k.path, "/f"]));
+            k
+        }
+
+        fn set(&self, value: &str) {
+            assert!(reg(&["add", &self.path, "/v", "DisableHWAcceleration", "/t", "REG_DWORD", "/d", value, "/f"]));
+        }
+
+        fn value(&self) -> Option<String> {
+            let out = std::process::Command::new("reg.exe").args(["query", &self.path, "/v", "DisableHWAcceleration"]).output().unwrap();
+            String::from_utf8_lossy(&out.stdout).split_whitespace().find(|w| w.starts_with("0x")).map(String::from)
+        }
+    }
+
+    impl Drop for Key {
+        fn drop(&mut self) {
+            reg(&["delete", &self.path, "/f"]);
+        }
+    }
+
+    #[test]
+    fn the_user_s_own_wpf_setting_comes_back_as_it_was() {
+        let key = Key::new("wpf");
+        for before in [None, Some("1"), Some("0")] {
+            if let Some(v) = before {
+                key.set(v);
+            }
+            let old = key.value();
+            let had = software_rendering_on(&key.path);
+            assert_eq!(key.value().as_deref(), Some("0x1"));
+            software_rendering_back(&key.path, had);
+            assert_eq!(key.value(), old, "right: what the user had set");
+        }
+    }
+
+    #[test]
+    fn a_server_that_ends_during_a_launch_does_not_leave_the_wpf_setting() {
+        let key = Key::new("wpfend");
+        // The server ends here, before it puts the setting back. The next launch is a new server's.
+        software_rendering_on(&key.path);
+        let had = software_rendering_on(&key.path);
+        software_rendering_back(&key.path, had);
+        assert_eq!(key.value(), None, "every WPF program of the user now renders in software for good");
+    }
+
+    #[test]
+    fn the_next_server_puts_the_wpf_setting_back_when_it_starts() {
+        let key = Key::new("wpfstart");
+        key.set("0");
+        software_rendering_on(&key.path);
+        restore_wpf_setting_of(&key.path);
+        assert_eq!((key.value().as_deref(), wpf_marker().exists()), (Some("0x0"), false));
+        // The user turned it on after that: it is theirs, and stays.
+        key.set("1");
+        restore_wpf_setting_of(&key.path);
+        assert_eq!(key.value().as_deref(), Some("0x1"));
+        // They changed it before the next server came.
+        key.set("0");
+        software_rendering_on(&key.path);
+        assert!(reg(&["delete", &key.path, "/v", WPF_SWITCH, "/f"]));
+        restore_wpf_setting_of(&key.path);
+        assert_eq!((key.value(), wpf_marker().exists()), (None, false));
     }
 }

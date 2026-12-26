@@ -40,7 +40,7 @@ mod win;
 #[cfg(windows)]
 mod ws;
 
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 
 /// Spawn-time ceiling: when a permissions file lists apps, only those programs may be launched.
@@ -175,10 +175,11 @@ impl Permissions {
         };
         #[derive(Deserialize)]
         struct File {
-            #[serde(default)]
+            // No default: with the key misspelt, the list would be empty and set no limit.
             apps: Vec<String>,
         }
-        let f: File = serde_json::from_str(&std::fs::read_to_string(&p)?)?;
+        let text = std::fs::read_to_string(&p).with_context(|| format!("could not read the permissions file {p}"))?;
+        let f: File = serde_json::from_str(&text).with_context(|| format!("the permissions file {p} must be {{\"apps\": [\"name.exe\"]}}, or {{\"apps\": []}} for no limit"))?;
         let apps: Vec<String> = f.apps.iter().map(|a| a.to_lowercase()).collect();
         Ok(Self { configured: true, path: Some(p), restricted: !apps.is_empty(), apps })
     }
@@ -302,5 +303,25 @@ mod tests {
             let r = permissions_arg(&["aw.exe", "mcp"].iter().chain(bad).map(|x| x.to_string()).collect::<Vec<_>>());
             assert!(r.is_err(), "{bad:?} gives {r:?}");
         }
+    }
+
+    fn load(name: &str, body: &str) -> Result<Permissions> {
+        let p = std::env::temp_dir().join(format!("agentws-permissions-{name}-{}.json", std::process::id()));
+        std::fs::write(&p, body).unwrap();
+        let r = Permissions::load(Some(p.display().to_string()));
+        std::fs::remove_file(p).unwrap();
+        r
+    }
+
+    #[test]
+    fn a_permissions_file_without_a_list_of_apps_does_not_mean_no_limit() {
+        assert!(load("good", r#"{"apps":["revit.exe"]}"#).unwrap().check_app("cmd.exe").is_err());
+        assert!(load("none", r#"{"apps":[]}"#).unwrap().check_app("cmd.exe").is_ok());
+        for bad in [r#"{"app":["revit.exe"]}"#, r#"{"Apps":["revit.exe"]}"#] {
+            let lets_cmd_run = load("bad", bad).is_ok_and(|p| p.check_app("cmd.exe").is_ok());
+            assert!(!lets_cmd_run, "{bad} lets every program start");
+        }
+        // A key the server does not know, next to the list, is no reason to refuse the file.
+        assert!(load("note", r#"{"note":"for the office","apps":["revit.exe"]}"#).unwrap().restricted);
     }
 }

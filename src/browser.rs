@@ -280,7 +280,7 @@ pub fn open(id: &str, step: &Value, perms: &Permissions, last: &mut Option<Strin
     }
     let window = if flag(step, "wait_window").unwrap_or(true) {
         let wm = ws::WindowMatch { pid: Some(app.pid), ..Default::default() };
-        match ws::wait_window(id, &wm, num(step, "window_timeout_ms").unwrap_or(10_000) as u64) {
+        match ws::wait_window(id, &wm, num(step, "window_timeout_ms").unwrap_or(10_000).max(0) as u64) {
             Ok(w) => json!(w),
             Err(_) => json!(null),
         }

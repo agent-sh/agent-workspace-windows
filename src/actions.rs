@@ -146,7 +146,7 @@ fn window_origin(id: &str, step: &Value, ctx: &mut Ctx) -> Result<(i32, i32)> {
     if wm.is_empty() {
         return Ok((0, 0));
     }
-    let w = ws::wait_window(id, &wm, i(step, "timeout_ms").unwrap_or(0).max(0) as u64)?;
+    let w = ws::wait_window(id, &wm, timeout_ms(step, 0))?;
     ctx.last_window = Some(w.window_id);
     Ok((w.x, w.y))
 }
@@ -159,6 +159,10 @@ fn i(v: &Value, k: &str) -> Option<i64> {
 }
 fn whole(v: &Value) -> Option<i64> {
     v.as_i64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
+}
+/// A negative time is none. As an unsigned number it would be a wait without end.
+fn timeout_ms(step: &Value, default: i64) -> u64 {
+    i(step, "timeout_ms").unwrap_or(default).max(0) as u64
 }
 fn b(v: &Value, k: &str) -> Option<bool> {
     v.get(k).and_then(|x| x.as_bool())
@@ -345,7 +349,10 @@ pub fn run(id: &str, step: &Value, ctx: &mut Ctx, perms: &Permissions) -> Result
                     tgt = raw;
                 }
             }
-            let rep = i(step, "repeat").unwrap_or(1) as u32;
+            let rep = match step.get("repeat").filter(|r| !r.is_null()) {
+                Some(r) => whole(r).and_then(|n| u32::try_from(n).ok()).ok_or_else(|| anyhow!("repeat must be a whole number from 1, not {r}"))?,
+                None => 1,
+            };
             let t = win::on_desktop(&_m.desktop, move || win::post_key(tgt as _, code, &mods, rep).map(|h| h as isize))?? as i64;
             let t = win::hwnd(t);
             ctx.last_window = Some(w.window_id);
@@ -454,14 +461,14 @@ pub fn run(id: &str, step: &Value, ctx: &mut Ctx, perms: &Permissions) -> Result
             run_command(&m, &w, what, exact, ctx)?
         }
         "wait_window" => {
-            let w = ws::wait_window(id, &window_match(step)?, i(step, "timeout_ms").unwrap_or(10_000) as u64)?;
+            let w = ws::wait_window(id, &window_match(step)?, timeout_ms(step, 10_000))?;
             ctx.last_window = Some(w.window_id);
             json!({"window": w})
         }
         "wait_window_gone" => {
             let wm = window_match(step)?;
             let t0 = Instant::now();
-            let timeout = i(step, "timeout_ms").unwrap_or(10_000) as u64;
+            let timeout = timeout_ms(step, 10_000);
             loop {
                 let (m, d) = ws::open(id)?;
                 if ws::find_windows(&m, &d, &wm)?.is_empty() {
@@ -533,7 +540,7 @@ pub fn run(id: &str, step: &Value, ctx: &mut Ctx, perms: &Permissions) -> Result
             }
             let include_hidden = action == "show_window";
             let t0 = Instant::now();
-            let timeout = i(step, "timeout_ms").unwrap_or(0).max(0) as u64;
+            let timeout = timeout_ms(step, 0);
             let w = loop {
                 if let Some(w) = ws::find_windows_ext(&m, &d, &wm, include_hidden)?.into_iter().next() {
                     break w;
@@ -598,7 +605,7 @@ pub fn run(id: &str, step: &Value, ctx: &mut Ctx, perms: &Permissions) -> Result
             }
         }
         "ui_wait" => {
-            let timeout = i(step, "timeout_ms").unwrap_or(10_000) as u64;
+            let timeout = timeout_ms(step, 10_000);
             let t0 = Instant::now();
             loop {
                 let (m, _d, w) = target(id, step, ctx)?;
@@ -1103,6 +1110,33 @@ mod tests {
         for none in [json!({"action": "close_window"}), json!({"action": "close_window", "window": null, "title_contains": null}), json!({"action": "close_window", "window": {"pid": null}})] {
             assert!(window_match(&none).unwrap().is_empty(), "{none}");
         }
+    }
+
+    #[test]
+    fn a_negative_number_does_not_go_on_for_ever() {
+        use crate::testkit::{within, Window, Workspace};
+        let ws = Workspace::start("negative");
+        let window = Window::open(&ws.desktop(), "Stays", true);
+        let mut stuck = vec![];
+        let steps = |ms: i64| {
+            [
+                json!({"action": "wait_window", "title_contains": "no such window", "timeout_ms": ms}),
+                json!({"action": "wait_window_gone", "window_id": window.hwnd as i64, "timeout_ms": ms}),
+                json!({"action": "ui_wait", "window_id": window.hwnd as i64, "name": "no such button", "timeout_ms": ms}),
+            ]
+        };
+        for step in steps(0).into_iter().chain(steps(-1)).chain([json!({"action": "key", "key": "a", "window_id": window.hwnd as i64, "repeat": -1})]) {
+            let (id, name, s) = (ws.id.clone(), ws.desktop(), step.clone());
+            match within(Duration::from_secs(3), move || win::on_desktop(&name, move || run(&id, &s, &mut Ctx::default(), &Permissions::default())).unwrap().is_err()) {
+                Some(failed) => assert!(failed, "{step}"),
+                None => stuck.push(step.to_string()),
+            }
+        }
+        if !stuck.is_empty() {
+            std::mem::forget(window); // it still gets keys, and would never end
+            panic!("no end after 3 s: {stuck:?}");
+        }
+        assert_eq!((timeout_ms(&json!({"timeout_ms": -1}), 5), timeout_ms(&json!({"timeout_ms": "70"}), 5), timeout_ms(&json!({}), 5)), (0, 70, 5));
     }
 
     #[test]

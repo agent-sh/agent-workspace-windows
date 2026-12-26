@@ -145,10 +145,34 @@ pub fn store_alias(path: &str) -> bool {
     path.to_ascii_lowercase().replace('/', "\\").contains(r"\windowsapps\")
 }
 
+/// The file given with --permissions on the server's command line. Anything else there is an
+/// error: passed over, a slip in this option would start the server with no app limit.
+pub fn permissions_arg(args: &[String]) -> Result<Option<String>> {
+    let mut path = None;
+    let mut it = args.iter().skip(2);
+    while let Some(a) = it.next() {
+        let file = match a.strip_prefix("--permissions") {
+            Some("") => it.next().map(String::as_str).unwrap_or(""),
+            Some(rest) if rest.starts_with('=') => &rest[1..],
+            _ => bail!("unknown argument {a:?}; use: mcp [--permissions FILE]"),
+        };
+        if file.trim().is_empty() || file.starts_with("--") {
+            bail!("--permissions needs a file: --permissions FILE or --permissions=FILE");
+        }
+        if path.replace(file.to_string()).is_some() {
+            bail!("--permissions is given twice; one file sets the limit");
+        }
+    }
+    Ok(path)
+}
+
 impl Permissions {
     pub fn load(path: Option<String>) -> Result<Self> {
-        let path = path.or_else(|| std::env::var("AGENT_WORKSPACE_PERMISSIONS").ok());
-        let Some(p) = path else { return Ok(Self::default()) };
+        let p = match path.map(Ok).unwrap_or_else(|| std::env::var("AGENT_WORKSPACE_PERMISSIONS")) {
+            Ok(p) => p,
+            Err(std::env::VarError::NotPresent) => return Ok(Self::default()),
+            Err(e) => bail!("AGENT_WORKSPACE_PERMISSIONS: {e}"),
+        };
         #[derive(Deserialize)]
         struct File {
             #[serde(default)]
@@ -181,18 +205,11 @@ async fn main() -> Result<()> {
     // and clicks land beside their target.
     unsafe { windows_sys::Win32::UI::HiDpi::SetProcessDpiAwarenessContext(windows_sys::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
     let args: Vec<String> = std::env::args().collect();
-    let mut perms_path = None;
-    let mut it = args.iter().skip(2);
-    while let Some(a) = it.next() {
-        if a == "--permissions" {
-            perms_path = it.next().cloned();
-        }
-    }
     if matches!(args.get(1).map(String::as_str), Some("doctor") | Some("version") | Some("--version") | Some("install")) {
         unsafe { windows_sys::Win32::System::Console::AttachConsole(u32::MAX) };
     }
     match args.get(1).map(String::as_str) {
-        Some("mcp") => server::serve(Permissions::load(perms_path)?).await,
+        Some("mcp") => server::serve(Permissions::load(permissions_arg(&args)?)?).await,
         // Double-clicked (no arguments): set up for this user.
         None => installer::run(),
         Some("install") => {
@@ -266,6 +283,24 @@ mod tests {
     fn an_argument_comes_back_whole() {
         for (a, q) in [("plain", "plain"), ("", r#""""#), ("a b", r#""a b""#), (r"C:\a b\", r#""C:\a b\\""#), (r#"{"a":1}"#, r#""{\"a\":1}""#), ("a\tb", "\"a\tb\""), (r"C:\a\", r"C:\a\"), (r#"/select,"C:\a b.txt""#, r#"/select,"C:\a b.txt""#), (r#""C:\a b""#, r#""C:\a b""#), (r#"say "hi""#, r#""say \"hi\"""#)] {
             assert_eq!(quote_arg(a), q);
+        }
+    }
+
+    #[test]
+    fn permissions_on_the_command_line_are_never_passed_over() {
+        let arg = |a: &[&str]| permissions_arg(&["aw.exe", "mcp"].iter().chain(a).map(|x| x.to_string()).collect::<Vec<_>>());
+        assert_eq!(arg(&[]).unwrap(), None);
+        assert_eq!(arg(&["--permissions", r"C:\p.json"]).unwrap().as_deref(), Some(r"C:\p.json"));
+        assert_eq!(arg(&[r"--permissions=C:\p.json"]).unwrap().as_deref(), Some(r"C:\p.json"), "the server starts with no app limit");
+    }
+
+    #[test]
+    fn permissions_with_no_file_are_an_error() {
+        let r = permissions_arg(&["aw.exe".into(), "mcp".into(), "--permissions".into()]);
+        assert!(r.is_err(), "{r:?}: the server starts with no app limit");
+        for bad in [&["--permissions="][..], &["--permissions", ""], &["--permissions", "--permissions", "p.json"], &["--permission", "p.json"], &["--permissions:p.json"], &["p.json"], &["--permissions", "p.json", "--permissions=q.json"]] {
+            let r = permissions_arg(&["aw.exe", "mcp"].iter().chain(bad).map(|x| x.to_string()).collect::<Vec<_>>());
+            assert!(r.is_err(), "{bad:?} gives {r:?}");
         }
     }
 }

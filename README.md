@@ -26,6 +26,7 @@ A hidden Windows desktop that an AI agent controls over MCP. Apps run there, nev
 - **Privacy of typed text** = steps that type, paste or set text log only its size unless the batch or recipe run has `recordable=true`; `recipe_save` turns text it did not log into `{{text_1}}`, `{{text_2}}` parameters. Live control is checked again before every batch step.
 - **Recipe targets** = a step logged with a window named only by session ids (window_id, pid, a generated app id) also gets a lasting target: `class_contains` with the class's stable part (no WinForms app-domain hash, WPF GUID or MFC address), plus `title_contains` (the title without unsaved markers such as `*` or `●`) when other windows share that class and class plus title is unique. `recipe_save` drops the session ids and refuses steps that have no lasting target, as on Linux.
 - **Profiles** = saved setups in `%LOCALAPPDATA%\agent-workspace-windows\profiles.json` (size, cwd, env, setup commands, startup apps), shaped like the Linux version's; `{workspace_dir}` in a command stands for the workspace state folder. `workspace_open_profile` starts the workspace, runs the setup commands and launches the apps in one call.
+- **App limit** = `mcp --permissions FILE`, or `AGENT_WORKSPACE_PERMISSIONS`, names the file that lists which programs may start. The server refuses to start when it cannot follow that: an option without its file, given twice or misspelt.
 
 ## Measured (Windows 11 26100, VM without GPU)
 

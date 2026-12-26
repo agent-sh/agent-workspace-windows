@@ -1,0 +1,286 @@
+//! Shared pieces of the unit tests: a state folder apart from the user's, a workspace, a window
+//! on its desktop, and a browser that speaks just enough DevTools for one page.
+#![allow(dead_code)]
+
+use crate::ws::{self, App, Manifest};
+use crate::win;
+use serde_json::{json, Value};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{mpsc, Arc, Mutex, Once};
+use std::time::Duration;
+use windows_sys::Win32::Foundation::HWND;
+use windows_sys::Win32::UI::WindowsAndMessaging::*;
+
+/// All tests of this process share one state folder below the temp folder, so none of them reads
+/// or writes the user's own workspaces.
+pub fn own_state() {
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| std::env::set_var("LOCALAPPDATA", std::env::temp_dir().join("agentws-tests")));
+}
+
+/// An empty folder that goes away with the test.
+pub struct Folder(pub PathBuf);
+
+impl Folder {
+    pub fn new(name: &str) -> Folder {
+        let p = std::env::temp_dir().join(format!("agentws-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&p);
+        std::fs::create_dir_all(&p).unwrap();
+        Folder(p)
+    }
+}
+
+impl Drop for Folder {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// A workspace of one test. It ends only what runs in its own job, never a pid from the manifest.
+pub struct Workspace {
+    pub id: String,
+}
+
+impl Workspace {
+    /// Only its manifest: enough for steps that need no desktop.
+    pub fn on_paper(name: &str, stopped: bool, apps: Vec<App>) -> Workspace {
+        own_state();
+        let id = format!("{name}{}", std::process::id());
+        let next_app = apps.len() as u32 + 1;
+        let m = Manifest { id: id.clone(), desktop: format!("agentws-{id}"), job: format!("Local\\agentws-{id}"), purpose: None, created: 1, width: 800, height: 600, stopped, apps, next_app, event_seq: 0, session_id: "test".into(), stopped_by_user: false };
+        ws::save(&m).unwrap();
+        Workspace { id }
+    }
+
+    /// A real one, with a desktop and a job.
+    pub fn start(name: &str) -> Workspace {
+        own_state();
+        let id = format!("{name}{}", std::process::id());
+        ws::start(&id, None, Some(800), Some(600)).unwrap();
+        Workspace { id }
+    }
+
+    pub fn desktop(&self) -> String {
+        ws::load(&self.id).unwrap().desktop
+    }
+
+    /// Put these apps in the manifest as if the workspace had started them.
+    pub fn set_apps(&self, apps: Vec<App>) {
+        let mut m = ws::load(&self.id).unwrap();
+        m.next_app = apps.len() as u32 + 1;
+        m.apps = apps;
+        ws::save(&m).unwrap();
+    }
+}
+
+impl Drop for Workspace {
+    fn drop(&mut self) {
+        if let Some(j) = win::open_job(&format!("Local\\agentws-{}", self.id)) {
+            win::terminate_job(&j);
+        }
+        let _ = std::fs::remove_dir_all(ws::dir(&self.id));
+    }
+}
+
+pub fn app(app_id: &str, name: &str, pid: u32) -> App {
+    App { app_id: app_id.into(), name: Some(name.into()), pid, command: "\"form.exe\"".into(), started: 1, kind: "app".into(), ..Default::default() }
+}
+
+/// A 300 x 200 window at 10,10 of a workspace's desktop, on a thread of its own.
+pub struct Window {
+    pub hwnd: isize,
+    stop: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Window {
+    /// With answers=false its program has stopped answering: no message is ever taken.
+    pub fn open(desktop: &str, class: &str, answers: bool) -> Window {
+        let (tx, rx) = mpsc::channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let (name, class, done) = (desktop.to_string(), win::wide(class), stop.clone());
+        let thread = std::thread::spawn(move || {
+            let d = win::open_desktop(&name).unwrap();
+            win::set_thread_desktop(&d).unwrap();
+            unsafe {
+                let mut c: WNDCLASSW = std::mem::zeroed();
+                c.lpfnWndProc = Some(DefWindowProcW);
+                c.lpszClassName = class.as_ptr();
+                RegisterClassW(&c);
+                let null = std::ptr::null_mut();
+                let h = CreateWindowExW(0, class.as_ptr(), class.as_ptr(), WS_POPUP | WS_VISIBLE, 10, 10, 300, 200, null, null, null, std::ptr::null());
+                tx.send(h as isize).unwrap();
+                while !done.load(Ordering::SeqCst) {
+                    let mut m: MSG = std::mem::zeroed();
+                    while answers && PeekMessageW(&mut m, null, 0, 0, PM_REMOVE) != 0 {
+                        DispatchMessageW(&m);
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                DestroyWindow(h);
+            }
+        });
+        let hwnd = rx.recv().unwrap();
+        assert_ne!(hwnd, 0, "no test window");
+        Window { hwnd, stop, thread: Some(thread) }
+    }
+
+    pub fn handle(&self) -> HWND {
+        self.hwnd as HWND
+    }
+}
+
+impl Drop for Window {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+/// Run f on a thread of its own. None when it did not come back in time.
+pub fn within<R: Send + 'static>(time: Duration, f: impl FnOnce() -> R + Send + 'static) -> Option<R> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(f());
+    });
+    rx.recv_timeout(time).ok()
+}
+
+type Answer = dyn Fn(&str, &Value) -> Value + Send + Sync;
+
+/// A browser with one open page. `answer` gives the result of each DevTools command.
+pub struct Browser {
+    pub port: u16,
+    calls: Arc<Mutex<Vec<(String, Value)>>>,
+}
+
+impl Browser {
+    pub fn start(answer: impl Fn(&str, &Value) -> Value + Send + Sync + 'static) -> Browser {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let calls = Arc::new(Mutex::new(vec![]));
+        let (log, answer): (_, Arc<Answer>) = (calls.clone(), Arc::new(answer));
+        std::thread::spawn(move || {
+            for s in l.incoming().flatten() {
+                let (log, answer) = (log.clone(), answer.clone());
+                std::thread::spawn(move || {
+                    let _ = serve(s, port, &log, &*answer);
+                });
+            }
+        });
+        Browser { port, calls }
+    }
+
+    /// The commands it got, in order.
+    pub fn calls(&self) -> Vec<(String, Value)> {
+        self.calls.lock().unwrap().clone()
+    }
+
+    pub fn got(&self, method: &str) -> usize {
+        self.calls().iter().filter(|(m, _)| m == method).count()
+    }
+
+    /// Its row in a workspace's manifest; dir becomes its profile folder.
+    pub fn app(&self, app_id: &str, pid: u32, dir: &Path) -> App {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(dir.join("DevToolsActivePort"), format!("{}\n/devtools/browser/test\n", self.port)).unwrap();
+        App { command: format!("\"chrome.exe\" --remote-debugging-port=0 \"--user-data-dir={}\"", dir.display()), ..app(app_id, app_id, pid) }
+    }
+}
+
+/// The value of a page script, as Runtime.evaluate gives it.
+pub fn value(v: Value) -> Value {
+    json!({"result": {"value": v}})
+}
+
+fn serve(mut s: TcpStream, port: u16, log: &Mutex<Vec<(String, Value)>>, answer: &Answer) -> std::io::Result<()> {
+    let mut r = BufReader::new(s.try_clone()?);
+    let mut first = String::new();
+    r.read_line(&mut first)?;
+    let mut line = String::new();
+    while r.read_line(&mut line)? > 2 {
+        line.clear();
+    }
+    if !first.contains("/devtools/page/") {
+        let body = if first.contains("/json/list") {
+            json!([{"type": "page", "id": "PAGE", "title": "test", "url": "http://localhost/", "webSocketDebuggerUrl": format!("ws://127.0.0.1:{port}/devtools/page/PAGE")}])
+        } else {
+            json!({"Browser": "test"})
+        }
+        .to_string();
+        return write!(s, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+    }
+    write!(s, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n")?;
+    loop {
+        // One masked text frame for each command, as this program's own client sends them.
+        let mut h = [0u8; 2];
+        r.read_exact(&mut h)?;
+        let len = match h[1] & 0x7f {
+            126 => {
+                let mut b = [0u8; 2];
+                r.read_exact(&mut b)?;
+                u16::from_be_bytes(b) as usize
+            }
+            127 => {
+                let mut b = [0u8; 8];
+                r.read_exact(&mut b)?;
+                u64::from_be_bytes(b) as usize
+            }
+            n => n as usize,
+        };
+        let mut mask = [0u8; 4];
+        r.read_exact(&mut mask)?;
+        let mut data = vec![0u8; len];
+        r.read_exact(&mut data)?;
+        data.iter_mut().enumerate().for_each(|(i, b)| *b ^= mask[i % 4]);
+        let Ok(req) = serde_json::from_slice::<Value>(&data) else { return Ok(()) };
+        let method = req["method"].as_str().unwrap_or("").to_string();
+        log.lock().unwrap().push((method.clone(), req["params"].clone()));
+        let out = json!({"id": req["id"], "result": answer(&method, &req["params"])}).to_string();
+        let mut f = vec![0x81u8, 127];
+        f.extend((out.len() as u64).to_be_bytes());
+        f.extend(out.as_bytes());
+        s.write_all(&f)?;
+    }
+}
+
+/// The page of a browser whose form is sent by script: the address never changes. Counts how often
+/// the form was sent.
+pub struct FormPage {
+    pub sent: Arc<AtomicU32>,
+}
+
+impl FormPage {
+    /// enter_sends: whether Enter in the field sends the form, as it does in a real browser. A
+    /// script this page does not know is answered with that: "yes, the form was sent".
+    pub fn open(enter_sends: bool) -> (FormPage, Browser) {
+        let sent = Arc::new(AtomicU32::new(0));
+        let (n, text) = (sent.clone(), Mutex::new(String::new()));
+        let b = Browser::start(move |method, p| {
+            let js = p["expression"].as_str().unwrap_or("");
+            match method {
+                "Input.insertText" => text.lock().unwrap().push_str(p["text"].as_str().unwrap_or("")),
+                "Input.dispatchKeyEvent" if p["type"] == "char" && enter_sends => {
+                    n.fetch_add(1, Ordering::SeqCst);
+                }
+                "Runtime.evaluate" if js.contains("requestSubmit") => {
+                    n.fetch_add(1, Ordering::SeqCst);
+                    return value(json!(true));
+                }
+                "Runtime.evaluate" if js.contains("match_kind") => return value(json!({"match_kind": "selector", "x": 5, "y": 5, "origin": 1.0})),
+                "Runtime.evaluate" if js.contains("readyState") => return value(json!({"o": 1.0, "s": "complete"})),
+                "Runtime.evaluate" if js.trim() == "performance.timeOrigin" => return value(json!(1.0)),
+                "Runtime.evaluate" if js.contains("return String(") => return value(json!(*text.lock().unwrap())),
+                "Runtime.evaluate" => return value(json!(n.load(Ordering::SeqCst) > 0)),
+                _ => {}
+            }
+            json!({})
+        });
+        (FormPage { sent }, b)
+    }
+}

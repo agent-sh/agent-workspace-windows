@@ -27,6 +27,8 @@ mod recipes;
 mod server;
 #[cfg(windows)]
 mod term;
+#[cfg(all(test, windows))]
+mod testkit;
 #[cfg(windows)]
 mod uia;
 #[cfg(windows)]

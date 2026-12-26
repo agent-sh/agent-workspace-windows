@@ -176,7 +176,7 @@ fn watch(id: String, h: isize) {
             }
         };
         // While the user's pause holds, the last window stays: it is where they lift it.
-        if stopped && (mode() == "active" || others_live(&id)) {
+        if stopped && (server::control_mode() == "active" || others_live(&id)) {
             // Off the list first, so a quick restart opens a new window instead of finding this one.
             let _ = std::fs::remove_file(registry_row(&id, std::process::id()));
             unsafe { PostMessageW(h, WM_CLOSE, 0, 0) };
@@ -198,17 +198,9 @@ fn others_live(id: &str) -> bool {
     ws::list().iter().any(|w| w["live"] == true && w["id"] != id)
 }
 
-fn mode() -> String {
-    std::fs::read_to_string(ws::root().join("control.json"))
-        .ok()
-        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-        .and_then(|v| v["mode"].as_str().map(String::from))
-        .unwrap_or_else(|| "active".into())
-}
-
 fn update_status() {
     let w = words();
-    let state = match mode().as_str() {
+    let state = match server::control_mode().as_str() {
         "paused" => w.paused,
         "read_only" => w.looking,
         _ => w.working,
@@ -296,7 +288,7 @@ unsafe fn paint(h: HWND, dc: HDC, rc: &RECT) {
     let before = SelectObject(dc, font);
     SetBkMode(dc, TRANSPARENT as i32);
     let (pause, stop, status) = layout(h);
-    let paused = mode() != "active";
+    let paused = server::control_mode() != "active";
     for (r, label) in [(&pause, if paused { w.resume } else { w.pause }), (&stop, w.stop)] {
         let b = CreateSolidBrush(BUTTON);
         let (old_brush, old_pen) = (SelectObject(dc, b), SelectObject(dc, GetStockObject(NULL_PEN)));
@@ -362,7 +354,7 @@ unsafe extern "system" fn proc_(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
             let p = POINT { x: (lp & 0xffff) as i16 as i32, y: ((lp >> 16) & 0xffff) as i16 as i32 };
             let (pause, stop, _) = layout(h);
             if PtInRect(&pause, p) != 0 {
-                toggle_pause(mode() == "active");
+                toggle_pause(server::control_mode() == "active");
             } else if PtInRect(&stop, p) != 0 {
                 ask_stop(h);
             }

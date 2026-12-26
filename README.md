@@ -89,7 +89,7 @@ The 2 s on UI Automation actions is Windows' own behaviour on a desktop that is 
 | Viewer | GPUI monitor, list/close viewers | Win32 mirror window with pause/resume/stop; list/close viewers from its own registry |
 | Recorded text | typed text logged only with recordable=true | the same |
 | Setup | install.sh, npm, Codex page | double-click self-installer (optional build-time profile and bundled skills/guides) |
-| Control and permissions | live control, app allowlist ceiling | same model: mutating tools are blocked while paused or read_only (dry runs allowed; stop, kill, closing viewers and the viewer itself stay available), batches stop before the next step when control changes, and the allowlist covers launch, run_app, terminals, the browser and profile apps |
+| Control and permissions | live control, app allowlist ceiling | same model: mutating tools are blocked while paused or read_only, or while the file that holds this cannot be read (dry runs allowed; stop, kill, closing viewers and the viewer itself stay available), batches stop before the next step when control changes, and the allowlist covers launch, run_app, terminals, the browser and profile apps |
 
 ## Build
 

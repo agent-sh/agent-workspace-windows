@@ -28,6 +28,7 @@ pub struct Server {
 struct ControlState {
     mode: String,
     reason: Option<String>,
+    #[serde(default)]
     updated: u64,
 }
 
@@ -41,15 +42,26 @@ pub fn control_mode() -> String {
 }
 
 fn control() -> ControlState {
-    std::fs::read_to_string(control_path())
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or(ControlState { mode: "active".into(), reason: None, updated: 0 })
+    control_from(std::fs::read_to_string(control_path()))
+}
+
+/// Without a file nobody ever paused. One that cannot be read may hold a pause, so it counts as
+/// one until the mode is set again.
+fn control_from(file: std::io::Result<String>) -> ControlState {
+    let read = match file {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return ControlState { mode: "active".into(), reason: None, updated: 0 },
+        Err(e) => Err(e.to_string()),
+        Ok(s) => serde_json::from_str(&s).map_err(|e| e.to_string()),
+    };
+    read.unwrap_or_else(|e| ControlState { mode: "paused".into(), reason: Some(format!("control.json cannot be read ({e}), which counts as a pause; resuming writes it anew")), updated: 0 })
 }
 
 pub fn set_control(mode: &str, reason: Option<String>) -> anyhow::Result<()> {
     std::fs::create_dir_all(ws::root())?;
-    std::fs::write(control_path(), serde_json::to_vec_pretty(&ControlState { mode: mode.into(), reason, updated: ws::now() })?)?;
+    // In one step, so that nobody reads half a file.
+    let tmp = control_path().with_extension(format!("{}.tmp", std::process::id()));
+    std::fs::write(&tmp, serde_json::to_vec_pretty(&ControlState { mode: mode.into(), reason, updated: ws::now() })?)?;
+    std::fs::rename(tmp, control_path())?;
     Ok(())
 }
 
@@ -2242,4 +2254,20 @@ impl ServerHandler for Server {}
 pub async fn serve(perms: Permissions) -> anyhow::Result<()> {
     Server { perms }.serve(rmcp::transport::stdio()).await?.waiting().await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_control_file_that_cannot_be_read_is_not_a_resume() {
+        use std::io::{Error, ErrorKind};
+        assert_eq!(control_from(Err(Error::from(ErrorKind::NotFound))).mode, "active", "nobody ever paused");
+        assert_eq!(control_from(Ok(r#"{"mode":"paused","reason":null,"updated":1}"#.into())).mode, "paused");
+        for (what, file) in [("empty", Ok(String::new())), ("cut off", Ok(r#"{"mode":"pau"#.into())), ("not allowed to read", Err(Error::from(ErrorKind::PermissionDenied)))] {
+            assert_ne!(control_from(file).mode, "active", "the file is {what}, and the agent may act although the user paused it");
+        }
+        assert_eq!(control_from(Ok(r#"{"mode":"active"}"#.into())).mode, "active");
+    }
 }

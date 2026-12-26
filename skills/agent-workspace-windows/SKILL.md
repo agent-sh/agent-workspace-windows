@@ -66,7 +66,7 @@ Every window filter takes `title_contains`, `class_contains`, `window_id`, `pid`
 - After a step that makes the program work, use `{"action":"wait_ready"}` instead of a fixed `wait`: it returns as soon as the program answers and is quiet. For work another process does (a download, a converter), wait for its result instead.
 - Revit commands: `{"action":"command","name":"Project Information"}` sends the shortcut set on this computer, while a drawing view is open; a command without one is refused, and then its button is pressed. Do not type shortcuts from memory, the user may have changed them.
 - A recipe that clicks or draws at fixed places starts with a `wait_window` on the exact window it was made for, so that it stops anywhere else.
-- Repair: when a recipe fails, finish the job step by step, then `recipe_save` the same name with `replace=true`. A recipe that failed twice in a row is marked broken.
+- Repair: when a recipe fails, finish the job step by step, then `recipe_save` the same name with `replace=true`. A recipe that failed twice in a row is marked broken; a run ended by a pause or by a workspace that is stopped or gone does not count.
 - No passwords or private content in recipes.
 
 ## Control and teardown

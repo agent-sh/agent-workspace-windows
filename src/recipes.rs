@@ -18,6 +18,8 @@ pub struct BatchOut {
     pub report: Value,
     pub shots: Vec<Shot>,
     pub ok: bool,
+    /// It ended because of a pause or a workspace that is stopped or gone, not by its own steps.
+    pub halted: bool,
 }
 
 /// Why no further step may run now: live control is not active, or the workspace was stopped.
@@ -83,12 +85,14 @@ pub fn batch(id: &str, steps: &[Value], stop_on_error: bool, screenshot_at_end: 
     let mut ctx = Ctx { recordable, ..Default::default() };
     let mut results = vec![];
     let mut all_ok = true;
+    let mut stopped = false;
     let mut skipped = 0;
     let t0 = Instant::now();
     for (n, (step, rule)) in steps.iter().zip(&rules).enumerate() {
         // Live control and the user's Stop are checked again before every step.
         if let Some(why) = halted(id) {
             all_ok = false;
+            stopped = true;
             results.push(json!({"index": n, "ok": false, "error": format!("stopped before this step: {why}")}));
             break;
         }
@@ -105,6 +109,7 @@ pub fn batch(id: &str, steps: &[Value], stop_on_error: bool, screenshot_at_end: 
                 Ok(None) => {}
                 Err(e) => {
                     all_ok = false;
+                    stopped = halted(id).is_some();
                     results.push(json!({"index": n, "ok": false, "error": e.to_string(), "step": step}));
                     break;
                 }
@@ -122,6 +127,8 @@ pub fn batch(id: &str, steps: &[Value], stop_on_error: bool, screenshot_at_end: 
             }
             Err(e) => {
                 all_ok = false;
+                // Stop in the middle of a step makes that step fail.
+                stopped = halted(id).is_some();
                 results.push(json!({"index": n, "ok": false, "ms": ms, "error": e.to_string(), "step": step}));
                 if stop_on_error {
                     break;
@@ -141,6 +148,7 @@ pub fn batch(id: &str, steps: &[Value], stop_on_error: bool, screenshot_at_end: 
         ok: all_ok,
         report: json!({"ok": all_ok, "steps_total": steps.len(), "steps_run": ran, "steps_skipped": skipped, "ms": t0.elapsed().as_millis() as u64, "text_recorded": recordable, "results": results}),
         shots: ctx.shots,
+        halted: stopped,
     })
 }
 
@@ -406,27 +414,32 @@ pub fn run(id: &str, dir: &std::path::Path, name: &str, args: Map<String, Value>
         actions::check_values(s).map_err(|e| anyhow!("recipe {name:?} cannot run, step {n}: {e}. Nothing ran. If the saved step is wrong, save the recipe again with recipe_save and replace=true"))?;
     }
     let mut out = batch(id, &steps, true, true, max_width, perms, recordable)?;
-    let now = ws::now();
-    if out.ok {
-        r.runs += 1;
-        r.fails_in_a_row = 0;
-        r.last_ok = Some(now);
-    } else {
-        r.fails += 1;
-        r.fails_in_a_row += 1;
-    }
-    r.updated = now;
-    // A draft that ran again belongs in the book; one that failed stays a draft.
-    let draft = drafts(dir);
-    if path_of(dir, name)?.exists() || out.ok {
-        put(dir, &r)?;
-        let _ = fs::remove_file(path_of(&draft, name)?);
-    } else {
-        put(&draft, &r)?;
+    // A run that was stopped from outside says nothing about the recipe: its counts stay.
+    if !out.halted {
+        let now = ws::now();
+        if out.ok {
+            r.runs += 1;
+            r.fails_in_a_row = 0;
+            r.last_ok = Some(now);
+        } else {
+            r.fails += 1;
+            r.fails_in_a_row += 1;
+        }
+        r.updated = now;
+        // A draft that ran again belongs in the book; one that failed stays a draft.
+        let draft = drafts(dir);
+        if path_of(dir, name)?.exists() || out.ok {
+            put(dir, &r)?;
+            let _ = fs::remove_file(path_of(&draft, name)?);
+        } else {
+            put(&draft, &r)?;
+        }
     }
     if let Value::Object(o) = &mut out.report {
         o.insert("recipe".into(), json!({"name": r.name, "check": r.check, "runs": r.runs, "fails": r.fails, "broken": r.fails_in_a_row >= 2}));
-        if !out.ok {
+        if out.halted {
+            o.insert("next".into(), json!("The recipe did not fail: it was stopped from outside, for the reason shown. The steps before that did run, so look at the window before you run it again."));
+        } else if !out.ok {
             o.insert(
                 "next".into(),
                 json!("The recipe failed at the step shown. Finish the job step by step, then fix this recipe with recipe_save (same name) using the steps that worked, for example from_events_since."),
@@ -563,6 +576,39 @@ pub fn save(id: Option<&str>, dir: &std::path::Path, mut r: Recipe, from_events_
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testkit::{Folder, Workspace};
+
+    fn recipe(name: &str, step: Value) -> Recipe {
+        serde_json::from_value(json!({"name": name, "steps": [step]})).unwrap()
+    }
+
+    fn play(id: &str, dir: &Folder, name: &str) -> Result<BatchOut> {
+        run(id, &dir.0, name, Map::new(), None, &Permissions::default(), false)
+    }
+
+    #[test]
+    fn a_run_that_never_started_says_nothing_about_the_recipe() {
+        let dir = Folder::new("notstarted");
+        put(&dir.0, &recipe("bad", json!({"action": "no such action"}))).unwrap();
+        let on = Workspace::on_paper("recipeon", false, vec![]);
+        let off = Workspace::on_paper("recipeoff", true, vec![]);
+        // As a control, a recipe whose own step fails twice is broken.
+        for _ in 0..2 {
+            assert!(!play(&on.id, &dir, "bad").unwrap().ok);
+        }
+        assert_eq!(get(&dir.0, "bad").unwrap().fails_in_a_row, 2);
+        let mut blamed = vec![];
+        for (why, id) in [("stopped", off.id.as_str()), ("never-started", "no-such-workspace")] {
+            put(&dir.0, &recipe(why, json!({"action": "wait", "ms": 1}))).unwrap();
+            for _ in 0..2 {
+                assert!(play(id, &dir, why).map(|o| !o.ok).unwrap_or(true));
+            }
+            if get(&dir.0, why).unwrap().fails > 0 {
+                blamed.push(why);
+            }
+        }
+        assert!(blamed.is_empty(), "no step ran, and the recipe is marked broken when the workspace was {blamed:?}");
+    }
 
     #[test]
     fn a_condition_that_fits_every_window_is_refused() {

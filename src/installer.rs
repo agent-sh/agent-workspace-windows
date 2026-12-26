@@ -170,18 +170,43 @@ fn write_permissions(path: &Path, apps: &[String]) -> Result<bool> {
     Ok(false)
 }
 
+/// Is this the program of Claude Desktop? Claude Code is a claude.exe too, in a folder that
+/// depends on how it was installed, so only the places of Claude Desktop itself count:
+/// ...\AnthropicClaude\[app-1.2.3\]claude.exe from the older installer, and
+/// ...\WindowsApps\Claude_1.2.3_x64__id\app\claude.exe from the Windows package.
+fn is_desktop(exe: &str) -> bool {
+    let exe = exe.to_ascii_lowercase();
+    match exe.split('\\').collect::<Vec<_>>()[..] {
+        [.., "anthropicclaude", "claude.exe"] => true,
+        [.., "anthropicclaude", version, "claude.exe"] => version.starts_with("app-"),
+        [.., "windowsapps", package, "app", "claude.exe"] => {
+            let name = package.split('_').next().unwrap_or("");
+            name == "claude" || name.ends_with(".claude")
+        }
+        _ => false,
+    }
+}
+
+/// The processes of Claude Desktop among all those named claude.exe. One whose path Windows does
+/// not tell is left alone.
+fn desktop_processes(all: &[Proc]) -> Vec<&Proc> {
+    all.iter().filter(|p| is_desktop(&p.exe)).collect()
+}
+
+/// The program to start again: Claude Desktop's own, not a helper below it.
+fn desktop_exe(desktop: &[&Proc]) -> Option<String> {
+    desktop.iter().map(|p| p.exe.clone()).min_by_key(|e| e.len())
+}
+
 /// Quit Claude Desktop and start it again so it loads the new server. Returns false if it could
 /// not be restarted (then the user is asked to open it).
 fn restart_claude() -> bool {
     let all = processes("claude.exe");
-    // Claude Code ships its own claude.exe under ...\claude-code\...; leave it alone.
-    let desktop: Vec<&Proc> = all.iter().filter(|p| !p.exe.to_ascii_lowercase().contains(r"\claude-code\")).collect();
+    let desktop = desktop_processes(&all);
     if desktop.is_empty() {
         return false;
     }
-    let mut main = desktop.iter().map(|p| p.exe.clone()).filter(|e| !e.is_empty()).collect::<Vec<_>>();
-    main.sort_by_key(|e| e.len());
-    let exe = main.first().cloned();
+    let exe = desktop_exe(&desktop);
     for p in &desktop {
         win::kill_pid(p.pid);
     }
@@ -349,5 +374,34 @@ mod tests {
         for users in [r#"{"apps": ["excel.exe"]}"#, "\u{feff}{\"apps\": [\"excel.exe\"]}", r#"{"app": ["excel.exe"]}"#, r#"{"apps": ["excel.exe""#] {
             assert_eq!(setup(users), (true, users.to_string()));
         }
+    }
+
+    #[test]
+    fn only_claude_desktop_is_closed_and_started_again() {
+        const DESKTOP: &str = r"C:\Users\dana\AppData\Local\AnthropicClaude\app-1.2.3\claude.exe";
+        let all: Vec<Proc> = [
+            DESKTOP,
+            r"C:\Users\dana\AppData\Roaming\Claude\claude-code\2.1.0\claude.exe",
+            // Claude Code as its own installer, WinGet and the VS Code extension put it.
+            r"C:\Users\dana\.local\bin\claude.exe",
+            r"C:\Users\dana\AppData\Local\Microsoft\WinGet\Packages\Anthropic.ClaudeCode_x\claude.exe",
+            r"C:\Users\dana\.vscode\extensions\anthropic.claude-code-2.1.0-win32-x64\resources\native-binary\claude.exe",
+            // Another user's program: Windows does not tell its path.
+            "",
+        ]
+        .iter()
+        .enumerate()
+        .map(|(n, exe)| Proc { pid: n as u32 + 1, exe: exe.to_string() })
+        .collect();
+        let closed = desktop_processes(&all);
+        assert_eq!(
+            (closed.iter().map(|p| p.exe.as_str()).collect::<Vec<_>>(), desktop_exe(&closed).as_deref()),
+            (vec![DESKTOP], Some(DESKTOP)),
+            "left: what setup closes, with the user's work in it, and what it starts again as Claude Desktop"
+        );
+        assert!(is_desktop(r"C:\Program Files\WindowsApps\Claude_1.2.3.0_x64__pzs8sxrjxfjjc\app\Claude.exe"));
+        assert!(!is_desktop(r"C:\Users\dana\AppData\Local\Packages\Claude_pzs8sxrjxfjjc\LocalCache\Roaming\Claude\claude-code\2.1.0\claude.exe"));
+        // What the Windows package brings besides its main program.
+        assert!(!is_desktop(r"C:\Program Files\WindowsApps\Claude_1.2.3.0_x64__pzs8sxrjxfjjc\app\resources\claude-code\claude.exe"));
     }
 }

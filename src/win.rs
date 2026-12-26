@@ -227,7 +227,7 @@ pub fn start_apart(what: &str, id: &str, place: Option<(&str, &Job)>, env: &[(St
         bail!("{what} did not start within 30 s");
     }
     // Process ids are multiples of 4; 1 is a copy that was ended, 101 one that panicked.
-    if code == 0 || code % 4 != 0 {
+    if code == 0 || !code.is_multiple_of(4) {
         bail!("{what} did not start");
     }
     Ok(code)

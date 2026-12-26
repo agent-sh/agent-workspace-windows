@@ -41,6 +41,7 @@ struct Rules {
 }
 
 fn rules_of(step: &Value) -> Result<Rules> {
+    actions::check_fields(step)?;
     let optional = match step.get("optional").filter(|v| !v.is_null()) {
         Some(v) => v.as_bool().ok_or_else(|| anyhow!("optional must be true or false"))?,
         None => false,
@@ -78,7 +79,7 @@ pub fn batch(id: &str, steps: &[Value], stop_on_error: bool, screenshot_at_end: 
     if steps.len() > 200 {
         bail!("at most 200 steps per batch");
     }
-    // A step with a bad condition is refused before anything runs.
+    // A step with a bad condition or a field nobody reads is refused before anything runs.
     let rules = steps.iter().enumerate().map(|(n, s)| rules_of(s).map_err(|e| anyhow!("step {n}: {e}"))).collect::<Result<Vec<_>>>()?;
     let mut ctx = Ctx { recordable, ..Default::default() };
     let mut results = vec![];
@@ -389,6 +390,9 @@ pub fn run(id: &str, dir: &std::path::Path, name: &str, args: Map<String, Value>
     for (k, v) in args {
         params.insert(k, v);
     }
+    for (n, s) in r.steps.iter().enumerate() {
+        actions::check_fields(s).map_err(|e| anyhow!("recipe {name:?} was saved with a field that does nothing, step {n}: {e}. Nothing ran. Save it again with recipe_save and replace=true, with the right field or without it"))?;
+    }
     let missing: Vec<&String> = params.iter().filter(|(_, v)| v.is_null()).map(|(k, _)| k).collect();
     if !missing.is_empty() {
         bail!("recipe {name:?} needs values for {missing:?}");
@@ -588,6 +592,23 @@ mod tests {
         assert!(!session_only_target(&json!({"action": "key", "window_id": 7, "class_contains": "Notepad"})));
         assert!(!session_only_target(&json!({"action": "key", "app": "form"})));
         assert!(!session_only_target(&json!({"action": "key", "key": "enter"})));
+    }
+
+    #[test]
+    fn a_step_with_a_field_that_no_one_reads_stops_everything_before_it() {
+        use crate::testkit::{Folder, Workspace};
+        let (ws, dir) = (Workspace::on_paper("strayfield", false, vec![]), Folder::new("strayfield"));
+        let steps = [json!({"action": "set_clipboard", "text": "ran"}), json!({"action": "close_window", "title": "Options"})];
+        let e = batch(&ws.id, &steps, true, false, None, &Permissions::default(), false).map(|b| b.report).unwrap_err().to_string();
+        assert!(e.starts_with("step 1: close_window has no field \"title\""), "{e}");
+        // A recipe from before this rule keeps its counts and says how to repair it.
+        fs::write(dir.0.join("old.json"), json!({"name": "old", "steps": steps, "runs": 3}).to_string()).unwrap();
+        let e = run(&ws.id, &dir.0, "old", Map::new(), None, &Permissions::default(), false).map(|b| b.report).unwrap_err().to_string();
+        assert!(["\"old\"", "step 1", "\"title\"", "title_contains", "recipe_save"].iter().all(|w| e.contains(w)), "{e}");
+        let kept = get(&dir.0, "old").unwrap();
+        assert_eq!((kept.runs, kept.fails, ws::get_clipboard(&ws.id).unwrap().as_str()), (3, 0, ""));
+        let r = Recipe { name: "new".into(), ..kept };
+        assert!(save(None, &dir.0, r, None, false).unwrap_err().to_string().starts_with("step 1: close_window has no field"));
     }
 
     #[test]

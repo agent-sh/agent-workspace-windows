@@ -15,7 +15,7 @@ A desktop of your own on the user's PC. Apps you launch there stay off their scr
 
 ## Work in rounds, not single actions
 
-Look once (`workspace_observe`), plan the next 3-15 steps you are sure of, run them in one `workspace_batch`, look at the one screenshot it returns. The batch stops at the first failing step and says which and why.
+Look once (`workspace_observe`), plan the next 3-15 steps you are sure of, run them in one `workspace_batch`, look at the one screenshot it returns. The batch stops at the first failing step and says which and why. A step with a field its action does not take is refused before anything runs, and so is a recipe saved with one: repair it with `recipe_save` and `replace=true`.
 
 Pick the fastest route per control:
 - **Keys** (about 70 ms): shortcuts (`{"action":"keys","keys":"VG"}`), `key` with modifiers (`ctrl+s`), Tab, Enter, Esc, Alt key tips. Works for WPF and classic apps.
@@ -50,6 +50,8 @@ Never put deleting, overwriting files, or anything the user must approve into a 
 - The Windows clipboard is the user's. Copy/cut/paste chords (`ctrl+c`, `ctrl+x`, `ctrl+v`, `ctrl+insert`, `shift+delete`, `shift+insert`) sent with `key` are handled inside the workspace: copy and cut read the selection into the private clipboard (cut deletes it), paste inserts the private clipboard. If the selection cannot be read the step fails and nothing is sent. Use `workspace_paste_text` (inserts text into the focused field: browser, Edit, or any control) and the private `workspace_set_clipboard` / `workspace_get_clipboard`. Pasted text is logged only as its size (unless the batch is `recordable=true`), so a recipe saved from it asks for `text_1`, `text_2`, ... as parameters.
 
 ## Windows
+
+Every window filter takes `title_contains`, `class_contains`, `window_id`, `pid` or `app` (the name or app_id from launch). An `app` the workspace did not start is an error that lists the apps it did.
 
 `workspace_active_window` says where keys go. `workspace_click_window`, `_drag_window`, `_scroll_window` (direction + amount), `_key_window` (chords such as `ctrl+s`), `_type_window`, `_paste_window` and `_move_pointer_window` take coordinates relative to the window's top-left corner. `workspace_raise_window`, `workspace_minimize_window`, `workspace_show_window` (also finds minimized windows), `workspace_focus_matching_window` and `workspace_close_matching_window` (`dry_run=true` first) wait for a matching window when given `timeout_ms`.
 

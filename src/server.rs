@@ -313,6 +313,7 @@ pub struct BatchParams {
     /// Any step may carry "optional": true (its failure does not stop the batch) and "unless_window": {"title_contains": "..."}
     /// (skipped while that window is open). Together, with a wait_window between the presses, they repeat a key an app may
     /// have missed. drag takes from_x, from_y, to_x, to_y or x1, y1, x2, y2.
+    /// A field that an action does not take is refused by name before any step runs.
     pub steps: Vec<Value>,
     /// What these steps do, in a few words the user would use ("tag all doors on this sheet"). A batch
     /// that works is then kept by itself as a draft recipe under this name. Always give it.

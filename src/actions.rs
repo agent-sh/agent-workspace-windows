@@ -168,6 +168,65 @@ fn b(v: &Value, k: &str) -> Option<bool> {
     v.get(k).and_then(|x| x.as_bool())
 }
 
+/// The fields an action reads, besides those of every step. None for an action that run() does not
+/// know. A browser step that names its browser by app_id is logged with a class_contains too.
+fn fields_of(action: &str) -> Option<Vec<&'static str>> {
+    const WINDOW: &[&str] = &["window", "window_id", "title_contains", "class_contains", "pid", "app", "app_id"];
+    const CONTROL: &[&str] = &["name", "name_contains", "automation_id", "control_type", "class_name", "index", "max_depth"];
+    const PAGE: &[&str] = &["app_id", "user_data_dir", "target_id", "title_contains", "url_contains", "class_contains", "timeout_ms"];
+    const SNAPSHOT: &[&str] = &["snapshot", "max_text_chars"];
+    let groups: &[&[&str]] = match action {
+        "click" | "double_click" | "right_click" | "move" => &[&["x", "y", "button", "double", "count", "timeout_ms"], WINDOW],
+        "drag" => &[&["x", "y", "to_x", "to_y", "from_x", "from_y", "x1", "y1", "x2", "y2", "steps", "timeout_ms"], WINDOW],
+        "scroll" => &[&["x", "y", "clicks", "direction", "amount", "timeout_ms"], WINDOW],
+        "run_in_terminal" | "terminal_run" => &[&["terminal_id", "command", "terminal_program", "cwd", "env", "cols", "rows", "title", "wait_ms"]],
+        "terminal_read" => &[&["terminal_id", "wait_ms", "preserve_trailing_spaces", "attributes"]],
+        "terminal_input" => &[&["terminal_id", "text", "keys", "delay_ms"]],
+        "key" => &[&["key", "modifiers", "repeat", "method"], WINDOW],
+        "keys" => &[&["keys", "modifiers", "repeat", "method"], WINDOW],
+        "type" | "type_text" | "set_text" => &[&["text"], WINDOW],
+        "wait" => &[&["ms"]],
+        "wait_ready" => &[&["quiet_ms", "timeout_ms"], WINDOW],
+        "command" => &[&["name", "id"], WINDOW],
+        "wait_window" | "wait_window_gone" | "raise_window" | "minimize_window" | "show_window" => &[&["timeout_ms"], WINDOW],
+        "focus_window" | "maximize_window" | "close_window" => &[WINDOW],
+        "move_window" | "resize_window" => &[&["x", "y", "width", "height"], WINDOW],
+        "launch" => &[&["command", "args", "cwd", "name", "software_render", "env"]],
+        "run_app" => &[&["command", "args", "cwd", "env", "name", "timeout_ms", "tail_bytes", "kill_on_timeout"]],
+        "active_window" => &[],
+        "set_clipboard" => &[&["text"]],
+        "paste" | "paste_text" => &[&["text", "method"], WINDOW],
+        "browser_open" => &[&["url", "browser", "browser_path", "user_data_dir", "name", "wait_window", "window_timeout_ms", "timeout_ms"]],
+        "browser_targets" => &[&["app_id", "user_data_dir", "timeout_ms"]],
+        "browser_snapshot" => &[&["max_text_chars"], PAGE],
+        "browser_navigate" => &[&["url", "wait_ms"], SNAPSHOT, PAGE],
+        "browser_click" => &[&["selector", "text", "viewport_x", "viewport_y", "wait_ms"], SNAPSHOT, PAGE],
+        "browser_type" => &[&["selector", "viewport_x", "viewport_y", "text", "clear", "submit"], SNAPSHOT, PAGE],
+        "browser_search_results" => &[&["max_results", "min_vram_gb"], PAGE],
+        "browser_screenshot" => &[&["full_page", "max_width", "output_path"], PAGE],
+        "ui_invoke" | "ui_read" | "ui_focus" => &[CONTROL, WINDOW],
+        "ui_set_value" => &[&["value"], CONTROL, WINDOW],
+        "ui_find" => &[CONTROL, &["max_nodes"], WINDOW],
+        "ui_wait" => &[CONTROL, &["timeout_ms"], WINDOW],
+        "look" => &[&["x", "y", "width", "height", "max_width", "output_path"], WINDOW],
+        "screenshot" => &[&["max_width"], WINDOW],
+        _ => return None,
+    };
+    Some(groups.concat())
+}
+
+/// Refuse a field that the action does not read. Passed over without a word, it changes what the
+/// step does: {"action": "close_window", "title": "Options"} would close the window on top.
+pub fn check_fields(step: &Value) -> Result<()> {
+    let action = s(step, "action").unwrap_or("").to_ascii_lowercase();
+    let (Some(given), Some(own)) = (step.as_object(), fields_of(&action)) else { return Ok(()) };
+    let known = |k: &str| matches!(k, "action" | "optional" | "unless_window") || own.contains(&k);
+    if let Some((k, _)) = given.iter().find(|(k, v)| !v.is_null() && !known(k)) {
+        bail!("{action} has no field {k:?}; it takes {}", if own.is_empty() { "none".to_string() } else { own.join(", ") });
+    }
+    Ok(())
+}
+
 /// The window a step names, in "window" or in fields of its own. Numbers may come as text. A value
 /// that cannot be read is an error: left out, the step would act on whatever window is on top.
 pub fn window_match(step: &Value) -> Result<WindowMatch> {
@@ -1109,6 +1168,67 @@ mod tests {
         assert_eq!(both.app.as_deref(), Some("nested"));
         for none in [json!({"action": "close_window"}), json!({"action": "close_window", "window": null, "title_contains": null}), json!({"action": "close_window", "window": {"pid": null}})] {
             assert!(window_match(&none).unwrap().is_empty(), "{none}");
+        }
+    }
+
+    #[test]
+    fn a_field_that_no_one_reads_is_refused_by_name() {
+        for (step, field) in [
+            (json!({"action": "close_window", "title": "Options"}), "title"),
+            (json!({"action": "Click", "x": 1, "y": 2, "modifiers": "ctrl"}), "modifiers"),
+            (json!({"action": "run_app", "command": "a.exe", "dry_run": true}), "dry_run"),
+            (json!({"action": "wait", "seconds": 5}), "seconds"),
+            (json!({"action": "active_window", "app": "form"}), "app"),
+        ] {
+            let e = check_fields(&step).unwrap_err().to_string();
+            assert!(e.contains(&format!("no field {field:?}; it takes ")), "{e}");
+        }
+        for step in [
+            json!({"action": "close_window", "title": null, "window": "Options", "optional": true, "unless_window": "Saving"}),
+            json!({"action": "drag", "x1": 1, "y1": 2, "x2": 3, "y2": 4, "app_id": "form"}),
+            json!({"action": "keys", "keys": "ctrl+v", "method": "chars", "class_contains": "Notepad"}),
+            json!({"action": "browser_click", "text": "Buy", "class_contains": "Chrome_WidgetWin_1"}),
+        ] {
+            assert!(check_fields(&step).is_ok(), "{step}");
+        }
+    }
+
+    #[test]
+    fn every_step_in_the_guides_passes() {
+        let mut n = 0;
+        for text in [include_str!("../README.md"), include_str!("../skills/agent-workspace-windows/SKILL.md"), include_str!("server.rs")] {
+            for (at, _) in text.match_indices("{\"action\":") {
+                let Some(Ok(step)) = serde_json::Deserializer::from_str(&text[at..]).into_iter::<Value>().next() else { continue };
+                let action = s(&step, "action").unwrap();
+                if action.starts_with('<') {
+                    continue; // a placeholder
+                }
+                assert!(fields_of(action).is_some(), "{step}");
+                check_fields(&step).unwrap();
+                n += 1;
+            }
+        }
+        assert!(n > 15, "only {n} steps found");
+    }
+
+    /// A step that a tool runs is logged, and recipe_save takes it from there.
+    #[test]
+    fn every_tool_makes_a_step_that_a_recipe_takes() {
+        use crate::server::*;
+        use schemars::schema_for;
+        for (action, tool, not_in_the_step) in [
+            ("browser_open", schema_for!(OpenBrowserParams), &["id"][..]),
+            ("browser_navigate", schema_for!(BrowserNavigateParams), &["id"]),
+            ("browser_click", schema_for!(BrowserClickParams), &["id"]),
+            ("browser_type", schema_for!(BrowserTypeParams), &["id"]),
+            ("run_app", schema_for!(RunAppParams), &["id", "dry_run"]),
+            ("run_in_terminal", schema_for!(RunInTerminalParams), &["id", "dry_run", "wait_window", "window_timeout_ms", "timeout_ms"]),
+            ("terminal_input", schema_for!(TerminalInputParams), &["id"]),
+        ] {
+            let tool = serde_json::to_value(tool).unwrap();
+            let fields: Vec<&String> = tool["properties"].as_object().unwrap().keys().filter(|k| !not_in_the_step.contains(&k.as_str())).collect();
+            let own = fields_of(action).unwrap();
+            assert!(!fields.is_empty() && fields.iter().all(|k| own.contains(&k.as_str())), "{action}: {fields:?} are not all in {own:?}");
         }
     }
 

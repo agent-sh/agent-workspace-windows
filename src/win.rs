@@ -1250,8 +1250,12 @@ pub fn wait_exit(p: &Proc, ms: u64) -> Option<u32> {
 
 /// Console output as text: UTF-8 when it is, else the OEM code page console programs write.
 pub fn decode_console(bytes: &[u8]) -> String {
-    if let Ok(s) = std::str::from_utf8(bytes) {
-        return s.to_string();
+    match std::str::from_utf8(bytes) {
+        Ok(s) => return s.to_string(),
+        // Only cut off inside its last letter, as when the program is still writing. Without
+        // another letter outside ASCII before it, it may as well be one of the code page.
+        Err(e) if e.error_len().is_none() && !bytes[..e.valid_up_to()].is_ascii() => return String::from_utf8_lossy(bytes).to_string(),
+        Err(_) => {}
     }
     use windows_sys::Win32::Globalization::{MultiByteToWideChar, CP_OEMCP};
     unsafe {
@@ -1525,6 +1529,18 @@ mod tests {
         assert_eq!(chars_of("a\r\nb"), expected, "Enter is sent twice for \\r\\n");
         assert_eq!(chars_of("a\rb"), expected);
         assert_eq!(chars_of("\r\n\r\n"), [13, 13], "an empty line stays");
+    }
+
+    #[test]
+    fn a_log_cut_inside_a_letter_stays_readable() {
+        let text = "\u{5e9}\u{5dc}\u{5d5}\u{5dd}";
+        assert_eq!(decode_console(text.as_bytes()), text);
+        let cut = &text.as_bytes()[..text.len() - 1];
+        assert!(decode_console(cut).starts_with("\u{5e9}\u{5dc}\u{5d5}"), "a program that is still writing: {:?}", decode_console(cut));
+        // Text of the console code page is no cut UTF-8, and is not taken for it.
+        for oem in [&b"\x80\x81\x82"[..], b"total \xc4", b"\x99\x8c\x85\x8d \xc4"] {
+            assert!(!decode_console(oem).contains('\u{fffd}'), "{:?}", decode_console(oem));
+        }
     }
 
     #[test]

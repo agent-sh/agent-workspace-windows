@@ -219,15 +219,21 @@ fn drafts(dir: &std::path::Path) -> PathBuf {
 }
 
 pub fn list(dir: &std::path::Path) -> Vec<Value> {
-    let mut out = list_one(dir);
+    book(dir).0
+}
+
+/// The recipes, and the files that should be recipes and cannot be used, with the reason.
+pub fn book(dir: &std::path::Path) -> (Vec<Value>, Vec<Value>) {
+    let (mut out, mut unreadable) = list_one(dir);
     let known: Vec<Value> = out.iter().map(|r| r["name"].clone()).collect();
-    let mut d = list_one(&drafts(dir));
+    let (mut d, bad) = list_one(&drafts(dir));
     d.retain(|r| !known.contains(&r["name"]));
     for r in d.iter_mut() {
         r["draft"] = json!(true);
     }
     out.extend(d);
-    out
+    unreadable.extend(bad);
+    (out, unreadable)
 }
 
 pub enum Kept {
@@ -299,19 +305,25 @@ fn keep_newest(dir: &std::path::Path, n: usize) {
     }
 }
 
-fn list_one(dir: &std::path::Path) -> Vec<Value> {
-    let mut out = vec![];
-    if let Ok(rd) = fs::read_dir(dir) {
-        for e in rd.flatten() {
-            let p = e.path();
-            if p.extension().map(|x| x == "json").unwrap_or(false) {
-                if let Ok(r) = fs::read_to_string(&p).map_err(anyhow::Error::from).and_then(|s| parse(&s, &p.file_stem().unwrap_or_default().to_string_lossy())) {
-                    out.push(json!({"name": r.name, "use_when": r.use_when, "params": r.params, "steps": r.steps.len(), "runs": r.runs, "fails": r.fails, "broken": r.fails_in_a_row >= 2, "last_ok": r.last_ok}));
+fn list_one(dir: &std::path::Path) -> (Vec<Value>, Vec<Value>) {
+    let (mut out, mut unreadable) = (vec![], vec![]);
+    let mut bad = |p: &std::path::Path, e: String| unreadable.push(json!({"file": p, "error": e}));
+    match fs::read_dir(dir) {
+        Ok(rd) => {
+            for p in rd.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "json")) {
+                let stem = p.file_stem().unwrap_or_default().to_string_lossy().to_string();
+                match fs::read_to_string(&p).map_err(anyhow::Error::from).and_then(|s| parse(&s, &stem)) {
+                    Err(e) => bad(&p, e.to_string()),
+                    // As in "export - Copy.json": no name leads to this file.
+                    Ok(_) if slug(&stem).ok() != Some(stem.to_lowercase()) => bad(&p, "a recipe is found by its file name, 1-80 letters, digits, '-' or '_'; rename the file".into()),
+                    Ok(r) => out.push(json!({"name": r.name, "use_when": r.use_when, "params": r.params, "steps": r.steps.len(), "runs": r.runs, "fails": r.fails, "broken": r.fails_in_a_row >= 2, "last_ok": r.last_ok})),
                 }
             }
         }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => bad(dir, e.to_string()),
     }
-    out
+    (out, unreadable)
 }
 
 pub fn get(dir: &std::path::Path, name: &str) -> Result<Recipe> {
@@ -657,6 +669,26 @@ mod tests {
         // Asked for, it is written over: that is how the agent repairs it.
         assert!(save(None, &dir.0, recipe("export", json!({"action": "wait"})), None, true).unwrap().2);
         assert_eq!(get(&dir.0, "export").unwrap().steps[0]["action"], "wait");
+    }
+
+    #[test]
+    fn files_that_cannot_be_used_are_listed_with_the_reason() {
+        let dir = Folder::new("unlisted");
+        assert_eq!(book(&dir.0.join("no such folder")), (vec![], vec![]));
+        put(&dir.0, &recipe("good", json!({"action": "wait"}))).unwrap();
+        let text = fs::read_to_string(dir.0.join("good.json")).unwrap();
+        fs::create_dir_all(drafts(&dir.0)).unwrap();
+        for (file, body) in [("slip.json", text.replace('}', "},")), ("nosteps.json", r#"{"name":"nosteps"}"#.into()), ("good - Copy.json", text.clone()), ("drafts/half.json", "{".into()), ("notes.txt", "x".into())] {
+            fs::write(dir.0.join(file), body).unwrap();
+        }
+        let (good, bad) = book(&dir.0);
+        assert_eq!(good.iter().map(|r| r["name"].as_str().unwrap()).collect::<Vec<_>>(), ["good"]);
+        let why = |file: &str| bad.iter().find(|b| b["file"].as_str().unwrap().ends_with(file)).unwrap_or_else(|| panic!("{file} is not in {bad:?}"))["error"].as_str().unwrap().to_string();
+        assert!(why("slip.json").contains("line"));
+        assert!(why("nosteps.json").contains("missing field `steps`"));
+        assert!(why("good - Copy.json").contains("rename the file"));
+        assert!(why("half.json").contains("EOF"));
+        assert_eq!(bad.len(), 4);
     }
 
     #[test]

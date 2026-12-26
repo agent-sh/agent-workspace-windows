@@ -1404,10 +1404,15 @@ impl Server {
         }
     }
 
-    #[tool(name = "recipe_list", description = "The recipe book: saved jobs that worked before, with when to use each, their parameters and how often they ran or failed. Read it at the start of every task; a matching recipe turns the job into one call.", annotations(read_only_hint = true, open_world_hint = false))]
+    #[tool(name = "recipe_list", description = "The recipe book: saved jobs that worked before, with when to use each, their parameters and how often they ran or failed. Read it at the start of every task; a matching recipe turns the job into one call. unreadable names files in the book that cannot be used, with the reason: tell the user, or repair them.", annotations(read_only_hint = true, open_world_hint = false))]
     fn recipe_list(&self, Parameters(p): Parameters<RecipeDir>) -> CallToolResult {
         let dir = recipes::book_dir(p.dir.as_deref());
-        text(json!({"dir": dir, "recipes": recipes::list(&dir)}))
+        let (list, unreadable) = recipes::book(&dir);
+        let mut out = json!({"dir": dir, "recipes": list});
+        if !unreadable.is_empty() {
+            out["unreadable"] = json!(unreadable);
+        }
+        text(out)
     }
 
     #[tool(name = "recipe_get", description = "One recipe in full: steps, parameters, before and check.", annotations(read_only_hint = true, open_world_hint = false))]

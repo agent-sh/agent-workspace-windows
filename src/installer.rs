@@ -120,6 +120,18 @@ fn write_config(cfg_path: &Path, exe: &Path, perm: &Path, recipes: &Path) -> Res
     save_config(cfg_path, &cfg)
 }
 
+/// Take the server's entry out of Claude's settings and leave the rest as it is. Returns false
+/// when there is none.
+fn remove_from_config(cfg_path: &Path) -> Result<bool> {
+    let Some(mut cfg) = read_config(cfg_path)? else { return Ok(false) };
+    // Not remove(): it moves the last server into the gap.
+    if cfg.get_mut("mcpServers").and_then(|s| s.as_object_mut()).and_then(|s| s.shift_remove(ENTRY)).is_none() {
+        return Ok(false);
+    }
+    save_config(cfg_path, &cfg)?;
+    Ok(true)
+}
+
 /// Point the server's entry at this program. What the user set in it stays: a folder, a
 /// permissions file and any other argument, variable or field.
 fn set_up_entry(entry: &mut Value, exe: &Path, perm: &Path, recipes: &Path) {
@@ -248,6 +260,19 @@ pub fn run() -> Result<()> {
     }
 }
 
+/// Claude Desktop's settings file.
+fn claude_config() -> Result<PathBuf> {
+    Ok(env_path("APPDATA")?.join("Claude").join("claude_desktop_config.json"))
+}
+
+/// Undo what setup did to Claude: its settings no longer name this server. Returns the settings
+/// file, and whether it had the server in it.
+pub fn uninstall() -> Result<(PathBuf, bool)> {
+    let cfg = claude_config()?;
+    let removed = remove_from_config(&cfg)?;
+    Ok((cfg, removed))
+}
+
 pub struct Installed {
     /// Claude Desktop was closed and opened again.
     pub restarted: bool,
@@ -279,7 +304,7 @@ pub fn install() -> Result<Installed> {
     }
     std::fs::create_dir_all(&recipes)?;
     let guides = crate::guides::install_bundled()?;
-    let cfg = env_path("APPDATA")?.join("Claude").join("claude_desktop_config.json");
+    let cfg = claude_config()?;
     write_config(&cfg, &target, &perm, &recipes)?;
     let log = format!("installed {} at {}; config {}; skill files {} in {}\n", env!("CARGO_PKG_VERSION"), target.display(), cfg.display(), guides, crate::guides::skills_dir().display());
     let _ = std::fs::write(dir.join("install.log"), log);
@@ -403,5 +428,31 @@ mod tests {
         assert!(!is_desktop(r"C:\Users\dana\AppData\Local\Packages\Claude_pzs8sxrjxfjjc\LocalCache\Roaming\Claude\claude-code\2.1.0\claude.exe"));
         // What the Windows package brings besides its main program.
         assert!(!is_desktop(r"C:\Program Files\WindowsApps\Claude_1.2.3.0_x64__pzs8sxrjxfjjc\app\resources\claude-code\claude.exe"));
+    }
+
+    #[test]
+    fn uninstall_takes_out_its_own_entry_only() {
+        let f = Folder::new("uninstall");
+        let cfg = f.0.join("claude_desktop_config.json");
+        let files = || std::fs::read_dir(&f.0).unwrap().count();
+        assert!(!remove_from_config(&cfg).unwrap(), "no config, nothing to remove");
+        assert_eq!(files(), 0);
+
+        let old = r#"{"theme":"dark","mcpServers":{"a":{"command":"a.exe"},"agent-workspace":{"command":"aw.exe"},"b":{"command":"b.exe"},"c":{"command":"c.exe"}},"last":1}"#;
+        std::fs::write(&cfg, old).unwrap();
+        assert!(remove_from_config(&cfg).unwrap());
+        let now: Value = serde_json::from_slice(&std::fs::read(&cfg).unwrap()).unwrap();
+        // As text, so that the order counts too.
+        assert_eq!(now.to_string(), r#"{"theme":"dark","mcpServers":{"a":{"command":"a.exe"},"b":{"command":"b.exe"},"c":{"command":"c.exe"}},"last":1}"#);
+        let backup = std::fs::read_dir(&f.0).unwrap().flatten().map(|e| e.path()).find(|p| *p != cfg).unwrap();
+        assert_eq!(std::fs::read_to_string(backup).unwrap(), old);
+
+        // Nothing more to remove: no write and no further copy.
+        assert!(!remove_from_config(&cfg).unwrap());
+        assert_eq!(files(), 2);
+        let unreadable = [0xff, 0xfe, b'{', 0, b'}', 0];
+        std::fs::write(&cfg, unreadable).unwrap();
+        assert!(remove_from_config(&cfg).is_err());
+        assert_eq!((std::fs::read(&cfg).unwrap(), files()), (unreadable.to_vec(), 2));
     }
 }

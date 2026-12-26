@@ -206,7 +206,7 @@ async fn main() -> Result<()> {
     // and clicks land beside their target.
     unsafe { windows_sys::Win32::UI::HiDpi::SetProcessDpiAwarenessContext(windows_sys::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
     let args: Vec<String> = std::env::args().collect();
-    if matches!(args.get(1).map(String::as_str), Some("doctor") | Some("version") | Some("--version") | Some("install")) {
+    if matches!(args.get(1).map(String::as_str), Some("doctor") | Some("version") | Some("--version") | Some("install") | Some("uninstall")) {
         unsafe { windows_sys::Win32::System::Console::AttachConsole(u32::MAX) };
     }
     match args.get(1).map(String::as_str) {
@@ -218,6 +218,15 @@ async fn main() -> Result<()> {
             println!("installed; Claude restarted: {}", i.restarted);
             if let Some(list) = i.apps_kept {
                 println!("kept the list of allowed apps in {}", list.display());
+            }
+            Ok(())
+        }
+        Some("uninstall") => {
+            let (cfg, removed) = installer::uninstall()?;
+            if removed {
+                println!("removed agent-workspace from {}; the file as it was is next to it. Quit Claude and open it again.", cfg.display());
+            } else {
+                println!("agent-workspace is not in {}; nothing was changed", cfg.display());
             }
             Ok(())
         }
@@ -233,7 +242,7 @@ async fn main() -> Result<()> {
             println!("agent-workspace-windows {}", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
-        Some(other) => bail!("unknown command {other:?}; use: mcp [--permissions FILE] | doctor | viewer [ID] | version"),
+        Some(other) => bail!("unknown command {other:?}; use: mcp [--permissions FILE] | install | uninstall | doctor | viewer [ID] | version"),
     }
 }
 

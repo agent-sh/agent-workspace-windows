@@ -10,6 +10,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::Write;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -747,6 +748,17 @@ pub fn screenshot_with(id: &str, only: Option<&WindowMatch>, max_width: Option<u
     save_shot(id, canvas, origin, 1.0, notes, max_width, output_path)
 }
 
+/// The file for one more picture. The cleanup keeps the last ones by name, so names sort by time,
+/// and no two pictures share one, however fast they are taken.
+pub fn next_shot(id: &str, kind: &str) -> Result<PathBuf> {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
+    let last = LAST.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |last| Some(now.max(last + 1))).unwrap_or(0);
+    let sd = dir(id).join("screenshots");
+    fs::create_dir_all(&sd)?;
+    Ok(sd.join(format!("{}{kind}-{}.png", now.max(last + 1), std::process::id())))
+}
+
 /// Shrink a picture to max_width, write it as PNG and keep it with the workspace's screenshots.
 /// scale is image pixels per workspace pixel before shrinking.
 pub fn save_shot(id: &str, canvas: image::RgbaImage, (ox, oy): (i32, i32), scale: f64, notes: Vec<String>, max_width: Option<u32>, output_path: Option<String>) -> Result<Shot> {
@@ -765,10 +777,9 @@ pub fn save_shot(id: &str, canvas: image::RgbaImage, (ox, oy): (i32, i32), scale
     let path = match output_path {
         Some(p) => PathBuf::from(p),
         None => {
-            let sd = dir(id).join("screenshots");
-            fs::create_dir_all(&sd)?;
+            let next = next_shot(id, "")?;
             // keep the last 50
-            if let Ok(rd) = fs::read_dir(&sd) {
+            if let Ok(rd) = fs::read_dir(dir(id).join("screenshots")) {
                 let mut v: Vec<_> = rd.flatten().map(|e| e.path()).collect();
                 v.sort();
                 if v.len() > 50 {
@@ -777,7 +788,7 @@ pub fn save_shot(id: &str, canvas: image::RgbaImage, (ox, oy): (i32, i32), scale
                     }
                 }
             }
-            sd.join(format!("{}-{}.png", now(), std::process::id()))
+            next
         }
     };
     fs::write(&path, &png)?;
@@ -1264,6 +1275,20 @@ mod tests {
         assert_eq!(line(r#""C:\Program Files\Revit.exe""#, &[r"C:\My Files\", "x"]).unwrap(), r#""C:\Program Files\Revit.exe" "C:\My Files\\" x"#);
         assert!(line(r#""C:\Windows\cmd.exe" "C:\revit.exe""#, &[]).is_err());
         assert!(line("C:/Users/x/AppData/Local/Microsoft/WindowsApps/revit.exe", &[]).is_err());
+    }
+
+    #[test]
+    fn every_screenshot_keeps_its_own_file() {
+        use crate::testkit::Workspace;
+        let ws = Workspace::on_paper("shots", false, vec![]);
+        // A name in the form used before, of the same second, counts as older.
+        let mut names = vec![dir(&ws.id).join("screenshots").join(format!("{}-{}.png", now(), std::process::id()))];
+        let take = |shade: u8| save_shot(&ws.id, image::RgbaImage::from_pixel(4, 4, image::Rgba([shade, 0, 0, 255])), (0, 0), 1.0, vec![], None, None).unwrap();
+        let shots: Vec<Shot> = (0..4).map(|n| take(n * 60)).collect();
+        let lost = shots.iter().filter(|s| fs::read(&s.path).unwrap() != s.png).count();
+        assert_eq!(lost, 0, "pictures of 4 overwritten by a later one: {:?}", shots.iter().map(|s| s.path.file_name().unwrap()).collect::<Vec<_>>());
+        names.extend(shots.into_iter().map(|s| s.path));
+        assert!(names.is_sorted(), "the cleanup would remove a newer picture first: {names:?}");
     }
 
     #[test]

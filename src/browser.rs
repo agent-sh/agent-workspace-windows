@@ -893,9 +893,10 @@ pub fn screenshot(id: &str, step: &Value, last: &mut Option<String>) -> Result<(
             img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)?;
         }
     }
-    let sd = ws::dir(id).join("screenshots");
-    std::fs::create_dir_all(&sd)?;
-    let path = opt(step, "output_path").map(PathBuf::from).unwrap_or_else(|| sd.join(format!("{}-browser-{}.png", ws::now(), std::process::id())));
+    let path = match opt(step, "output_path") {
+        Some(p) => PathBuf::from(p),
+        None => ws::next_shot(id, "-browser")?,
+    };
     std::fs::write(&path, &png)?;
     let title = w.eval("document.title").unwrap_or(Value::Null);
     let url = w.eval("location.href").unwrap_or(Value::Null);
@@ -966,7 +967,7 @@ pub fn selection(id: &str, cut: bool, max_bytes: usize) -> Result<(String, bool)
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testkit::{Folder, FormPage, Workspace};
+    use crate::testkit::{value, Browser, Folder, FormPage, Workspace};
     use std::sync::atomic::Ordering;
 
     #[test]
@@ -982,5 +983,25 @@ mod tests {
             assert_eq!(page.sent.load(Ordering::SeqCst), 1, "times the form was sent, when Enter in the field sends it: {enter_sends}");
             assert!(r["ms"].as_u64().unwrap() < 8000, "waited for a new page that never comes: {r}");
         }
+    }
+
+    #[test]
+    fn every_page_picture_keeps_its_own_file() {
+        use base64::Engine;
+        let n = std::sync::atomic::AtomicU32::new(0);
+        let browser = Browser::start(move |method, _| match method {
+            "Page.captureScreenshot" => {
+                let shade = n.fetch_add(60, Ordering::SeqCst) as u8;
+                let mut png = std::io::Cursor::new(vec![]);
+                image::RgbaImage::from_pixel(4, 4, image::Rgba([shade, 0, 0, 255])).write_to(&mut png, image::ImageFormat::Png).unwrap();
+                json!({"data": base64::engine::general_purpose::STANDARD.encode(png.into_inner())})
+            }
+            _ => value(json!("test")),
+        });
+        let dir = Folder::new("pageshots");
+        let ws = Workspace::on_paper("pageshots", false, vec![browser.app("app-1", 4, &dir.0)]);
+        let shots: Vec<Shot> = (0..4).map(|_| screenshot(&ws.id, &json!({}), &mut None).unwrap().1).collect();
+        let lost = shots.iter().filter(|s| std::fs::read(&s.path).unwrap() != s.png).count();
+        assert_eq!(lost, 0, "pictures of 4 overwritten by a later one: {:?}", shots.iter().map(|s| s.path.file_name().unwrap()).collect::<Vec<_>>());
     }
 }

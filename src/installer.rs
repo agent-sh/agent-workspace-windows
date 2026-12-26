@@ -3,7 +3,7 @@
 //! Claude Desktop starts the installed copy with "mcp", so the two never mix.
 
 use crate::win;
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use serde_json::{json, Map, Value};
 use std::path::{Path, PathBuf};
 use windows_sys::Win32::Foundation::*;
@@ -77,18 +77,38 @@ fn processes(name: &str) -> Vec<Proc> {
     out
 }
 
+/// Claude's settings as they are on disk. Only a missing file is empty: one that cannot be read
+/// holds settings of the user's, and setup stops instead of writing over them.
+fn read_config(cfg_path: &Path) -> Result<Option<Value>> {
+    let bytes = match std::fs::read(cfg_path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).with_context(|| format!("could not read {}", cfg_path.display())),
+    };
+    let s = String::from_utf8(bytes).map_err(|_| anyhow!("{} is not UTF-8 text and was left as it is. Open it in Notepad, save it with the encoding UTF-8 and run this again", cfg_path.display()))?;
+    let cfg: Value = serde_json::from_str(s.trim_start_matches('\u{feff}')).with_context(|| format!("{} is not valid JSON", cfg_path.display()))?;
+    if !cfg.is_object() {
+        bail!("Claude settings are not a JSON object");
+    }
+    Ok(Some(cfg))
+}
+
+/// Replace Claude's settings in one step, with a copy of the file as it was next to it.
+fn save_config(cfg_path: &Path, cfg: &Value) -> Result<()> {
+    if cfg_path.exists() {
+        let stamp = crate::ws::now();
+        std::fs::copy(cfg_path, cfg_path.with_extension(format!("json.bak-{stamp}")))?;
+    }
+    let tmp = cfg_path.with_extension("json.tmp");
+    std::fs::write(&tmp, serde_json::to_vec_pretty(cfg)?)?;
+    std::fs::rename(tmp, cfg_path)?;
+    Ok(())
+}
+
 fn write_config(cfg_path: &Path, exe: &Path, perm: &Path, recipes: &Path) -> Result<()> {
     std::fs::create_dir_all(cfg_path.parent().unwrap())?;
-    let mut cfg: Value = match std::fs::read_to_string(cfg_path) {
-        Ok(s) => {
-            let stamp = crate::ws::now();
-            std::fs::copy(cfg_path, cfg_path.with_extension(format!("json.bak-{stamp}")))?;
-            serde_json::from_str(s.trim_start_matches('\u{feff}')).with_context(|| format!("{} is not valid JSON", cfg_path.display()))?
-        }
-        Err(_) => json!({}),
-    };
-    let obj = cfg.as_object_mut().ok_or_else(|| anyhow!("Claude settings are not a JSON object"))?;
-    let servers = obj.entry("mcpServers").or_insert_with(|| Value::Object(Map::new()));
+    let mut cfg = read_config(cfg_path)?.unwrap_or_else(|| json!({}));
+    let servers = cfg.as_object_mut().unwrap().entry("mcpServers").or_insert_with(|| Value::Object(Map::new()));
     let servers = servers.as_object_mut().ok_or_else(|| anyhow!("mcpServers is not an object"))?;
     servers.insert(
         "agent-workspace".into(),
@@ -98,10 +118,7 @@ fn write_config(cfg_path: &Path, exe: &Path, perm: &Path, recipes: &Path) -> Res
             "env": {"AGENT_WORKSPACE_RECIPES": recipes}
         }),
     );
-    let tmp = cfg_path.with_extension("json.tmp");
-    std::fs::write(&tmp, serde_json::to_vec_pretty(&cfg)?)?;
-    std::fs::rename(tmp, cfg_path)?;
-    Ok(())
+    save_config(cfg_path, &cfg)
 }
 
 /// Quit Claude Desktop and start it again so it loads the new server. Returns false if it could
@@ -182,4 +199,36 @@ pub fn install() -> Result<bool> {
     let log = format!("installed {} at {}; config {}; skill files {} in {}\n", env!("CARGO_PKG_VERSION"), target.display(), cfg.display(), guides, crate::guides::skills_dir().display());
     let _ = std::fs::write(dir.join("install.log"), log);
     Ok(restart_claude())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testkit::Folder;
+
+    fn install_over(old: &[u8]) -> (Result<()>, Vec<u8>) {
+        static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let f = Folder::new(&format!("config{}", N.fetch_add(1, std::sync::atomic::Ordering::SeqCst)));
+        let cfg = f.0.join("claude_desktop_config.json");
+        std::fs::write(&cfg, old).unwrap();
+        let r = write_config(&cfg, Path::new(r"C:\new\aw.exe"), Path::new(r"C:\new\permissions.json"), Path::new(r"C:\new\recipes"));
+        (r, std::fs::read(&cfg).unwrap())
+    }
+
+    #[test]
+    fn a_config_that_cannot_be_read_as_utf8_is_not_replaced() {
+        let old = r#"{"mcpServers":{"notes":{"command":"C:\\Users\\דנה\\notes.exe"}}}"#;
+        // As a control, the same settings in UTF-8 keep the other server.
+        let (r, now) = install_over(old.as_bytes());
+        assert!(r.is_ok() && String::from_utf8(now).unwrap().contains("notes.exe"));
+
+        let utf16: Vec<u8> = [0xff, 0xfe].into_iter().chain(old.encode_utf16().flat_map(u16::to_le_bytes)).collect();
+        let ansi: Vec<u8> = old.chars().map(|c| if c.is_ascii() { c as u8 } else { (c as u32 - 0x5d0 + 0xe0) as u8 }).collect();
+        for (kind, bytes) in [("UTF-16", utf16), ("ANSI", ansi)] {
+            let (r, now) = install_over(&bytes);
+            let kept = now == bytes || String::from_utf8_lossy(&now).contains("notes.exe");
+            assert!(kept, "{kind}: the user's other server is gone, and setup said {r:?}. The file is now {}", String::from_utf8_lossy(&now));
+            assert!(r.is_err(), "{kind}: setup did nothing and said that it worked");
+        }
+    }
 }

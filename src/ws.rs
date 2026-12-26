@@ -387,11 +387,7 @@ pub fn launch(id: &str, command: &str, args: &[String], cwd: Option<&str>, name:
 
 pub fn kill_app(id: &str, target: &str, dry_run: bool) -> Result<Value> {
     let m = load(id)?;
-    let app = m
-        .apps
-        .iter()
-        .find(|a| a.app_id == target || a.name.as_deref() == Some(target) || a.pid.to_string() == target)
-        .ok_or_else(|| no_app(&m, target))?;
+    let app = live_app(&m, target)?;
     if dry_run {
         return Ok(json!({"dry_run": true, "would_kill": app}));
     }
@@ -494,7 +490,7 @@ pub fn find_windows_ext(m: &Manifest, d: &Desktop, wm: &WindowMatch, include_hid
 /// neither fit every window nor pass for an app whose window has closed.
 pub fn fitting(m: &Manifest, wm: &WindowMatch, windows: Vec<WinInfo>) -> Result<Vec<WinInfo>> {
     let app_pid = match &wm.app {
-        Some(a) => Some(m.apps.iter().find(|x| &x.app_id == a || x.name.as_ref() == Some(a)).ok_or_else(|| no_app(m, a))?.pid),
+        Some(a) => Some(live_app(m, a)?.pid),
         None => None,
     };
     Ok(windows
@@ -841,13 +837,19 @@ pub fn next_app_id(id: &str) -> Result<String> {
     Ok(format!("app-{}", load(id)?.next_app))
 }
 
+/// The app started last under this app_id, name or pid.
 pub fn find_app(m: &Manifest, target: &str) -> Result<App> {
-    m.apps
-        .iter()
-        .rev()
-        .find(|a| a.app_id == target || a.name.as_deref() == Some(target) || a.pid.to_string() == target)
-        .cloned()
-        .ok_or_else(|| no_app(m, target))
+    called(m, target).next().cloned().ok_or_else(|| no_app(m, target))
+}
+
+/// The one of them that has windows and can be ended: the last that still runs. A program that
+/// hands a second start over to its first one leaves the older app running.
+fn live_app(m: &Manifest, target: &str) -> Result<App> {
+    called(m, target).find(|a| win::process_alive(a.pid)).cloned().map_or_else(|| find_app(m, target), Ok)
+}
+
+fn called<'a>(m: &'a Manifest, target: &'a str) -> impl Iterator<Item = &'a App> {
+    m.apps.iter().rev().filter(move |a| a.app_id == target || a.name.as_deref() == Some(target) || a.pid.to_string() == target)
 }
 
 fn no_app(m: &Manifest, target: &str) -> anyhow::Error {
@@ -948,6 +950,24 @@ mod tests {
         for name in ["excell", "Excel", "app-2"] {
             let e = windows_of(&ws, name).map_err(|e| e.to_string());
             assert!(e.as_ref().is_err_and(|e| e.contains(name) && e.contains("\"excel\" (app-1)")), "{name} fits {e:?}");
+        }
+    }
+
+    #[test]
+    fn a_name_used_again_means_the_app_started_last_that_runs() {
+        const ENDED: u32 = 4_000_000_000;
+        let me = std::process::id();
+        for (first, second, meant, why) in [
+            (ENDED, me, me, "started again after the first one ended"),
+            (me, ENDED, me, "the second start handed over to the first one and ended"),
+            (ENDED, ENDED + 4, ENDED + 4, "both ended"),
+        ] {
+            let ws = Workspace::on_paper("again", false, vec![app("app-1", "excel", first), app("app-2", "excel", second)]);
+            let wm = WindowMatch { app: Some("excel".into()), ..Default::default() };
+            let found = fitting(&load(&ws.id).unwrap(), &wm, vec![window(first), window(second)]).unwrap();
+            assert_eq!(found.iter().map(|w| w.pid).collect::<Vec<_>>(), [meant], "windows, when {why}");
+            let r = kill_app(&ws.id, "excel", true).unwrap();
+            assert_eq!(r["would_kill"]["pid"], meant, "the app to end, when {why}");
         }
     }
 

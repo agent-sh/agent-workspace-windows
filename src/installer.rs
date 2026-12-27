@@ -6,8 +6,6 @@ use crate::win;
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::{json, Map, Value};
 use std::path::{Path, PathBuf};
-use windows_sys::Win32::Foundation::*;
-use windows_sys::Win32::System::Diagnostics::ToolHelp::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 /// The name of this server in Claude's settings.
@@ -63,26 +61,7 @@ struct Proc {
 }
 
 fn processes(name: &str) -> Vec<Proc> {
-    let mut out = vec![];
-    unsafe {
-        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-        if snap == INVALID_HANDLE_VALUE {
-            return out;
-        }
-        let mut e: PROCESSENTRY32W = std::mem::zeroed();
-        e.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
-        let mut ok = Process32FirstW(snap, &mut e) != 0;
-        while ok {
-            let end = e.szExeFile.iter().position(|&c| c == 0).unwrap_or(e.szExeFile.len());
-            let n = String::from_utf16_lossy(&e.szExeFile[..end]);
-            if n.eq_ignore_ascii_case(name) {
-                out.push(Proc { pid: e.th32ProcessID, exe: win::process_image(e.th32ProcessID) });
-            }
-            ok = Process32NextW(snap, &mut e) != 0;
-        }
-        CloseHandle(snap);
-    }
-    out
+    win::processes().into_iter().filter(|p| p.name.eq_ignore_ascii_case(name)).map(|p| Proc { pid: p.pid, exe: win::process_image(p.pid) }).collect()
 }
 
 /// Claude's settings as they are on disk. Only a missing file is empty: one that cannot be read

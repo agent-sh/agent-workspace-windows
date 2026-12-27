@@ -147,6 +147,34 @@ pub fn job_pids(job: &Job) -> Vec<u32> {
     list.ids[..(list.in_list as usize).min(1024)].iter().map(|&p| p as u32).collect()
 }
 
+pub struct Listed {
+    pub pid: u32,
+    /// Who started it; that one may have ended since.
+    pub parent: u32,
+    pub name: String,
+}
+
+/// Every process of the machine.
+pub fn processes() -> Vec<Listed> {
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::*;
+    let mut out = vec![];
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snap == INVALID_HANDLE_VALUE {
+            return out;
+        }
+        let mut e: PROCESSENTRY32W = std::mem::zeroed();
+        e.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        let mut ok = Process32FirstW(snap, &mut e) != 0;
+        while ok {
+            out.push(Listed { pid: e.th32ProcessID, parent: e.th32ParentProcessID, name: from_wide(&e.szExeFile) });
+            ok = Process32NextW(snap, &mut e) != 0;
+        }
+        CloseHandle(snap);
+    }
+    out
+}
+
 pub fn terminate_job(job: &Job) -> bool {
     unsafe { TerminateJobObject(job.0, 1) != 0 }
 }

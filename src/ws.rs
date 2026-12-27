@@ -545,16 +545,22 @@ pub fn first_window(id: &str, app: &App, (before, running): (&[i64], &[u32]), wa
         }
         if let Some(t) = ended {
             if let Some(w) = windows.iter().find(|w| !before.contains(&w.window_id)) {
-                return Ok(json!({"window": w, "note": format!("{} ended after it had started another program, pid {}, which owns this window: name the window by window_id or title_contains, not by app", app.app_id, w.pid)}));
+                let whose = if running.contains(&w.pid) { "gave its job to a copy that already ran" } else { "ended after it had started another program" };
+                return Ok(json!({"window": w, "note": format!("{} {whose}, pid {}, which owns this window: name the window by window_id or title_contains, not by app", app.app_id, w.pid)}));
             }
-            // What it started may need its time to load.
-            let started: Vec<u32> = win::open_job(&m.job).map(|j| win::job_pids(&j)).unwrap_or_default().into_iter().filter(|p| *p != app.pid && !running.contains(p)).collect();
+            // What it started may need its time to load. A copy that already ran starts helpers of
+            // its own, a browser one for the new tab: those are not waited for.
+            let mut started: Vec<u32> = win::open_job(&m.job).map(|j| win::job_pids(&j)).unwrap_or_default().into_iter().filter(|p| *p != app.pid && !running.contains(p)).collect();
+            if !started.is_empty() {
+                let parents: HashMap<u32, u32> = win::processes().into_iter().map(|p| (p.pid, p.parent)).collect();
+                started.retain(|p| !std::iter::successors(parents.get(p), |up| parents.get(up)).take(16).any(|up| running.contains(up)));
+            }
             if !started.is_empty() && t0.elapsed() > Duration::from_millis(wait_ms) {
                 return Ok(json!({"window": null, "ended": true, "started_pids": started, "note": format!("{} ended and left another program running (started_pids), which has shown no window within {wait_ms} ms. If it is still loading, use workspace_wait_window with its pid", app.app_id)}));
             }
             if started.is_empty() && t.elapsed() > Duration::from_secs(3) {
                 let text = |p: &Option<PathBuf>| p.as_ref().map(|p| tail(p, 2000).0).unwrap_or_default();
-                return Ok(json!({"window": null, "ended": true, "stdout": text(&app.stdout_log), "stderr": text(&app.stderr_log), "note": "the program ended and showed no window. Check its arguments and cwd. A command that prints and ends belongs in workspace_run_app, a console program that stays in workspace_run_in_terminal"}));
+                return Ok(json!({"window": null, "ended": true, "stdout": text(&app.stdout_log), "stderr": text(&app.stderr_log), "note": format!("the program ended and showed no window of its own. It may have given its job to a copy that already runs, as browsers and Office do: look at the windows before you start it again ({}). Otherwise check its arguments and cwd. A command that prints and ends belongs in workspace_run_app, a console program that stays in workspace_run_in_terminal", there_are(&d))}));
             }
         }
         if ended.is_none() && t0.elapsed() > Duration::from_millis(wait_ms) {
@@ -1342,11 +1348,29 @@ mod tests {
         let ws = crate::testkit::Workspace::start("nowindow");
         let log = dir(&ws.id).join("app-1.stderr");
         fs::write(&log, "no such project").unwrap();
+        let open = crate::testkit::Window::open(&ws.desktop(), "Already open", true);
+        let before = [open.hwnd as i64];
+        // The copy that already runs starts a helper for what it was given, as a browser does.
+        use std::os::windows::{io::AsRawHandle, process::CommandExt};
+        let mut copy = std::process::Command::new("cmd.exe").arg("/q").creation_flags(0x0800_0000).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::null()).spawn().unwrap();
+        let job = win::open_job(&load(&ws.id).unwrap().job).unwrap();
+        assert_ne!(unsafe { windows_sys::Win32::System::JobObjects::AssignProcessToJobObject(job.0, copy.as_raw_handle()) }, 0);
+        let running = win::job_pids(&job);
+        copy.stdin.as_mut().unwrap().write_all(b"ping -n 40 127.0.0.1\r\n").unwrap();
+        let t0 = Instant::now();
+        while win::job_pids(&job).len() == running.len() {
+            assert!(t0.elapsed() < Duration::from_secs(10), "no helper came");
+            std::thread::sleep(Duration::from_millis(50));
+        }
         let app = App { stderr_log: Some(log), ..crate::testkit::app("app-1", "form", 4_000_000_000) };
         let (id, t0) = (ws.id.clone(), Instant::now());
-        let r = win::on_desktop(&ws.desktop(), move || first_window(&id, &app, (&[], &[]), 20_000)).unwrap().unwrap();
+        let r = win::on_desktop(&ws.desktop(), move || first_window(&id, &app, (&before, &running), 20_000)).unwrap().unwrap();
         assert!(t0.elapsed() < Duration::from_secs(10), "waited {:?} for a window of a program that had ended", t0.elapsed());
+        let note = r["note"].as_str().unwrap();
+        assert!(note.contains("a copy that already runs") && note.contains(r#""Already open""#), "{note}");
         assert_eq!((&r["ended"], &r["stderr"]), (&json!(true), &json!("no such project")), "{r}");
+        win::terminate_job(&job);
+        let _ = copy.wait();
     }
 
     #[test]

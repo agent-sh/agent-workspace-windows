@@ -1573,6 +1573,7 @@ mod tests {
         use windows_sys::Win32::UI::WindowsAndMessaging::{OBJID_CLIENT, OBJID_MENU};
         // Wine's menus know nothing of a message that picks an entry.
         if crate::testkit::on_wine() {
+            println!("skipped: Wine's menus do not take MN_SELECTITEM");
             return;
         }
         let ws = Workspace::start("menus");

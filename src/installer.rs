@@ -101,8 +101,18 @@ fn read_config(cfg_path: &Path) -> Result<Option<Value>> {
     Ok(Some(cfg))
 }
 
+/// The file itself when the settings are a link, as in a folder of dotfiles: a link that is replaced
+/// is one no more, and the file it led to keeps the old settings.
+fn linked_file(cfg_path: &Path) -> Result<PathBuf> {
+    if !cfg_path.is_symlink() {
+        return Ok(cfg_path.to_path_buf());
+    }
+    cfg_path.canonicalize().with_context(|| format!("{} is a link, and the file it leads to cannot be opened. Correct or delete the link and run this again", cfg_path.display()))
+}
+
 /// Replace Claude's settings in one step, with a copy of the file as it was next to it.
 fn save_config(cfg_path: &Path, cfg: &Value) -> Result<()> {
+    let cfg_path = &linked_file(cfg_path)?;
     let text = serde_json::to_vec_pretty(cfg)?;
     let backup = cfg_path.exists().then(|| cfg_path.with_extension(format!("json.bak-{}", crate::ws::now())));
     let tmp = cfg_path.with_extension("json.tmp");
@@ -563,6 +573,25 @@ mod tests {
         drop(held);
         assert!(remove_from_config(&cfg).unwrap());
         assert_eq!(files().len(), 2, "the settings and a copy of them as they were");
+    }
+
+    #[test]
+    fn settings_that_are_a_link_stay_one() {
+        let f = Folder::new("linkedconfig");
+        let (file, cfg) = (f.0.join("mine.json"), f.0.join("claude_desktop_config.json"));
+        std::fs::write(&file, r#"{"mcpServers":{"agent-workspace":{"command":"aw.exe"},"b":{"command":"b.exe"}}}"#).unwrap();
+        let link = std::os::windows::fs::symlink_file(&file, &cfg).and_then(|()| std::fs::read(&cfg));
+        if let Err(e) = link {
+            println!("skipped: no links here, as under Wine or without the right to make them ({e})");
+            return;
+        }
+        assert!(remove_from_config(&cfg).unwrap());
+        assert!(cfg.is_symlink(), "the link was replaced by a file");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), std::fs::read_to_string(&cfg).unwrap());
+        assert!(!std::fs::read_to_string(&file).unwrap().contains("aw.exe"));
+        std::fs::remove_file(&file).unwrap();
+        let e = save_config(&cfg, &json!({})).unwrap_err().to_string();
+        assert!(cfg.is_symlink() && e.contains("is a link"), "{e}");
     }
 
     #[test]

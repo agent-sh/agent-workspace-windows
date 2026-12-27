@@ -150,10 +150,10 @@ fn page(id: &str, step: &Value, last: &mut Option<String>) -> Result<(BrowserRef
         let _ = std::fs::write(ws::dir(id).join("browser-target"), tid);
         w.keep = Some((dialog_file(id), tid.clone()));
         if let Some(d) = open_dialog(id, tid) {
-            // It may have been answered since.
-            w.deadline = Duration::from_millis(1500);
+            // It may have been answered since, and the page be at work on that.
+            w.deadline = timeout.min(Duration::from_secs(5));
             if w.eval("1").is_err_and(|e| e.is::<NoAnswer>()) {
-                return Err(d.into());
+                bail!("{d}. If that is done already, the page is busy since: look with workspace_screenshot, and try again");
             }
             w.deadline = timeout;
             let _ = std::fs::remove_file(dialog_file(id));
@@ -196,7 +196,11 @@ fn default_page(id: &str, ts: &[Value]) -> Value {
     }
     // The page with an open box is in front, and cannot say so.
     if let Some(t) = ts.iter().find(|t| t["target_id"].as_str().is_some_and(|tid| open_dialog(id, tid).is_some())) {
-        return t.clone();
+        let answers = t["ws"].as_str().and_then(|u| Ws::open(u, Duration::from_millis(1500)).ok()).is_some_and(|mut w| w.eval("1").is_ok());
+        if !answers {
+            return t.clone();
+        }
+        let _ = std::fs::remove_file(dialog_file(id));
     }
     let stored = std::fs::read_to_string(ws::dir(id).join("browser-target")).ok().map(|s| s.trim().to_string());
     let visible: Vec<&Value> = ts
@@ -273,7 +277,11 @@ pub fn open(id: &str, step: &Value, perms: &Permissions, last: &mut Option<Strin
         if alive(&b) {
             let ts = targets(&b, timeout)?;
             *last = ts.first().and_then(|t| t["target_id"].as_str()).map(String::from);
-            return Ok(json!({"reused": true, "app_id": b.app_id, "pid": b.pid, "user_data_dir": b.user_data_dir, "port": b.port, "browser_target_id": last.clone(), "targets": strip_ws(&ts)}));
+            let mut out = json!({"reused": true, "app_id": b.app_id, "pid": b.pid, "user_data_dir": b.user_data_dir, "port": b.port, "browser_target_id": last.clone(), "targets": strip_ws(&ts)});
+            if opt(step, "url").is_some() {
+                out["note"] = json!("this browser runs already and shows the pages in targets; the url was not opened: use workspace_browser_navigate");
+            }
+            return Ok(out);
         }
     }
     let (exe, kind) = match opt(step, "browser_path") {
@@ -307,16 +315,28 @@ pub fn open(id: &str, step: &Value, perms: &Permissions, last: &mut Option<Strin
         }
         std::thread::sleep(Duration::from_millis(150));
     }
+    let mut stopped = json!({});
     // Wait for the first page to load the URL, so the next call sees it rather than about:blank.
     if url != "about:blank" {
         if let Some(wsurl) = ts.first().and_then(|t| t["ws"].as_str()) {
             if let Ok(mut w) = Ws::open(wsurl, timeout) {
-                while t0.elapsed() < timeout {
+                w.keep = ts[0]["target_id"].as_str().map(|t| (dialog_file(id), t.to_string()));
+                w.deadline = Duration::from_secs(4);
+                let _ = w.watch_dialogs();
+                let mut silent = 0;
+                while t0.elapsed() < timeout && silent < 2 {
                     match w.eval("({h: location.href, s: document.readyState})") {
                         Ok(v) if v["h"] != "about:blank" && v["s"] == "complete" => break,
+                        Err(e) if e.is::<Dialog>() => break,
+                        Err(e) if e.is::<NoAnswer>() => silent += 1,
                         _ => std::thread::sleep(Duration::from_millis(120)),
                     }
                 }
+                stopped = match &w.dialog {
+                    Some(d) => json!({"dialog": d, "next": d.how()}),
+                    None if silent == 2 => json!({"note": "the page does not answer: it is busy, or it shows a box that waits for an answer. Look with workspace_screenshot, and press the box's button with workspace_ui_invoke"}),
+                    None => json!({}),
+                };
             }
         }
         ts = targets(&b, timeout).unwrap_or(ts);
@@ -332,7 +352,11 @@ pub fn open(id: &str, step: &Value, perms: &Permissions, last: &mut Option<Strin
     };
     *last = ts.first().and_then(|t| t["target_id"].as_str()).map(String::from);
     ws::event(id, "browser_open", json!({"app_id": app.app_id, "browser": kind, "port": port}));
-    Ok(json!({"reused": false, "browser": kind, "exe": exe, "app_id": app.app_id, "pid": app.pid, "user_data_dir": udd, "port": port, "ms": t0.elapsed().as_millis() as u64, "browser_target_id": last.clone(), "targets": strip_ws(&ts), "window": window}))
+    let mut out = json!({"reused": false, "browser": kind, "exe": exe, "app_id": app.app_id, "pid": app.pid, "user_data_dir": udd, "port": port, "ms": t0.elapsed().as_millis() as u64, "browser_target_id": last.clone(), "targets": strip_ws(&ts), "window": window});
+    if let (Value::Object(o), Value::Object(s)) = (&mut out, stopped) {
+        o.extend(s);
+    }
+    Ok(out)
 }
 
 fn strip_ws(ts: &[Value]) -> Vec<Value> {
@@ -433,12 +457,13 @@ const LOCATE_JS: &str = r##"(() => {
     kind = "viewport";
   } else if (__ALLOW_FOCUSED__) {
     el = document.activeElement; kind = "focused";
+    while (el && el.shadowRoot && el.shadowRoot.activeElement) el = el.shadowRoot.activeElement;
     if (!el || el === document.body) throw new Error("nothing has focus on the page; give selector or text");
   } else {
     throw new Error("give selector, text, or viewport_x + viewport_y");
   }
   if (kind !== "viewport" && kind !== "focused") {
-    el = el.closest(clickable) || el;
+    if (!el.isContentEditable) el = el.closest(clickable) || el;
     el.scrollIntoView({ block: "center", inline: "center" });
   }
   if (el.disabled || el.getAttribute("aria-disabled") === "true") throw new Error("the element is disabled");
@@ -786,7 +811,8 @@ fn after_click(w: &mut Ws, step: &Value, found: &Value, out: &mut Value) -> Resu
         Err(e) if e.is::<Dialog>() || e.is::<NoAnswer>() => return Err(e),
         r => r.unwrap_or(json!({"c": false, "o": -1.0})),
     };
-    let landed = after["c"] == true || after["o"].as_f64().unwrap_or(before) != before;
+    // A click inside a frame is not heard outside it.
+    let landed = after["c"] == true || found["tag_name"] == "iframe" || after["o"].as_f64().unwrap_or(before) != before;
     let method = if landed {
         "cdp_input"
     } else {
@@ -822,8 +848,13 @@ fn after_click(w: &mut Ws, step: &Value, found: &Value, out: &mut Value) -> Resu
 const WATCH_ENTER_JS: &str = r##"(() => {
   const seen = window.__awEnter = { submit: null, keys: [] };
   const once = { capture: true, once: true };
-  addEventListener("submit", (e) => { seen.submit = e; }, once);
-  for (const type of ["keydown", "keypress"]) addEventListener(type, (e) => { seen.keys.push(e); }, once);
+  // Of the field's own frame and tree: neither lets a submit out.
+  const root = (window.__awTarget || document).getRootNode();
+  const view = (root.ownerDocument || root).defaultView || window;
+  for (const at of new Set([view, root])) {
+    at.addEventListener("submit", (e) => { seen.submit = e; }, once);
+    for (const type of ["keydown", "keypress"]) at.addEventListener(type, (e) => { seen.keys.push(e); }, once);
+  }
   return true;
 })()"##;
 
@@ -838,7 +869,17 @@ const ENTER_TAKEN_JS: &str = r##"(() => {
 /// with "select"; typed text would go to whatever field had the keyboard before.
 const TAKES_TEXT_JS: &str = r##"(() => {
   let e = window.__awTarget;
-  if (e.tagName === "LABEL" && e.control) e = window.__awTarget = e.control;
+  if (e.tagName === "LABEL" && e.control) e = e.control;
+  // The field itself is in the element's own tree, or in a frame that is in the hands of the page.
+  for (let deeper = true; deeper;) {
+    const tree = e.shadowRoot || (() => { try { return e.tagName === "IFRAME" ? e.contentDocument : null; } catch (_) { return null; } })();
+    if (tree && e.shadowRoot && !tree.activeElement) e.focus();
+    const inner = !tree ? null : tree.activeElement && tree.activeElement !== tree.body ? tree.activeElement : tree.body && tree.body.isContentEditable ? tree.body : tree.querySelector("input, textarea, select, [contenteditable]");
+    deeper = !!inner;
+    if (inner) e = inner;
+  }
+  while (e.isContentEditable && e.parentElement && e.parentElement.isContentEditable) e = e.parentElement;
+  window.__awTarget = e;
   const text = __TEXT__, tag = e.tagName.toLowerCase(), type = tag === "input" ? e.type : "";
   const clean = (v) => String(v || "").replace(/\s+/g, " ").trim();
   if (e.disabled || e.readOnly) throw new Error("the field is " + (e.disabled ? "disabled" : "read-only"));
@@ -853,6 +894,10 @@ const TAKES_TEXT_JS: &str = r##"(() => {
   }
   if (["checkbox", "radio", "button", "submit", "reset", "image", "color", "range"].includes(type)) throw new Error("this is a " + type + " and takes no text; use browser_click");
   if (type === "file") throw new Error("this field takes a file, not text: click it and give the path in the Open dialog of the browser window");
+  // A page of another site in a frame, or a field that keeps its parts to itself: only the browser
+  // knows what has the keyboard in there.
+  if (tag === "iframe" && document.activeElement === e) return "inside";
+  if (tag.includes("-") && (e.focus(), e.getRootNode().activeElement === e)) return "inside";
   if (tag !== "input" && tag !== "textarea" && !e.isContentEditable) throw new Error("<" + tag + "> takes no text; name the field itself (inputs in browser_snapshot has a selector for each)");
   return "text";
 })()"##;
@@ -886,16 +931,38 @@ pub fn type_text(id: &str, step: &Value, last: &mut Option<String>) -> Result<Va
     let t0 = Instant::now();
     let found = locate(&mut w, step, true)?;
     let _ = w.call("Emulation.setFocusEmulationEnabled", json!({"enabled": true}));
-    let list = w.eval(&TAKES_TEXT_JS.replace("__TEXT__", &js_str(Some(text))))? == "select";
+    let mut target = found.clone();
+    if let Value::Object(o) = &mut target {
+        o.remove("origin");
+    }
+    let mut out = json!({"typed_chars": text.chars().count(), "method": "select_option", "into": target, "submitted": false, "ms": 0, "target_id": t["target_id"]});
+    // From here on the page has the text, or may have it.
+    let after = enter_text(&mut w, step, text, &mut out).and_then(|()| after_typing(&mut w, step, &mut out));
+    out["ms"] = json!(t0.elapsed().as_millis() as u64);
+    done(out, after, &w)
+}
+
+fn enter_text(w: &mut Ws, step: &Value, text: &str, out: &mut Value) -> Result<()> {
+    let takes = w.eval(&TAKES_TEXT_JS.replace("__TEXT__", &js_str(Some(text))))?;
+    let (list, inside) = (takes == "select", takes == "inside");
+    if inside {
+        if flag(step, "clear").unwrap_or(false) {
+            w.call("Input.dispatchKeyEvent", json!({"type": "rawKeyDown", "key": "a", "code": "KeyA", "windowsVirtualKeyCode": 65, "modifiers": 2, "commands": ["selectAll"]}))?;
+            w.call("Input.dispatchKeyEvent", json!({"type": "keyUp", "key": "a", "code": "KeyA", "windowsVirtualKeyCode": 65, "modifiers": 2}))?;
+        }
+        w.call("Input.insertText", json!({"text": text}))?;
+        out["method"] = json!("cdp_insert_text");
+        out["note"] = json!("typed into a part of the page that cannot be read back: check it in a screenshot");
+        return Ok(());
+    }
     let clear = flag(step, "clear").unwrap_or(false) && !list;
     w.eval(&format!(
-        r#"(() => {{ const e = window.__awTarget; e.focus(); if ({clear}) {{ if ("value" in e) {{ e.value = ""; e.dispatchEvent(new Event("input", {{bubbles: true}})); }} else {{ document.execCommand("selectAll"); document.execCommand("delete"); }} }} else if ("value" in e && typeof e.setSelectionRange === "function") {{ try {{ e.setSelectionRange(e.value.length, e.value.length); }} catch (_) {{}} }} return true; }})()"#
+        r#"(() => {{ const e = window.__awTarget; e.focus(); if ({clear}) {{ if ("value" in e) {{ e.value = ""; e.dispatchEvent(new Event("input", {{bubbles: true}})); }} else {{ document.execCommand("selectAll"); document.execCommand("delete"); }} }} else if ("value" in e && typeof e.setSelectionRange === "function") {{ try {{ e.setSelectionRange(e.value.length, e.value.length); }} catch (_) {{}} }} else if (e.isContentEditable) {{ const s = e.ownerDocument.getSelection(); s.selectAllChildren(e); s.collapseToEnd(); }} return true; }})()"#
     ))?;
     let before: String = w.eval(r#"(() => { const e = window.__awTarget; return String("value" in e ? e.value : e.innerText); })()"#)?.as_str().unwrap_or("").to_string();
-    let mut method = "select_option";
     if !list {
+        out["method"] = json!("cdp_insert_text");
         w.call("Input.insertText", json!({"text": text}))?;
-        method = "cdp_insert_text";
     }
     let now: String = w.eval(r#"(() => { const e = window.__awTarget; return String("value" in e ? e.value : e.innerText); })()"#)?.as_str().unwrap_or("").to_string();
     if !list && !text.is_empty() && now == before {
@@ -904,19 +971,12 @@ pub fn type_text(id: &str, step: &Value, last: &mut Option<String>) -> Result<Va
             r#"(() => {{ const e = window.__awTarget; const t = {}; if ("value" in e) {{ const p = Object.getPrototypeOf(e); const d = Object.getOwnPropertyDescriptor(p, "value"); const v = e.value + t; d && d.set ? d.set.call(e, v) : (e.value = v); e.dispatchEvent(new Event("input", {{bubbles: true}})); e.dispatchEvent(new Event("change", {{bubbles: true}})); }} else {{ document.execCommand("insertText", false, t); }} return true; }})()"#,
             js_str(Some(text))
         ))?;
-        method = "dom_value";
+        out["method"] = json!("dom_value");
     }
-    let mut target = found.clone();
-    if let Value::Object(o) = &mut target {
-        o.remove("origin");
-    }
-    let mut out = json!({"typed_chars": text.chars().count(), "method": method, "into": target, "submitted": false, "ms": 0, "target_id": t["target_id"]});
     if list {
         out["value_now"] = json!(now);
     }
-    let after = after_typing(&mut w, step, &mut out);
-    out["ms"] = json!(t0.elapsed().as_millis() as u64);
-    done(out, after, &w)
+    Ok(())
 }
 
 fn after_typing(w: &mut Ws, step: &Value, out: &mut Value) -> Result<()> {
@@ -939,9 +999,10 @@ fn after_typing(w: &mut Ws, step: &Value, out: &mut Value) -> Result<()> {
             taken = enter_taken(w);
         }
         // A script may show the answer in the same page, or open a new one when it has it. How
-        // long that takes only the caller can know.
+        // long that takes only the caller can know (wait_ms).
         let timeout = timeout_of(step, 15_000);
-        let begin = if taken == Taken::Browser || num(step, "timeout_ms").is_some() { timeout } else { Duration::from_secs(2) };
+        let begin = if taken == Taken::Browser { timeout } else { Duration::from_millis(num(step, "wait_ms").unwrap_or(2000).clamp(0, 60_000) as u64) };
+        let timeout = timeout.max(begin);
         let new_page = wait_load_begun(w, before_o, begin, timeout);
         match taken {
             Taken::Script => out["note"] = json!("a script of the page took the form, and it was not sent a second time: see in the page what it did"),
@@ -1104,7 +1165,7 @@ mod tests {
         let (n, waits) = (clicks.clone(), open.clone());
         let b = Browser::start(move |method, p| {
             let js = p["expression"].as_str().unwrap_or("");
-            let pressed = p["type"] == "mouseReleased" || js.contains("pointerdown");
+            let pressed = p["type"] == "mouseReleased" || js.contains("pointerdown") || js.contains("takes no text");
             n.fetch_add(pressed as u32, Ordering::SeqCst);
             if waits.load(Ordering::SeqCst) {
                 return json!({"silent": true});
@@ -1116,6 +1177,7 @@ mod tests {
             }
             match method {
                 "Runtime.evaluate" if js.contains("match_kind") => value(json!({"match_kind": "text", "x": 5, "y": 5, "origin": 1.0})),
+                "Runtime.evaluate" if js.contains("takes no text") => value(json!("select")),
                 "Runtime.evaluate" => value(json!({"title": "back"})),
                 _ => json!({}),
             }
@@ -1138,6 +1200,9 @@ mod tests {
         open.store(false, Ordering::SeqCst);
         assert_eq!(snapshot(&ws.id, &json!({}), &mut None).unwrap()["title"], "back");
         assert_eq!(clicks.load(Ordering::SeqCst), 1);
+        // The choice in a list may open one just so.
+        let r = type_text(&ws.id, &json!({"selector": "select", "text": "Large"}), &mut None).unwrap();
+        assert_eq!((&r["dialog"]["kind"], &r["method"]), (&json!("confirm"), &json!("select_option")), "{r}");
     }
 
     #[test]

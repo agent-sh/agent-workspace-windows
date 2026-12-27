@@ -103,14 +103,21 @@ fn read_config(cfg_path: &Path) -> Result<Option<Value>> {
 
 /// Replace Claude's settings in one step, with a copy of the file as it was next to it.
 fn save_config(cfg_path: &Path, cfg: &Value) -> Result<()> {
-    if cfg_path.exists() {
-        let stamp = crate::ws::now();
-        std::fs::copy(cfg_path, cfg_path.with_extension(format!("json.bak-{stamp}")))?;
-    }
+    let text = serde_json::to_vec_pretty(cfg)?;
+    let backup = cfg_path.exists().then(|| cfg_path.with_extension(format!("json.bak-{}", crate::ws::now())));
     let tmp = cfg_path.with_extension("json.tmp");
-    std::fs::write(&tmp, serde_json::to_vec_pretty(cfg)?)?;
-    std::fs::rename(tmp, cfg_path)?;
-    Ok(())
+    let copied = backup.as_ref().map_or(Ok(0), |b| std::fs::copy(cfg_path, b));
+    copied.and_then(|_| std::fs::write(&tmp, text)).and_then(|_| std::fs::rename(&tmp, cfg_path)).map_err(|e| {
+        // Both hold the user's other servers, with their tokens.
+        for half in backup.iter().chain([&tmp]) {
+            let _ = std::fs::remove_file(half);
+        }
+        not_replaced(cfg_path, e)
+    })
+}
+
+fn not_replaced(cfg_path: &Path, e: std::io::Error) -> anyhow::Error {
+    anyhow!("could not replace {} ({e}), so it is as it was. Another program may have it open: quit Claude, also from the icon by the clock, close the file elsewhere and run this again", cfg_path.display())
 }
 
 fn write_config(cfg_path: &Path, exe: &Path, perm: &Path, recipes: &Path) -> Result<()> {
@@ -534,6 +541,28 @@ mod tests {
         put(r"Packages\Other_x1\LocalCache\Roaming\Claude", ours);
         assert_eq!(packaged_configs(&f.0), [a, b]);
         assert!(packaged_configs(&f.0.join("none")).is_empty());
+    }
+
+    /// Settings with this server and another, held open by a program that lets others only read.
+    fn held_config(f: &Folder) -> (PathBuf, std::fs::File) {
+        use std::os::windows::fs::OpenOptionsExt;
+        let cfg = f.0.join("claude_desktop_config.json");
+        std::fs::write(&cfg, r#"{"mcpServers":{"agent-workspace":{"command":"aw.exe"},"b":{"command":"b.exe","env":{"TOKEN":"secret"}}}}"#).unwrap();
+        let held = std::fs::OpenOptions::new().read(true).share_mode(1).open(&cfg).unwrap();
+        (cfg, held)
+    }
+
+    #[test]
+    fn settings_that_are_held_open_are_named_and_no_copy_is_left() {
+        let f = Folder::new("heldconfig");
+        let (cfg, held) = held_config(&f);
+        let e = format!("{:#}", remove_from_config(&cfg).unwrap_err());
+        assert!(e.contains("claude_desktop_config.json") && e.contains("quit Claude"), "{e}");
+        let files = || std::fs::read_dir(&f.0).unwrap().flatten().map(|e| e.file_name()).collect::<Vec<_>>();
+        assert_eq!(files(), ["claude_desktop_config.json"]);
+        drop(held);
+        assert!(remove_from_config(&cfg).unwrap());
+        assert_eq!(files().len(), 2, "the settings and a copy of them as they were");
     }
 
     #[test]

@@ -136,7 +136,7 @@ impl Window {
                 c.lpszClassName = class.as_ptr();
                 RegisterClassW(&c);
                 let null = std::ptr::null_mut();
-                let (mut style, mut bar) = (WS_POPUP | WS_VISIBLE, null);
+                let (mut style, mut bar) = (WS_POPUP | WS_VISIBLE | if class == win::wide("Holds") { WS_CAPTION } else { 0 }, null);
                 if class == win::wide("Menus") {
                     (style, bar) = (WS_OVERLAPPEDWINDOW | WS_VISIBLE, CreateMenu());
                     let (file, help) = (CreatePopupMenu(), CreatePopupMenu());

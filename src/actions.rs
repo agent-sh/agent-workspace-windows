@@ -439,6 +439,28 @@ fn find_first(desktop: &str, windows: &[i64], own: i64, step: &Value, max_nodes:
     Ok(none)
 }
 
+fn ready_for_keys(m: &ws::Manifest, w: &win::WinInfo, step: &Value) -> Result<()> {
+    ready(win::hwnd(w.window_id))?;
+    give_keyboard(m, w, step)
+}
+
+/// Give a window that the step names the keyboard when another window of the same thread has it:
+/// keys follow the thread, not the name. A box without a title bar that the window opened keeps
+/// it, and Revit's windows are seen to where its keys are sent.
+fn give_keyboard(m: &ws::Manifest, w: &win::WinInfo, step: &Value) -> Result<()> {
+    let top = win::hwnd(w.window_id);
+    let elsewhere = || Some(win::root_of(win::focus_of(top))).filter(|r| *r != top && win::has_caption(*r) && win::has_caption(top));
+    if window_match(step)?.is_empty() || elsewhere().is_none() || crate::look::is_revit(w) {
+        return Ok(());
+    }
+    let raw = top as isize;
+    win::on_desktop(&m.desktop, move || win::focus_control(raw as _))?;
+    match elsewhere() {
+        Some(other) => bail!("{:?} did not take the keyboard from {:?}, so nothing was sent; click into it first", w.title, win::title(other)),
+        None => Ok(()),
+    }
+}
+
 /// Where keys go: the focused control of the window; if nothing inside has focus, the control
 /// clicked last in that window.
 fn keyboard_target(m: &ws::Manifest, w: &win::WinInfo, ctx: &Ctx) -> Result<windows_sys::Win32::Foundation::HWND> {
@@ -568,7 +590,7 @@ pub fn run(id: &str, step: &Value, ctx: &mut Ctx, perms: &Permissions) -> Result
             if let Some(op) = clipboard_chord(key, &mods) {
                 return clipboard_shortcut(id, step, ctx, op, &_m, &w);
             }
-            ready(win::hwnd(w.window_id))?;
+            ready_for_keys(&_m, &w, step)?;
             let mut tgt = keyboard_target(&_m, &w, ctx)? as isize;
             // A chord such as Ctrl+S is lost without a word when nothing inside Revit's main window
             // has the keyboard, or its "export complete" notice has it: give it to the drawing.
@@ -597,7 +619,7 @@ pub fn run(id: &str, step: &Value, ctx: &mut Ctx, perms: &Permissions) -> Result
             if seq.chars().all(|c| c.is_ascii_alphabetic()) {
                 w = main_of_panel(step, &_d, w);
             }
-            ready(win::hwnd(w.window_id))?;
+            ready_for_keys(&_m, &w, step)?;
             let mut tgt = keyboard_target(&_m, &w, ctx)?;
             let revit = crate::look::is_revit(&w);
             // One to three letters for Revit's main window are a command: they go to the drawing,
@@ -622,7 +644,7 @@ pub fn run(id: &str, step: &Value, ctx: &mut Ctx, perms: &Permissions) -> Result
         "type" | "type_text" => {
             let (_m, _d, w) = keyboard_window(id, step, ctx)?;
             let text = s(step, "text").ok_or_else(|| anyhow!("type needs \"text\""))?;
-            ready(win::hwnd(w.window_id))?;
+            ready_for_keys(&_m, &w, step)?;
             let t = win::focus_of(keyboard_target(&_m, &w, ctx)?);
             // The first digit typed over Revit's drawing opens a small box for the length, and the
             // rest belongs in that box.
@@ -643,7 +665,7 @@ pub fn run(id: &str, step: &Value, ctx: &mut Ctx, perms: &Permissions) -> Result
         "set_text" => {
             let (_m, _d, w) = keyboard_window(id, step, ctx)?;
             let text = s(step, "text").ok_or_else(|| anyhow!("set_text needs \"text\""))?;
-            ready(win::hwnd(w.window_id))?;
+            ready_for_keys(&_m, &w, step)?;
             let t = win::focus_of(keyboard_target(&_m, &w, ctx)?);
             if !win::enter_text(t, text) {
                 bail!("the focused control ({}) did not take WM_SETTEXT; use ui_set_value or type", win::class(t));
@@ -1128,7 +1150,10 @@ fn read_selection(id: &str, ctx: &mut Ctx, m: &ws::Manifest, w: &win::WinInfo, c
 fn clipboard_shortcut(id: &str, step: &Value, ctx: &mut Ctx, op: &str, m: &ws::Manifest, w: &win::WinInfo) -> Result<Value> {
     ctx.last_window = Some(w.window_id);
     if op == "paste" {
-        let mut p = json!({"action": "paste", "window_id": w.window_id});
+        let mut p = json!({"action": "paste"});
+        if !window_match(step)?.is_empty() {
+            p["window_id"] = json!(w.window_id);
+        }
         if let Some(method) = s(step, "method") {
             p["method"] = json!(method);
         }
@@ -1137,6 +1162,9 @@ fn clipboard_shortcut(id: &str, step: &Value, ctx: &mut Ctx, op: &str, m: &ws::M
         r["route"] = r["method"].clone();
         r["clipboard"] = json!("workspace (private); the user's clipboard was not used");
         return Ok(r);
+    }
+    if win::enabled(win::hwnd(w.window_id)) && browser_of(m, w).is_none() {
+        give_keyboard(m, w, step)?;
     }
     let (text, route, class) = read_selection(id, ctx, m, w, op == "cut").map_err(|e| anyhow!("{op} was not sent: the selection could not be read without the user's clipboard ({e})"))?;
     if text.is_empty() {
@@ -1189,6 +1217,7 @@ fn paste(id: &str, step: &Value, ctx: &mut Ctx) -> Result<Value> {
         return Ok(json!({"pasted_chars": text.chars().count(), "method": "browser_insert_text", "detail": r, "window": w.title}));
     }
     awake(win::hwnd(w.window_id))?;
+    give_keyboard(&m, &w, step)?;
     let t = win::focus_of(keyboard_target(&m, &w, ctx)?);
     let cls = win::class(t).to_ascii_lowercase();
     // Edit, RichEdit and their superclasses (WinForms TextBox is WindowsForms10.EDIT.*).
@@ -1662,6 +1691,15 @@ mod tests {
             go(json!({"action": "click", "x": x, "y": y}), None).unwrap();
             soon();
             assert_eq!(state(), (1, "old".into(), "yes".into()), "the same click works once the window is free");
+
+            // Both windows have one thread, and the other one has its keyboard.
+            unsafe { EnableWindow(field, 1) };
+            for step in [json!({"action": "type", "text": "n", "window_id": owner}), json!({"action": "paste", "text": "n", "window_id": owner})] {
+                win::focus_control(answer);
+                run(&id, &step, &mut Ctx { last_control: Some(field as isize as i64), ..Default::default() }, &Permissions::default()).unwrap();
+                soon();
+            }
+            assert_eq!((win::get_text(field).matches('n').count(), win::get_text(answer)), (2, "yes".into()), "the text went to the window that has the keyboard, not to the one named");
         })
         .unwrap();
     }

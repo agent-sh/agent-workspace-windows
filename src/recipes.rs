@@ -359,7 +359,7 @@ pub fn put(dir: &std::path::Path, r: &Recipe) -> Result<PathBuf> {
     let p = path_of(dir, &r.name)?;
     let tmp = p.with_extension("json.tmp");
     fs::write(&tmp, serde_json::to_vec_pretty(r)?)?;
-    fs::rename(&tmp, &p)?;
+    fs::rename(&tmp, &p).inspect_err(|_| drop(fs::remove_file(&tmp)))?;
     Ok(p)
 }
 
@@ -499,6 +499,7 @@ pub fn run(id: &str, dir: &std::path::Path, name: &str, args: Map<String, Value>
         actions::check_values(s).map_err(|e| anyhow!("recipe {name:?} cannot run, step {n}: {e}. Nothing ran. If the saved step is wrong, save the recipe again with recipe_save and replace=true"))?;
     }
     let mut out = batch(id, &steps, true, true, max_width, perms, recordable)?;
+    let mut unsaved = None;
     // A run that was stopped from outside says nothing about the recipe: its counts stay.
     if !out.halted {
         let now = ws::now();
@@ -513,15 +514,16 @@ pub fn run(id: &str, dir: &std::path::Path, name: &str, args: Map<String, Value>
         r.updated = now;
         // A draft that ran again belongs in the book; one that failed stays a draft.
         let draft = drafts(dir);
-        if path_of(dir, name)?.exists() || out.ok {
-            put(dir, &r)?;
-            let _ = fs::remove_file(path_of(&draft, name)?);
-        } else {
-            put(&draft, &r)?;
-        }
+        let (book, drafted) = (path_of(dir, name)?, path_of(&draft, name)?);
+        let saved = if book.exists() || out.ok { put(dir, &r).map(|_| drop(fs::remove_file(drafted))) } else { put(&draft, &r).map(drop) };
+        // The steps have run, and only this report says so.
+        unsaved = saved.err();
     }
     if let Value::Object(o) = &mut out.report {
         o.insert("recipe".into(), json!({"name": r.name, "check": r.check, "runs": r.runs, "fails": r.fails, "broken": r.fails_in_a_row >= 2}));
+        if let Some(e) = unsaved {
+            o["recipe"]["note"] = json!(format!("the steps ran as reported here, and only the counts of the recipe could not be saved ({e}); do not run it again for that"));
+        }
         if out.halted {
             o.insert("next".into(), json!("The recipe did not fail: it was stopped from outside, for the reason shown. The steps before that did run, so look at the window before you run it again."));
         } else if !out.ok {
@@ -919,6 +921,26 @@ mod tests {
         put(&dir.0, &recipe(json!(3))).unwrap();
         let e = run(&ws.id, &dir.0, "letters", Map::new(), None, &Permissions::default(), false).map(|b| b.report).unwrap_err().to_string();
         assert!(["\"letters\"", "step 0", "Nothing ran", "recipe_save"].iter().all(|w| e.contains(w)), "{e}");
+    }
+
+    #[test]
+    fn a_run_is_reported_also_when_the_recipe_file_is_held_open() {
+        use crate::testkit::{Folder, Workspace};
+        use std::os::windows::fs::OpenOptionsExt;
+        let (ws, dir) = (Workspace::on_paper("heldrecipe", false, vec![]), Folder::new("heldrecipe"));
+        let r: Recipe = serde_json::from_value(json!({"name": "a", "steps": [{"action": "set_clipboard", "text": "it ran"}]})).unwrap();
+        let file = put(&dir.0, &r).unwrap();
+        let go = || run(&ws.id, &dir.0, "a", Map::new(), None, &Permissions::default(), false).map(|b| b.report);
+        // Another program reads it, and lets others read.
+        let held = fs::OpenOptions::new().read(true).share_mode(1).open(&file).unwrap();
+        let report = go().unwrap();
+        assert_eq!(ws::get_clipboard(&ws.id).unwrap(), "it ran");
+        assert_eq!((&report["ok"], &report["steps_run"]), (&json!(true), &json!(1)), "{report}");
+        assert!(report["recipe"]["note"].as_str().is_some_and(|n| n.contains("do not run it again")), "{report}");
+        assert!(!file.with_extension("json.tmp").exists(), "a half of the write stays");
+        drop(held);
+        let report = go().unwrap();
+        assert_eq!((&report["recipe"]["runs"], &report["recipe"]["note"]), (&json!(1), &Value::Null), "{report}");
     }
 
     #[test]

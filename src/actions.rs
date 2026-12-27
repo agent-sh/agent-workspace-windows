@@ -139,16 +139,62 @@ pub fn private_field(action: &str) -> Option<&'static str> {
     }
 }
 
-/// Origin of the step's window (for window-relative coordinates), waiting up to timeout_ms
-/// for it; (0, 0) when the step names no window.
-fn window_origin(id: &str, step: &Value, ctx: &mut Ctx) -> Result<(i32, i32)> {
+/// The window a pointer step names (its coordinates count from there), waiting up to timeout_ms for it.
+fn named_window(id: &str, step: &Value, ctx: &mut Ctx) -> Result<Option<win::WinInfo>> {
     let wm = window_match(step)?;
     if wm.is_empty() {
-        return Ok((0, 0));
+        return Ok(None);
     }
     let w = ws::wait_window(id, &wm, timeout_ms(step, 0))?;
     ctx.last_window = Some(w.window_id);
-    Ok((w.x, w.y))
+    Ok(Some(w))
+}
+
+/// Make sure that a pointer step at x, y reaches the window it names, and a program that takes it
+/// now. Another program's window may lie over the place, and would get the click.
+fn reach(d: &win::Desktop, named: Option<&win::WinInfo>, x: i32, y: i32) -> Result<()> {
+    let Some(w) = named else {
+        return win::top_window_at(d, x, y).map_or(Ok(()), awake);
+    };
+    let own = win::hwnd(w.window_id);
+    // Its menus and drop-down lists are windows of their own, and may reach beyond it.
+    let takes = || win::top_window_at(d, x, y).filter(|top| *top == own || (win::window_pid(*top).0 == w.pid && !win::has_caption(*top)));
+    if takes().is_none() {
+        let r = win::rect(own);
+        if x < r.left || y < r.top || x >= r.right || y >= r.bottom {
+            bail!("{}, {} is outside {:?}, which is {} x {}; with a window named, coordinates count from its top left corner", x - w.x, y - w.y, w.title, w.width, w.height);
+        }
+        awake(own)?;
+        win::raise(own);
+    }
+    match takes() {
+        Some(top) => awake(top),
+        None => {
+            let over = win::top_window_at(d, x, y).map(win::title).unwrap_or_default();
+            bail!("{over:?} covers {:?} at {}, {}, so nothing was sent; answer, move or close it first", w.title, x - w.x, y - w.y)
+        }
+    }
+}
+
+/// How long a step waits for a program that is busy.
+const BUSY: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 30 });
+
+/// Wait until the window's program takes input. What is sent to one that hangs is lost, or comes
+/// late and in the wrong place.
+fn awake(h: windows_sys::Win32::Foundation::HWND) -> Result<()> {
+    if win::wait_answer(h, BUSY) {
+        return Ok(());
+    }
+    bail!("{:?} does not answer, so nothing was sent. If it is working, use wait_ready with a long timeout_ms and try again; if it hangs, workspace_kill_app ends it", win::title(win::root_of(h)))
+}
+
+/// Give a control the keyboard, or say that it did not take it: the next keys would go to the
+/// field that had it before.
+fn give_focus(desktop: &str, control: isize) -> Result<()> {
+    if win::on_desktop(desktop, move || win::focus_control(control as _))? {
+        return Ok(());
+    }
+    bail!("the click was sent, but the field did not take the keyboard; use wait_ready and click it again")
 }
 
 fn s<'a>(v: &'a Value, k: &str) -> Option<&'a str> {
@@ -342,9 +388,14 @@ pub fn run(id: &str, step: &Value, ctx: &mut Ctx, perms: &Permissions) -> Result
         "click" | "double_click" | "right_click" | "move" => {
             let (m, d) = ws::open(id)?;
             let (mut x, mut y) = (i(step, "x").ok_or_else(|| anyhow!("click needs x"))? as i32, i(step, "y").ok_or_else(|| anyhow!("click needs y"))? as i32);
-            let (ox, oy) = window_origin(id, step, ctx)?;
-            x += ox;
-            y += oy;
+            let named = named_window(id, step, ctx)?;
+            if let Some(w) = &named {
+                x += w.x;
+                y += w.y;
+            }
+            if action != "move" {
+                reach(&d, named.as_ref(), x, y)?;
+            }
             ws::set_pointer(id, x, y);
             if action == "move" {
                 // The agent's pointer can rest anywhere; a window under it gets WM_MOUSEMOVE.
@@ -376,17 +427,21 @@ pub fn run(id: &str, step: &Value, ctx: &mut Ctx, perms: &Permissions) -> Result
                 // in Properties or the Project Browser, and the next keys would go there.
                 if win::is_text_input(t) || win::class(t).starts_with("AfxFrameOrView") {
                     std::thread::sleep(Duration::from_millis(30));
-                    let raw = t as isize;
-                    win::on_desktop(&m.desktop, move || win::focus_control(raw as _))?;
+                    // It may have opened a dialog or closed its window instead.
+                    if win::is_window(t) && win::enabled(win::root_of(t)) {
+                        give_focus(&m.desktop, t as isize)?;
+                    }
                 }
-                json!({"clicked": [x, y], "target_class": win::class(t)})
+                json!({"clicked": [x, y], "target_class": win::class(t), "window": win::title(win::root_of(t))})
             }
         }
         "drag" => {
-            let (m, _d) = ws::open(id)?;
+            let (m, d) = ws::open(id)?;
             let g = |k: &str, alt: &str, short: &str| i(step, k).or_else(|| i(step, alt)).or_else(|| i(step, short)).map(|v| v as i32).ok_or_else(|| anyhow!("drag needs {k}"));
-            let (ox, oy) = window_origin(id, step, ctx)?;
+            let named = named_window(id, step, ctx)?;
+            let (ox, oy) = named.as_ref().map_or((0, 0), |w| (w.x, w.y));
             let (from, to) = ((g("x", "from_x", "x1")? + ox, g("y", "from_y", "y1")? + oy), (g("to_x", "to_x", "x2")? + ox, g("to_y", "to_y", "y2")? + oy));
+            reach(&d, named.as_ref(), from.0, from.1)?;
             let (wid, steps) = (id.to_string(), i(step, "steps").unwrap_or(12).clamp(1, 200) as u32);
             let (top, t) = win::on_desktop(&m.desktop, move || ws::open(&wid).and_then(|(_, d)| win::post_drag(&d, from, to, steps)))??;
             // as after a click: the keys that follow a box selection belong to the drawing
@@ -402,7 +457,8 @@ pub fn run(id: &str, step: &Value, ctx: &mut Ctx, perms: &Permissions) -> Result
         }
         "scroll" => {
             let (_m, d) = ws::open(id)?;
-            let (ox, oy) = window_origin(id, step, ctx)?;
+            let named = named_window(id, step, ctx)?;
+            let (ox, oy) = named.as_ref().map_or((0, 0), |w| (w.x, w.y));
             let (x, y) = (i(step, "x").unwrap_or(0) as i32 + ox, i(step, "y").unwrap_or(0) as i32 + oy);
             // clicks (negative = down), or direction up/down/left/right with amount (as on Linux)
             let amount = i(step, "amount").unwrap_or(3).clamp(1, 50) as i32;
@@ -414,6 +470,7 @@ pub fn run(id: &str, step: &Value, ctx: &mut Ctx, perms: &Permissions) -> Result
                 Some(other) => bail!("direction must be up, down, left or right, not {other:?}"),
                 None => (i(step, "clicks").unwrap_or(-3).clamp(-300, 300) as i32, false),
             };
+            reach(&d, named.as_ref(), x, y)?;
             win::post_scroll(&d, x, y, clicks, horizontal)?;
             ws::set_pointer(id, x, y);
             json!({"scrolled": clicks, "horizontal": horizontal, "at": [x, y]})
@@ -431,6 +488,7 @@ pub fn run(id: &str, step: &Value, ctx: &mut Ctx, perms: &Permissions) -> Result
             if let Some(op) = clipboard_chord(key, &mods) {
                 return clipboard_shortcut(id, step, ctx, op, &_m, &w);
             }
+            awake(win::hwnd(w.window_id))?;
             let mut tgt = keyboard_target(&_m, &w, ctx)? as isize;
             // A chord such as Ctrl+S is lost without a word when nothing inside Revit's main window
             // has the keyboard, or its "export complete" notice has it: give it to the drawing.
@@ -459,6 +517,7 @@ pub fn run(id: &str, step: &Value, ctx: &mut Ctx, perms: &Permissions) -> Result
             if seq.chars().all(|c| c.is_ascii_alphabetic()) {
                 w = main_of_panel(step, &_d, w);
             }
+            awake(win::hwnd(w.window_id))?;
             let mut tgt = keyboard_target(&_m, &w, ctx)?;
             let revit = crate::look::is_revit(&w);
             // One to three letters for Revit's main window are a command: they go to the drawing,
@@ -483,6 +542,7 @@ pub fn run(id: &str, step: &Value, ctx: &mut Ctx, perms: &Permissions) -> Result
         "type" | "type_text" => {
             let (_m, _d, w) = target(id, step, ctx)?;
             let text = s(step, "text").ok_or_else(|| anyhow!("type needs \"text\""))?;
+            awake(win::hwnd(w.window_id))?;
             let t = win::focus_of(keyboard_target(&_m, &w, ctx)?);
             // The first digit typed over Revit's drawing opens a small box for the length, and the
             // rest belongs in that box.
@@ -503,6 +563,7 @@ pub fn run(id: &str, step: &Value, ctx: &mut Ctx, perms: &Permissions) -> Result
         "set_text" => {
             let (_m, _d, w) = target(id, step, ctx)?;
             let text = s(step, "text").ok_or_else(|| anyhow!("set_text needs \"text\""))?;
+            awake(win::hwnd(w.window_id))?;
             let t = win::focus_of(keyboard_target(&_m, &w, ctx)?);
             if !win::enter_text(t, text) {
                 bail!("the focused control ({}) did not take WM_SETTEXT; use ui_set_value or type", win::class(t));
@@ -577,6 +638,7 @@ pub fn run(id: &str, step: &Value, ctx: &mut Ctx, perms: &Permissions) -> Result
         }
         "focus_window" => {
             let (_m, _d, w) = target(id, step, ctx)?;
+            awake(win::hwnd(w.window_id))?;
             win::activate(win::hwnd(w.window_id));
             ctx.last_window = Some(w.window_id);
             json!({"focused": w.title})
@@ -676,6 +738,7 @@ pub fn run(id: &str, step: &Value, ctx: &mut Ctx, perms: &Permissions) -> Result
             let _t_ui = Instant::now();
             let (m, _d, w) = target(id, step, ctx)?;
             let depth = i(step, "max_depth").unwrap_or(30) as usize;
+            awake(win::hwnd(w.window_id))?;
             ctx.last_window = Some(w.window_id);
             // Finding a ribbon button by its id takes a minute or two in a large project. The
             // same command by the user's own shortcut takes none. Shortcuts need a drawing view.
@@ -694,7 +757,11 @@ pub fn run(id: &str, step: &Value, ctx: &mut Ctx, perms: &Permissions) -> Result
                 })?,
                 "ui_set_value" => uia::set_value(&m.desktop, w.window_id, selector(step), s(step, "value").unwrap_or("").to_string(), depth)?,
                 "ui_read" => uia::read(&m.desktop, w.window_id, selector(step), depth)?,
-                "ui_focus" => uia::focus(&m.desktop, w.window_id, selector(step), depth)?,
+                "ui_focus" => {
+                    let out = uia::focus(&m.desktop, w.window_id, selector(step), depth)?;
+                    ctx.last_control = out["control_id"].as_i64();
+                    out
+                }
                 _ => uia::find(&m.desktop, w.window_id, selector(step), depth, i(step, "max_nodes").unwrap_or(4000) as usize)?,
             }
         }
@@ -933,6 +1000,7 @@ fn read_selection(id: &str, ctx: &mut Ctx, m: &ws::Manifest, w: &win::WinInfo, c
         let (t, deleted) = crate::browser::selection(id, &browser, cut, ws::CLIPBOARD_MAX)?;
         return Ok((t, if cut && deleted { "browser_selection+delete" } else { "browser_selection" }, None));
     }
+    awake(win::hwnd(w.window_id))?;
     let t = win::focus_of(keyboard_target(m, w, ctx)?);
     let cls = win::class(t);
     let lc = cls.to_ascii_lowercase();
@@ -1021,6 +1089,7 @@ fn paste(id: &str, step: &Value, ctx: &mut Ctx) -> Result<Value> {
         let r = crate::browser::insert_text(id, &browser, &text)?;
         return Ok(json!({"pasted_chars": text.chars().count(), "method": "browser_insert_text", "detail": r, "window": w.title}));
     }
+    awake(win::hwnd(w.window_id))?;
     let t = win::focus_of(keyboard_target(&m, &w, ctx)?);
     let cls = win::class(t).to_ascii_lowercase();
     // Edit, RichEdit and their superclasses (WinForms TextBox is WindowsForms10.EDIT.*).
@@ -1372,12 +1441,30 @@ mod tests {
         use crate::testkit::{within, HungProgram, Workspace};
         let ws = Workspace::start("hangsteps");
         let (_program, window) = HungProgram::start(&ws.desktop(), "Form.EDIT.1");
-        for step in [json!({"action": "paste", "text": "x"}), json!({"action": "key", "key": "ctrl+x"}), json!({"action": "key", "key": "ctrl+c"})] {
+        for step in [json!({"action": "click", "x": 5, "y": 5}), json!({"action": "scroll", "x": 5, "y": 5}), json!({"action": "type", "text": "x"}), json!({"action": "ui_read", "name": "x"}), json!({"action": "paste", "text": "x"}), json!({"action": "key", "key": "ctrl+x"}), json!({"action": "key", "key": "ctrl+c"})] {
             let (id, name, mut s) = (ws.id.clone(), ws.desktop(), step.clone());
             s["window_id"] = json!(window);
             let r = within(Duration::from_secs(12), move || win::on_desktop(&name, move || run(&id, &s, &mut Ctx::default(), &Permissions::default())).unwrap());
             assert!(r.as_ref().is_some_and(|r| r.as_ref().is_err_and(|e| e.to_string().contains("does not answer"))), "{step}: {r:?}");
         }
+    }
+
+    #[test]
+    fn a_click_in_a_named_window_does_not_land_in_the_one_above_it() {
+        use crate::testkit::{HungProgram, Window, Workspace};
+        let ws = Workspace::start("covered");
+        let window = Window::open(&ws.desktop(), "Below", true);
+        let (_other, above) = HungProgram::with(&ws.desktop(), "Above", true);
+        let step = |window: i64, x: i32| {
+            let (id, s) = (ws.id.clone(), json!({"action": "click", "x": x, "y": 40, "window_id": window}));
+            win::on_desktop(&ws.desktop(), move || run(&id, &s, &mut Ctx::default(), &Permissions::default())).unwrap()
+        };
+        let r = step(above, 40).unwrap();
+        assert_eq!(r["target_class"], "Above", "{r}");
+        let r = step(window.hwnd as i64, 40).unwrap();
+        assert_eq!(r["target_class"], "Below", "{r}");
+        let e = step(window.hwnd as i64, 900).unwrap_err().to_string();
+        assert!(e.contains("outside") && e.contains("300 x 200"), "{e}");
     }
 
     #[test]

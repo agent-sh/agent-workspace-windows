@@ -149,8 +149,13 @@ pub struct HungProgram(std::process::Child);
 
 impl HungProgram {
     pub fn start(desktop: &str, class: &str) -> (HungProgram, i64) {
+        Self::with(desktop, class, false)
+    }
+
+    /// With answers=true it is a program like any other.
+    pub fn with(desktop: &str, class: &str, answers: bool) -> (HungProgram, i64) {
         let mut c = std::process::Command::new(std::env::current_exe().unwrap());
-        c.args(["--ignored", "--exact", "testkit::the_program_that_hangs"]).env(HANGS, format!("{desktop} {class}")).stdout(std::process::Stdio::null());
+        c.args(["--ignored", "--exact", "testkit::the_program_that_hangs"]).env(HANGS, format!("{desktop} {answers} {class}")).stdout(std::process::Stdio::null());
         let p = HungProgram(c.spawn().unwrap());
         let (name, class, pid, t0) = (desktop.to_string(), class.to_string(), p.0.id(), std::time::Instant::now());
         // Wine shows a thread only the windows of its own desktop.
@@ -176,8 +181,8 @@ impl Drop for HungProgram {
 #[ignore = "HungProgram runs it"]
 fn the_program_that_hangs() {
     if let Ok(v) = std::env::var(HANGS) {
-        let (desktop, class) = v.split_once(' ').unwrap();
-        let _window = Window::open(desktop, class, false);
+        let [desktop, answers, class] = v.splitn(3, ' ').collect::<Vec<_>>()[..] else { return };
+        let _window = Window::open(desktop, class, answers == "true");
         std::thread::sleep(Duration::from_secs(120));
         std::process::exit(0);
     }

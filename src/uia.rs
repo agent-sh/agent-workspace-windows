@@ -523,6 +523,15 @@ pub fn click_at(desktop: &str, hwnd: i64, x: i32, y: i32) -> Result<Value> {
     })
 }
 
+/// A menu of a WPF program closes again at once on a desktop that nobody looks at.
+fn closed_again(e: &UIElement, how: &str) -> bool {
+    if how != "expand" {
+        return false;
+    }
+    std::thread::sleep(Duration::from_millis(150));
+    e.get_pattern::<UIExpandCollapsePattern>().ok().and_then(|p| p.get_state().ok()).is_some_and(|s| format!("{s:?}") == "Collapsed")
+}
+
 fn press(e: &UIElement, n: &Node) -> Result<&'static str> {
     let how = if let Ok(p) = e.get_pattern::<UIInvokePattern>() {
         p.invoke().map(|_| "invoke")
@@ -594,7 +603,11 @@ pub fn invoke(desktop: &str, hwnd: i64, sel: Selector, max_depth: usize) -> Resu
             return Ok(json!({"done": "select", "element": n, "find_ms": find_ms}));
         }
         let how = press(&e, &n)?;
-        Ok(json!({"done": how, "element": n, "find_ms": find_ms, "total_ms": t0.elapsed().as_millis() as u64}))
+        let mut out = json!({"done": how, "element": n, "find_ms": find_ms, "total_ms": t0.elapsed().as_millis() as u64});
+        if closed_again(&e, how) {
+            out["note"] = json!("it opened and closed again, so nothing in it can be pressed; use the keyboard shortcut of the command you want (a menu shows them), or another button for it");
+        }
+        Ok(out)
     })
 }
 
@@ -637,8 +650,26 @@ pub fn read(desktop: &str, hwnd: i64, sel: Selector, max_depth: usize) -> Result
 pub fn focus(desktop: &str, hwnd: i64, sel: Selector, max_depth: usize) -> Result<Value> {
     on_desktop(desktop, move |auto| {
         let (e, n) = pick(auto, hwnd, &sel, max_depth)?;
-        e.set_focus().map_err(|err| anyhow!("{err}"))?;
-        Ok(json!({"focused": n}))
+        let asked = e.set_focus();
+        // On a desktop that nobody looks at, UI Automation reports success and the focus stays where
+        // it was. A control with a window of its own can be given the keyboard, and asked for it.
+        let raw: isize = e.get_native_window_handle().map(Into::into).unwrap_or(0);
+        if raw == 0 || win::root_of(raw as _) == raw as _ {
+            asked.map_err(|err| anyhow!("{err}"))?;
+            let sure = e.has_keyboard_focus().unwrap_or(false);
+            return Ok(if sure { json!({"focused": n}) } else { json!({"focused": n, "note": "the program did not confirm that it has the keyboard: look after the next keys, or use ui_set_value"}) });
+        }
+        let has = || {
+            let now = win::focus_of(raw as _);
+            now as isize == raw || win::children(raw as _).contains(&now)
+        };
+        if !has() {
+            win::focus_control(raw as _);
+        }
+        if !has() {
+            bail!("{:?} ({}) did not take the keyboard: click it ({}, {}), or use ui_set_value", n.name, n.control_type, n.x + n.width / 2, n.y + n.height / 2);
+        }
+        Ok(json!({"focused": n, "control_id": raw as i64}))
     })
 }
 
@@ -647,7 +678,12 @@ pub fn focus(desktop: &str, hwnd: i64, sel: Selector, max_depth: usize) -> Resul
 pub fn selection_text(desktop: &str, control: i64) -> Result<String> {
     on_desktop(desktop, move |auto| {
         let e = auto.element_from_handle(Handle::from(control as isize)).map_err(|e| anyhow!("control not reachable by UI Automation: {e}"))?;
-        let tp = e.get_pattern::<UITextPattern>().map_err(|_| anyhow!("the focused control has no UI Automation text pattern"))?;
+        // WPF fields have no window of their own: the one with the keyboard is somewhere below.
+        let inner = || {
+            let cond = auto.create_property_condition(UIProperty::HasKeyboardFocus, true.into(), None).ok()?;
+            e.find_first(TreeScope::Subtree, &cond).ok()?.get_pattern::<UITextPattern>().ok()
+        };
+        let tp = e.get_pattern::<UITextPattern>().ok().or_else(inner).ok_or_else(|| anyhow!("the control with the keyboard does not show its text; read a field with workspace_ui_read or a ui_read step instead"))?;
         let mut out = String::new();
         for r in tp.get_selection().map_err(|e| anyhow!("{e}"))? {
             out.push_str(&r.get_text(-1).map_err(|e| anyhow!("{e}"))?);

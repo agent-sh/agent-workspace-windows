@@ -114,11 +114,16 @@ fn shot_meta(s: &Shot) -> Value {
     json!({"path": s.path, "width": s.width, "height": s.height, "scale": s.scale, "origin": [s.origin.0, s.origin.1], "notes": s.notes})
 }
 
+/// Fields that a client adds to every call by itself: Gemini CLI the first, n8n the others.
+const ADDED_BY_CLIENTS: [&str; 4] = ["wait_for_previous", "toolCallId", "sessionId", "chatInput"];
+
 /// Check the arguments of a call against the tool's own schema. A name that no tool field has was
 /// passed over without a word, and the call did something else than it said: close_window with
 /// "title" closed the window on top, and stop with "workspace_id" stopped the default workspace.
 fn check_arguments(tool: &str, schema: &Map<String, Value>, args: &mut Map<String, Value>) -> Result<(), String> {
     let has = |k: &str| schema.get("properties").is_some_and(|p| p.get(k).is_some());
+    // n8n passes on the fields of a chat message too, with this action.
+    args.retain(|k, v| has(k) || !(ADDED_BY_CLIENTS.contains(&k.as_str()) || (k == "action" && v == "sendMessage")));
     // Names that other tools of this server have for the same thing.
     for (other, own) in [("workspace_id", "id"), ("id", "workspace_id"), ("app", "app_id"), ("app_id", "app")] {
         let same = !has(other) && has(own) && (own != "id" || tool.starts_with("workspace_") || tool.starts_with("recipe_"));
@@ -2436,6 +2441,24 @@ mod tests {
         ] {
             assert_eq!(check(tool, args), Ok(then), "{tool}");
         }
+    }
+
+    #[test]
+    fn fields_that_a_client_adds_by_itself_are_passed_over() {
+        let router = Server::tool_router();
+        let check = |tool: &str, args: Value| {
+            let mut args = args.as_object().unwrap().clone();
+            check_arguments(tool, &router.get(tool).unwrap().input_schema, &mut args).map(|_| Value::Object(args))
+        };
+        for added in [json!({"wait_for_previous": true}), json!({"toolCallId": "call_1", "sessionId": "s", "chatInput": "hi", "action": "sendMessage"})] {
+            for (tool, own) in [("workspace_doctor", json!({})), ("workspace_click", json!({"x": 1, "y": 2}))] {
+                let mut args = own.clone();
+                args.as_object_mut().unwrap().extend(added.as_object().unwrap().clone());
+                assert_eq!(check(tool, args), Ok(own), "{tool} {added}");
+            }
+        }
+        // An action of any other kind was meant for another tool.
+        assert!(check("workspace_click", json!({"x": 1, "y": 2, "action": "key"})).is_err());
     }
 
     #[test]

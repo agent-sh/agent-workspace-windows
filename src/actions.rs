@@ -9,6 +9,7 @@ use crate::Permissions;
 use anyhow::{anyhow, bail, Result};
 use serde_json::{json, Value};
 use std::time::{Duration, Instant};
+use windows_sys::Win32::Foundation::HWND;
 
 #[derive(Default)]
 pub struct Ctx {
@@ -152,9 +153,13 @@ fn named_window(id: &str, step: &Value, ctx: &mut Ctx) -> Result<Option<win::Win
 
 /// Make sure that a pointer step at x, y reaches the window it names, and a program that takes it
 /// now. Another program's window may lie over the place, and would get the click.
-fn reach(d: &win::Desktop, named: Option<&win::WinInfo>, x: i32, y: i32) -> Result<()> {
+fn reach(id: &str, d: &win::Desktop, named: Option<&win::WinInfo>, x: i32, y: i32) -> Result<()> {
     let Some(w) = named else {
-        return win::top_window_at(d, x, y).map_or(Ok(()), ready);
+        let Some(top) = win::top_window_at(d, x, y) else { return Ok(()) };
+        if ready(id, top)? && win::top_window_at(d, x, y) != Some(top) {
+            bail!("another window came over {x}, {y} while the step waited for {:?}, so nothing was sent; take a screenshot", win::title(top));
+        }
+        return Ok(());
     };
     let own = win::hwnd(w.window_id);
     // Its menus and drop-down lists are windows of their own, and may reach beyond it.
@@ -164,42 +169,75 @@ fn reach(d: &win::Desktop, named: Option<&win::WinInfo>, x: i32, y: i32) -> Resu
         if x < r.left || y < r.top || x >= r.right || y >= r.bottom {
             bail!("{}, {} is outside {:?}, which is {} x {}; with a window named, coordinates count from its top left corner", x - w.x, y - w.y, w.title, w.width, w.height);
         }
-        awake(own)?;
+        ready(id, own)?;
         win::raise(own);
     }
-    match takes() {
-        Some(top) => ready(top),
-        None => {
-            let over = win::top_window_at(d, x, y).map(win::title).unwrap_or_default();
-            bail!("{over:?} covers {:?} at {}, {}, so nothing was sent; answer, move or close it first", w.title, x - w.x, y - w.y)
+    // What lies there may change while the step waits.
+    let mut top = takes();
+    if let Some(h) = top {
+        if ready(id, h)? {
+            top = takes().filter(|now| *now == h);
         }
     }
+    if top.is_none() {
+        let over = win::top_window_at(d, x, y).map(win::title).unwrap_or_default();
+        bail!("{over:?} covers {:?} at {}, {}, so nothing was sent; answer, move or close it first", w.title, x - w.x, y - w.y);
+    }
+    Ok(())
 }
 
-/// How long a step waits for a program that is busy.
-pub const BUSY: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 30 });
+/// How long a step waits for a program that does not answer.
+const BUSY: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 30 });
+
+/// How long it waits for a window that is switched off with no dialog to answer. Programs do that
+/// while they are at work, and for a moment before a dialog shows (Revit takes up to 0.4 s).
+const FREE: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 5 });
+
+/// A step that waits must not go on when its window has closed, or when the user has paused the
+/// agent or stopped the workspace meanwhile.
+fn still_wanted(id: &str, h: HWND, title: &str) -> Result<()> {
+    if !win::is_window(h) {
+        bail!("{title:?} closed while the step waited for it, so nothing was done; take a screenshot");
+    }
+    crate::recipes::halted(id).map_or(Ok(()), |why| Err(anyhow!("nothing was done: {why}")))
+}
 
 /// Wait until the window's program takes input. What is sent to one that hangs is lost, or comes
-/// late and in the wrong place.
-fn awake(h: windows_sys::Win32::Foundation::HWND) -> Result<()> {
-    if win::wait_answer(h, BUSY) {
-        return Ok(());
+/// late and in the wrong place. True when that took a while.
+fn awake(id: &str, h: HWND) -> Result<bool> {
+    let (title, t0) = (win::title(win::root_of(h)), Instant::now());
+    while !win::wait_answer(h, Duration::ZERO) {
+        still_wanted(id, h, &title)?;
+        if t0.elapsed() >= BUSY {
+            bail!("{title:?} does not answer, so nothing was sent. If it is working, use wait_ready with a long timeout_ms and try again; if it hangs, workspace_kill_app ends it");
+        }
+        std::thread::sleep(Duration::from_millis(100));
     }
-    bail!("{:?} does not answer, so nothing was sent. If it is working, use wait_ready with a long timeout_ms and try again; if it hangs, workspace_kill_app ends it", win::title(win::root_of(h)))
+    Ok(t0.elapsed() > Duration::from_millis(100))
 }
 
-/// Wait until the window's program takes input, and refuse a window that a dialog holds: messages
-/// reach that too, and would do what no user can.
-fn ready(h: windows_sys::Win32::Foundation::HWND) -> Result<()> {
-    awake(h)?;
-    win::wait_free(h, BUSY);
-    win::held(h).map_or(Ok(()), |why| Err(anyhow!(why)))
+/// Wait until the window that a step means takes input, and refuse one that a dialog holds:
+/// messages reach that too, and would do what no user can. The only wait for a switched-off window,
+/// done once for a step. True when it took a while: things may have changed, so choose again.
+fn ready(id: &str, h: HWND) -> Result<bool> {
+    let top = win::root_of(h);
+    let title = win::title(top);
+    let (mut waited, t0) = (awake(id, h)?, Instant::now());
+    while !win::enabled(top) && win::dialog_of(top).is_none() && t0.elapsed() < FREE {
+        still_wanted(id, top, &title)?;
+        waited = true;
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    if waited {
+        still_wanted(id, top, &title)?;
+    }
+    win::held(top).map_or(Ok(waited), |why| Err(anyhow!(why)))
 }
 
 /// Give a control that was clicked the keyboard, or say that it did not take it: the next keys
 /// would go to the field that had it before. Never an error, as the click has been sent.
 fn give_focus(desktop: &str, control: isize) -> Result<Option<&'static str>> {
-    let h = control as windows_sys::Win32::Foundation::HWND;
+    let h = control as HWND;
     if !win::wait_answer(h, BUSY) && win::is_window(h) {
         return Ok(Some("the click was sent, and the program is busy since: use wait_ready before you type, and do not click again"));
     }
@@ -379,17 +417,51 @@ fn target(id: &str, step: &Value, ctx: &Ctx) -> Result<(ws::Manifest, win::Deskt
     Ok((m, d, w))
 }
 
-/// The window that keys and text are for. When the step names none and the last one waits for a
-/// dialog, that is the dialog, as it is for a user.
-fn keyboard_window(id: &str, step: &Value, ctx: &Ctx) -> Result<(ws::Manifest, win::Desktop, win::WinInfo)> {
-    let (m, d, mut w) = target(id, step, ctx)?;
-    let h = win::hwnd(w.window_id);
-    if !win::enabled(h) && window_match(step)?.is_empty() {
-        if let Some(dialog) = win::enabled_popup(h) {
-            w = win::info(dialog, 0);
-        }
+/// The window that keys and text are for, ready for them, and with the keyboard when the step names
+/// it: keys follow the thread, not the name.
+fn keyboard_window(id: &str, step: &Value, ctx: &Ctx, clipboard: bool) -> Result<(ws::Manifest, win::Desktop, win::WinInfo)> {
+    let (mut m, mut d, mut w, mut only) = keyboard_choice(id, step, ctx)?;
+    if ready(id, win::hwnd(w.window_id))? {
+        (m, d, w, only) = keyboard_choice(id, step, ctx)?;
+        ready(id, win::hwnd(w.window_id))?;
+    }
+    // Text goes into and comes out of a page of a workspace browser without the keyboard.
+    if !clipboard || browser_of(&m, &w).is_none() {
+        give_keyboard(&m, &w, step, only || ctx.last_window == Some(w.window_id))?;
     }
     Ok((m, d, w))
+}
+
+/// The window that keys and text are for, and whether it is the only one that the step can mean.
+/// When the step names none and the last one waits for a dialog, that is the dialog, as it is for a
+/// user. Of several that fit, it is the one that has the keyboard, or was used last: a program's
+/// palettes always lie above its main window.
+fn keyboard_choice(id: &str, step: &Value, ctx: &Ctx) -> Result<(ws::Manifest, win::Desktop, win::WinInfo, bool)> {
+    let wm = window_match(step)?;
+    if wm.is_empty() {
+        let (m, d, mut w) = target(id, step, ctx)?;
+        let h = win::hwnd(w.window_id);
+        if let Some(dialog) = Some(h).filter(|h| !win::enabled(*h)).and_then(win::dialog_of) {
+            w = win::info(dialog, 0);
+        }
+        return Ok((m, d, w, true));
+    }
+    let (m, d) = ws::open(id)?;
+    let mut found = ws::find_windows(&m, &d, &wm)?;
+    let passed_over = |h: HWND| win::off_screen(h) || (wm.class_contains.is_none() && win::is_popup(h));
+    found.sort_by_key(|w| {
+        let h = win::hwnd(w.window_id);
+        let has_keyboard = match win::focused(h).map(win::root_of).filter(|r| !win::off_screen(*r)) {
+            Some(r) => r == h,
+            None => ctx.last_window == Some(w.window_id),
+        };
+        (!win::enabled(h), !has_keyboard, passed_over(h))
+    });
+    let only = found.iter().map(|w| win::hwnd(w.window_id)).filter(|h| win::enabled(*h) && !passed_over(*h)).count() < 2;
+    match found.into_iter().next() {
+        Some(w) => Ok((m, d, w, only)),
+        None => ws::resolve(&m, &d, &wm).map(|w| (m, d, w, true)),
+    }
 }
 
 /// The windows to look for a control in, best first: an open menu, the window that the step means,
@@ -439,21 +511,20 @@ fn find_first(desktop: &str, windows: &[i64], own: i64, step: &Value, max_nodes:
     Ok(none)
 }
 
-fn ready_for_keys(m: &ws::Manifest, w: &win::WinInfo, step: &Value) -> Result<()> {
-    ready(win::hwnd(w.window_id))?;
-    give_keyboard(m, w, step)
-}
-
-/// Give a window that the step names the keyboard when another window of the same thread has it:
-/// keys follow the thread, not the name. A box without a title bar that the window opened keeps
-/// it, and Revit's windows are seen to where its keys are sent.
-fn give_keyboard(m: &ws::Manifest, w: &win::WinInfo, step: &Value) -> Result<()> {
+/// Give a window that the step names the keyboard when another window of the same thread has it. A
+/// box without a title bar that the window opened keeps it. When several windows fit the name
+/// (sure=false) and none of them has it, nobody can say which one is meant.
+fn give_keyboard(m: &ws::Manifest, w: &win::WinInfo, step: &Value, sure: bool) -> Result<()> {
     let top = win::hwnd(w.window_id);
     let elsewhere = || Some(win::root_of(win::focus_of(top))).filter(|r| *r != top && win::has_caption(*r) && win::has_caption(top));
-    if window_match(step)?.is_empty() || elsewhere().is_none() || crate::look::is_revit(w) {
+    if window_match(step)?.is_empty() || elsewhere().is_none() {
         return Ok(());
     }
-    let raw = top as isize;
+    if !sure {
+        bail!("several windows fit, and none of them has the keyboard, so nothing was sent; name one by window_id or title_contains, or click into it first");
+    }
+    // Revit's main window hands the keyboard on to its drawing.
+    let raw = crate::look::canvases(top).first().copied().filter(|_| crate::look::is_revit(w)).unwrap_or(top) as isize;
     win::on_desktop(&m.desktop, move || win::focus_control(raw as _))?;
     match elsewhere() {
         Some(other) => bail!("{:?} did not take the keyboard from {:?}, so nothing was sent; click into it first", w.title, win::title(other)),
@@ -463,7 +534,7 @@ fn give_keyboard(m: &ws::Manifest, w: &win::WinInfo, step: &Value) -> Result<()>
 
 /// Where keys go: the focused control of the window; if nothing inside has focus, the control
 /// clicked last in that window.
-fn keyboard_target(m: &ws::Manifest, w: &win::WinInfo, ctx: &Ctx) -> Result<windows_sys::Win32::Foundation::HWND> {
+fn keyboard_target(m: &ws::Manifest, w: &win::WinInfo, ctx: &Ctx) -> Result<HWND> {
     let top = win::hwnd(w.window_id);
     let f = win::focus_of(top);
     if f == top {
@@ -491,7 +562,7 @@ pub fn run(id: &str, step: &Value, ctx: &mut Ctx, perms: &Permissions) -> Result
                 y += w.y;
             }
             if action != "move" {
-                reach(&d, named.as_ref(), x, y)?;
+                reach(id, &d, named.as_ref(), x, y)?;
             }
             ws::set_pointer(id, x, y);
             if action == "move" {
@@ -543,7 +614,7 @@ pub fn run(id: &str, step: &Value, ctx: &mut Ctx, perms: &Permissions) -> Result
             let named = named_window(id, step, ctx)?;
             let (ox, oy) = named.as_ref().map_or((0, 0), |w| (w.x, w.y));
             let (from, to) = ((g("x", "from_x", "x1")? + ox, g("y", "from_y", "y1")? + oy), (g("to_x", "to_x", "x2")? + ox, g("to_y", "to_y", "y2")? + oy));
-            reach(&d, named.as_ref(), from.0, from.1)?;
+            reach(id, &d, named.as_ref(), from.0, from.1)?;
             let (wid, steps) = (id.to_string(), i(step, "steps").unwrap_or(12).clamp(1, 200) as u32);
             let (top, t) = win::on_desktop(&m.desktop, move || ws::open(&wid).and_then(|(_, d)| win::post_drag(&d, from, to, steps)))??;
             // as after a click: the keys that follow a box selection belong to the drawing
@@ -572,7 +643,7 @@ pub fn run(id: &str, step: &Value, ctx: &mut Ctx, perms: &Permissions) -> Result
                 Some(other) => bail!("direction must be up, down, left or right, not {other:?}"),
                 None => (i(step, "clicks").unwrap_or(-3).clamp(-300, 300) as i32, false),
             };
-            reach(&d, named.as_ref(), x, y)?;
+            reach(id, &d, named.as_ref(), x, y)?;
             win::post_scroll(&d, x, y, clicks, horizontal)?;
             ws::set_pointer(id, x, y);
             json!({"scrolled": clicks, "horizontal": horizontal, "at": [x, y]})
@@ -582,15 +653,14 @@ pub fn run(id: &str, step: &Value, ctx: &mut Ctx, perms: &Permissions) -> Result
         "terminal_input" => crate::term::input(id, step)?,
         // "keys" with a chord such as "ctrl+w" is one key press, not a run of letters.
         act @ ("key" | "keys") if act == "key" || s(step, "keys").is_some_and(is_chord) => {
-            let (_m, _d, w) = keyboard_window(id, step, ctx)?;
             let raw = s(step, act).ok_or_else(|| anyhow!("key needs \"key\""))?;
             let (key, code, mut mods) = chord(raw)?;
             mods.extend(modifiers(step)?);
             // Copy, cut and paste chords never reach the app: they would use the user's clipboard.
             if let Some(op) = clipboard_chord(key, &mods) {
-                return clipboard_shortcut(id, step, ctx, op, &_m, &w);
+                return clipboard_shortcut(id, step, ctx, op);
             }
-            ready_for_keys(&_m, &w, step)?;
+            let (_m, _d, w) = keyboard_window(id, step, ctx, false)?;
             let mut tgt = keyboard_target(&_m, &w, ctx)? as isize;
             // A chord such as Ctrl+S is lost without a word when nothing inside Revit's main window
             // has the keyboard, or its "export complete" notice has it: give it to the drawing.
@@ -613,13 +683,12 @@ pub fn run(id: &str, step: &Value, ctx: &mut Ctx, perms: &Permissions) -> Result
         }
         "keys" => {
             // A run of plain keys, such as a Revit shortcut "VG" or "ZF".
-            let (_m, _d, mut w) = keyboard_window(id, step, ctx)?;
+            let (_m, _d, mut w) = keyboard_window(id, step, ctx, false)?;
             let seq = s(step, "keys").ok_or_else(|| anyhow!("keys needs \"keys\""))?;
             plain_run(step)?;
             if seq.chars().all(|c| c.is_ascii_alphabetic()) {
                 w = main_of_panel(step, &_d, w);
             }
-            ready_for_keys(&_m, &w, step)?;
             let mut tgt = keyboard_target(&_m, &w, ctx)?;
             let revit = crate::look::is_revit(&w);
             // One to three letters for Revit's main window are a command: they go to the drawing,
@@ -642,9 +711,8 @@ pub fn run(id: &str, step: &Value, ctx: &mut Ctx, perms: &Permissions) -> Result
             json!({"keys": seq, "window": w.title, "shortcut": shortcut})
         }
         "type" | "type_text" => {
-            let (_m, _d, w) = keyboard_window(id, step, ctx)?;
             let text = s(step, "text").ok_or_else(|| anyhow!("type needs \"text\""))?;
-            ready_for_keys(&_m, &w, step)?;
+            let (_m, _d, w) = keyboard_window(id, step, ctx, false)?;
             let t = win::focus_of(keyboard_target(&_m, &w, ctx)?);
             // The first digit typed over Revit's drawing opens a small box for the length, and the
             // rest belongs in that box.
@@ -663,9 +731,8 @@ pub fn run(id: &str, step: &Value, ctx: &mut Ctx, perms: &Permissions) -> Result
             json!({"typed_chars": text.chars().count(), "to_class": win::class(t)})
         }
         "set_text" => {
-            let (_m, _d, w) = keyboard_window(id, step, ctx)?;
             let text = s(step, "text").ok_or_else(|| anyhow!("set_text needs \"text\""))?;
-            ready_for_keys(&_m, &w, step)?;
+            let (_m, _d, w) = keyboard_window(id, step, ctx, false)?;
             let t = win::focus_of(keyboard_target(&_m, &w, ctx)?);
             if !win::enter_text(t, text) {
                 bail!("the focused control ({}) did not take WM_SETTEXT; use ui_set_value or type", win::class(t));
@@ -702,8 +769,12 @@ pub fn run(id: &str, step: &Value, ctx: &mut Ctx, perms: &Permissions) -> Result
             let w = found.ok_or_else(|| anyhow!("no window"))?;
             ctx.last_window = Some(w.window_id);
             let mut out = json!({"ready_after_ms": ms, "window": w.title});
-            if !win::enabled(win::hwnd(w.window_id)) {
-                out["dialog_open"] = json!(true);
+            let h = win::hwnd(w.window_id);
+            if !win::enabled(h) {
+                match win::dialog_of(h) {
+                    Some(dialog) => (out["dialog_open"], out["dialog"]) = (json!(true), json!(win::title(dialog))),
+                    None => out["switched_off"] = json!(true),
+                }
             }
             out
         }
@@ -715,6 +786,9 @@ pub fn run(id: &str, step: &Value, ctx: &mut Ctx, perms: &Permissions) -> Result
                 (None, Some(name)) => (name, false),
                 _ => bail!("command needs \"name\", for example \"Project Information\", or \"id\", for example \"ID_EXPORT_PDF\""),
             };
+            if crate::look::is_revit(&w) {
+                ready(id, win::hwnd(w.window_id))?;
+            }
             run_command(&m, &w, what, exact, ctx)?
         }
         "wait_window" => {
@@ -740,7 +814,7 @@ pub fn run(id: &str, step: &Value, ctx: &mut Ctx, perms: &Permissions) -> Result
         }
         "focus_window" => {
             let (_m, _d, w) = target(id, step, ctx)?;
-            awake(win::hwnd(w.window_id))?;
+            awake(id, win::hwnd(w.window_id))?;
             win::activate(win::hwnd(w.window_id));
             ctx.last_window = Some(w.window_id);
             json!({"focused": w.title})
@@ -846,10 +920,18 @@ pub fn run(id: &str, step: &Value, ctx: &mut Ctx, perms: &Permissions) -> Result
         }
         "ui_invoke" | "ui_set_value" | "ui_read" | "ui_focus" | "ui_find" => {
             let _t_ui = Instant::now();
-            let (m, d, w) = target(id, step, ctx)?;
+            let (m, d, mut w) = target(id, step, ctx)?;
             let depth = i(step, "max_depth").unwrap_or(30) as usize;
-            awake(win::hwnd(w.window_id))?;
-            let windows = ui_windows(&d, step, &w)?;
+            let h = win::hwnd(w.window_id);
+            let mut windows = ui_windows(&d, step, &w)?;
+            // A box without a title bar that holds the window is searched with it.
+            let own_box = || !win::enabled(h) && win::dialog_of(h).is_some_and(|b| windows.contains(&(b as i64)));
+            if !matches!(action.as_str(), "ui_invoke" | "ui_set_value") || own_box() {
+                awake(id, h)?;
+            } else if ready(id, h)? {
+                w = target(id, step, ctx)?.2;
+                windows = ui_windows(&d, step, &w)?;
+            }
             ctx.last_window = Some(w.window_id);
             // Finding a ribbon button by its id takes a minute or two in a large project. The
             // same command by the user's own shortcut takes none. Shortcuts need a drawing view.
@@ -1105,19 +1187,13 @@ pub fn clipboard_chord(key: &str, mods: &[u16]) -> Option<&'static str> {
 /// other control through UI Automation's TextPattern. With cut, the selection is also deleted.
 /// Returns the text and the route taken.
 fn read_selection(id: &str, ctx: &mut Ctx, m: &ws::Manifest, w: &win::WinInfo, cut: bool) -> Result<(String, &'static str, Option<String>)> {
-    if cut {
-        win::wait_free(win::hwnd(w.window_id), BUSY);
-        if let Some(why) = win::held(win::hwnd(w.window_id)) {
-            bail!("{why}");
-        }
-    }
     // A cut deletes only a selection the private clipboard can hold: not empty, at most 64 KiB.
     let fits = |t: &str| !t.is_empty() && t.len() <= ws::CLIPBOARD_MAX;
     if let Some(browser) = browser_of(m, w) {
         let (t, deleted) = crate::browser::selection(id, &browser, cut, ws::CLIPBOARD_MAX)?;
         return Ok((t, if cut && deleted { "browser_selection+delete" } else { "browser_selection" }, None));
     }
-    awake(win::hwnd(w.window_id))?;
+    awake(id, win::hwnd(w.window_id))?;
     let t = win::focus_of(keyboard_target(m, w, ctx)?);
     let cls = win::class(t);
     let lc = cls.to_ascii_lowercase();
@@ -1147,26 +1223,21 @@ fn read_selection(id: &str, ctx: &mut Ctx, m: &ws::Manifest, w: &win::WinInfo, c
 /// Ctrl+C / Ctrl+X / Ctrl+V and their Insert/Delete forms, handled with the workspace's private
 /// clipboard: copy and cut store the selection there, paste inserts it. If the selection cannot
 /// be read, nothing is sent and the step fails.
-fn clipboard_shortcut(id: &str, step: &Value, ctx: &mut Ctx, op: &str, m: &ws::Manifest, w: &win::WinInfo) -> Result<Value> {
-    ctx.last_window = Some(w.window_id);
+fn clipboard_shortcut(id: &str, step: &Value, ctx: &mut Ctx, op: &str) -> Result<Value> {
     if op == "paste" {
-        let mut p = json!({"action": "paste"});
-        if !window_match(step)?.is_empty() {
-            p["window_id"] = json!(w.window_id);
-        }
-        if let Some(method) = s(step, "method") {
-            p["method"] = json!(method);
-        }
-        let mut r = paste(id, &p, ctx)?;
+        let mut r = paste(id, step, ctx)?;
         r["shortcut"] = json!("paste");
         r["route"] = r["method"].clone();
         r["clipboard"] = json!("workspace (private); the user's clipboard was not used");
         return Ok(r);
     }
-    if win::enabled(win::hwnd(w.window_id)) && browser_of(m, w).is_none() {
-        give_keyboard(m, w, step)?;
-    }
-    let (text, route, class) = read_selection(id, ctx, m, w, op == "cut").map_err(|e| anyhow!("{op} was not sent: the selection could not be read without the user's clipboard ({e})"))?;
+    // Text can be copied from a window that a dialog holds.
+    let (m, _d, w) = match keyboard_choice(id, step, ctx)? {
+        (m, d, w, _) if op == "copy" && !win::enabled(win::hwnd(w.window_id)) => (m, d, w),
+        _ => keyboard_window(id, step, ctx, true)?,
+    };
+    ctx.last_window = Some(w.window_id);
+    let (text, route, class) = read_selection(id, ctx, &m, &w, op == "cut").map_err(|e| anyhow!("{op} was not sent: the selection could not be read without the user's clipboard ({e})"))?;
     if text.is_empty() {
         bail!("{op} was not sent: nothing is selected in the focused control (the workspace clipboard is unchanged)");
     }
@@ -1201,12 +1272,8 @@ fn paste(id: &str, step: &Value, ctx: &mut Ctx) -> Result<Value> {
     if given.is_some() {
         std::fs::write(ws::clipboard_path(id), &text)?;
     }
-    let (m, _d, w) = keyboard_window(id, step, ctx)?;
+    let (m, _d, w) = keyboard_window(id, step, ctx, true)?;
     ctx.last_window = Some(w.window_id);
-    win::wait_free(win::hwnd(w.window_id), BUSY);
-    if let Some(why) = win::held(win::hwnd(w.window_id)) {
-        bail!("{why}");
-    }
     let wanted = s(step, "method").unwrap_or("auto");
     let browser = browser_of(&m, &w);
     if wanted == "browser" && browser.is_none() {
@@ -1216,8 +1283,6 @@ fn paste(id: &str, step: &Value, ctx: &mut Ctx) -> Result<Value> {
         let r = crate::browser::insert_text(id, &browser, &text)?;
         return Ok(json!({"pasted_chars": text.chars().count(), "method": "browser_insert_text", "detail": r, "window": w.title}));
     }
-    awake(win::hwnd(w.window_id))?;
-    give_keyboard(&m, &w, step)?;
     let t = win::focus_of(keyboard_target(&m, &w, ctx)?);
     let cls = win::class(t).to_ascii_lowercase();
     // Edit, RichEdit and their superclasses (WinForms TextBox is WindowsForms10.EDIT.*).
@@ -1647,7 +1712,7 @@ mod tests {
             let (h, soon) = (win::hwnd(owner), || std::thread::sleep(Duration::from_millis(200)));
             let part = |class: &str| win::children(h).into_iter().find(|c| win::class(*c).eq_ignore_ascii_case(class)).unwrap();
             let (button, field) = (part("BUTTON"), part("EDIT"));
-            let dialog = win::enabled_popup(h).expect("no dialog");
+            let dialog = win::dialog_of(h).expect("no dialog");
             let answer = win::children(dialog)[0];
             let r = win::rect(button);
             let (x, y) = ((r.left + r.right) / 2, (r.top + r.bottom) / 2);
@@ -1713,7 +1778,7 @@ mod tests {
         let (id, busy, other) = (ws.id.clone(), busy.hwnd as i64, (other.hwnd as i64, other, busy));
         win::on_desktop(&ws.desktop(), move || {
             unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow(win::hwnd(busy), 0) };
-            assert_eq!(win::enabled_popup(win::hwnd(busy)), None);
+            assert_eq!(win::dialog_of(win::hwnd(busy)), None);
             let go = |s: Value| run(&id, &s, &mut Ctx { last_window: Some(busy), ..Default::default() }, &Permissions::default());
             for step in [json!({"action": "key", "key": "a"}), json!({"action": "keys", "keys": "ab"}), json!({"action": "type", "text": "x"}), json!({"action": "set_text", "text": "x"}), json!({"action": "paste", "text": "x"})] {
                 let r = go(step.clone());
@@ -1732,6 +1797,201 @@ mod tests {
             }
         })
         .unwrap();
+    }
+
+    /// Panes of one thread, as the windows of a program are, and what to do with them.
+    fn with_panes(name: &str, open: impl FnOnce() -> Vec<isize> + Send + 'static, f: impl FnOnce(String, Vec<HWND>) + Send + 'static) {
+        use crate::testkit::{Window, Workspace};
+        let ws = Workspace::start(name);
+        let (tx, panes) = std::sync::mpsc::channel();
+        let _thread = Window::with(&ws.desktop(), "Behind", true, move |_| tx.send(open()).unwrap());
+        let (id, panes) = (ws.id.clone(), panes.recv().unwrap());
+        // New windows take the keyboard one after the other, once their thread gets to it. Wait
+        // until it stays where it is.
+        win::on_desktop(&ws.desktop(), move || {
+            let panes: Vec<HWND> = panes.into_iter().map(|h| h as HWND).collect();
+            let (mut same, mut had) = (0, None);
+            for _ in 0..60 {
+                std::thread::sleep(Duration::from_millis(50));
+                let has = win::focused(panes[0]);
+                same = if has.is_some() && has == had { same + 1 } else { 0 };
+                had = has;
+                if same == 10 {
+                    break;
+                }
+            }
+            f(id, panes)
+        })
+        .unwrap();
+    }
+
+    fn switch(h: HWND, on: bool) {
+        unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow(h, on as i32) };
+    }
+
+    /// Do it to a window a moment from now, while a step waits.
+    fn soon(h: HWND, f: impl FnOnce(HWND) + Send + 'static) -> std::thread::JoinHandle<()> {
+        let h = h as isize;
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            f(h as HWND)
+        })
+    }
+
+    fn field(h: HWND) -> HWND {
+        win::children(h)[0]
+    }
+
+    /// The text of the panes' fields, once what was posted has arrived.
+    fn texts(panes: &[HWND]) -> Vec<String> {
+        std::thread::sleep(Duration::from_millis(200));
+        panes.iter().map(|h| win::get_text(field(*h))).collect()
+    }
+
+    #[test]
+    fn a_dialog_is_found_from_every_window_that_it_holds() {
+        use crate::testkit::pane;
+        let open = || {
+            let main = pane("Main", (10, 10), 0, true);
+            vec![main, pane("Palette", (10, 150), main, true), pane("Question", (10, 300), main, true)]
+        };
+        with_panes("sibling", open, |id, p| {
+            let go = |s: Value| run(&id, &s, &mut Ctx { last_window: Some(p[1] as i64), ..Default::default() }, &Permissions::default());
+            p[..2].iter().for_each(|h| switch(*h, false));
+            assert_eq!((win::dialog_of(p[0]), win::dialog_of(p[1])), (Some(p[2]), Some(p[2])));
+            win::focus_control(field(p[2]));
+            // The step before was in the palette.
+            go(json!({"action": "type", "text": "x"})).unwrap();
+            let t0 = Instant::now();
+            for step in [json!({"action": "key", "key": "a", "window_id": p[1] as i64}), json!({"action": "click", "x": 50, "y": 200})] {
+                let e = go(step.clone()).unwrap_err().to_string();
+                assert!(e.contains(r#"its dialog "Question" is open"#), "{step}: {e}");
+            }
+            assert!(t0.elapsed() < FREE, "it waited for a dialog that only the user can answer");
+            let t = texts(&p);
+            assert_eq!((&t[0], &t[1], t[2].len()), (&"Main".to_string(), &"Palette".to_string(), 9), "{t:?}");
+            // A palette that its main window does not hold off waits for nothing in the other one.
+            switch(p[0], true);
+            assert_eq!(win::dialog_of(p[1]), None);
+        });
+        with_panes("noowner", || vec![pane("Main", (10, 10), 0, true), pane("Alone", (10, 150), 0, true), pane("Other", (10, 300), 0, true)], |_, p| {
+            switch(p[0], false);
+            assert_eq!(win::dialog_of(p[0]), None, "two windows are open, so neither looks like a dialog");
+            switch(p[2], false);
+            assert_eq!(win::dialog_of(p[0]), Some(p[1]));
+        });
+        if crate::testkit::on_wine() {
+            println!("skipped: Wine does not know which popup of a window is switched on");
+            return;
+        }
+        let open = || {
+            let main = pane("Main", (10, 10), 0, true);
+            vec![main, pane("Bare", (10, 150), main, false)]
+        };
+        with_panes("bare", open, |_, p| {
+            switch(p[0], false);
+            assert_eq!(win::dialog_of(p[0]), Some(p[1]), "a dialog without a title bar may look like a menu");
+        });
+    }
+
+    #[test]
+    fn a_wait_ends_with_the_window_and_what_was_chosen_is_looked_at_again() {
+        use crate::testkit::{on_wine, pane, Window};
+        let open = || ["One", "Two", "Three"].iter().enumerate().map(|(i, t)| pane(t, (10, 10 + 150 * i as i32), 0, true)).collect();
+        with_panes("closes", open, |id, p| {
+            let go = |s: Value| run(&id, &s, &mut Ctx::default(), &Permissions::default());
+            // Cut, for a window that is switched off while the other has the keyboard and a selection.
+            let (one, two) = (p[0] as i64, p[1] as i64);
+            let select = |h: HWND| unsafe { windows_sys::Win32::UI::WindowsAndMessaging::SendMessageW(field(h), 0x00B1, 0, -1) };
+            p.iter().for_each(|h| assert_eq!(select(*h), 1));
+            win::focus_control(field(p[1]));
+            switch(p[0], false);
+            let back = soon(p[0], |h| switch(h, true));
+            let clicked = Some(field(p[0]) as i64);
+            let r = run(&id, &json!({"action": "key", "key": "ctrl+x", "window_id": one}), &mut Ctx { last_control: clicked, ..Default::default() }, &Permissions::default());
+            back.join().unwrap();
+            assert_eq!(texts(&p)[..2], ["", "Two"], "{r:?}");
+
+            // Stopped by the user while the step waits: nothing is sent afterwards.
+            p.iter().for_each(|h| switch(*h, false));
+            let ws = id.clone();
+            let back = soon(p[1], move |h| {
+                let mut m = ws::load(&ws).unwrap();
+                m.stopped = true;
+                ws::save(&m).unwrap();
+                std::thread::sleep(Duration::from_millis(200));
+                switch(h, true)
+            });
+            let e = go(json!({"action": "type", "text": "late", "window_id": two})).unwrap_err().to_string();
+            back.join().unwrap();
+            assert!(e.contains("nothing was done: ") && e.contains("stopped"), "{e}");
+            assert_eq!(texts(&p)[1], "Two");
+            let mut m = ws::load(&id).unwrap();
+            m.stopped = false;
+            ws::save(&m).unwrap();
+
+            // Another window comes over the place of the click.
+            let (ws, r) = (ws::load(&id).unwrap().desktop, win::rect(p[1]));
+            switch(p[1], false);
+            let back = soon(p[1], move |h| {
+                let over = Window::with(&ws, "Result", true, move |_| assert!(win::raise(pane("Result", (r.left, r.top), 0, true) as HWND)));
+                switch(h, true);
+                std::thread::sleep(Duration::from_millis(400));
+                drop(over);
+            });
+            let e = go(json!({"action": "click", "x": r.left + 50, "y": r.top + 70})).map(|r| r.to_string()).unwrap_or_else(|e| e.to_string());
+            back.join().unwrap();
+            assert!(e.contains("came over"), "{e}");
+
+            // The window closes: the step says so, and does not wait for the rest of the time.
+            switch(p[1], false);
+            let (t0, back) = (Instant::now(), soon(p[1], |h| assert!(win::close_window(h))));
+            let e = go(json!({"action": "type", "text": "x", "window_id": two})).unwrap_err().to_string();
+            back.join().unwrap();
+            assert!(e.contains(r#""Two" closed"#) && t0.elapsed() < FREE, "after {:?}: {e}", t0.elapsed());
+        });
+        // A name that no control has, with a dialog open and the program's bars switched off.
+        let open = || {
+            let main = pane("Main", (10, 10), 0, true);
+            let bars = (0..6).map(|i| pane("Bar", (300, 10 + 80 * i), 0, false));
+            [main].into_iter().chain(bars).chain([pane("Question", (10, 300), main, true)]).collect()
+        };
+        with_panes("bars", open, |id, p| {
+            p[..7].iter().for_each(|h| switch(*h, false));
+            let t0 = Instant::now();
+            let e = run(&id, &json!({"action": "ui_invoke", "name": "Okay", "title_contains": "Question"}), &mut Ctx::default(), &Permissions::default()).unwrap_err().to_string();
+            assert!(on_wine() || e.contains("no element matches"), "{e}");
+            assert!(t0.elapsed() < FREE * 4, "it waited for each bar: {:?}", t0.elapsed());
+        });
+    }
+
+    #[test]
+    fn a_program_with_a_palette_open_keeps_the_keyboard_where_it_is() {
+        use crate::testkit::pane;
+        let open = || {
+            let main = pane("House", (10, 10), 0, true);
+            // The last one is parked outside the screen, as helper windows are.
+            vec![main, pane("Browser - House", (10, 150), main, true), pane("Third", (10, 300), 0, true), pane("Monitor", (-9000, 0), 0, true)]
+        };
+        with_panes("palette", open, |id, p| {
+            let go = |s: Value, last: Option<HWND>| run(&id, &s, &mut Ctx { last_window: last.map(|h| h as i64), ..Default::default() }, &Permissions::default());
+            let pid = std::process::id();
+            win::focus_control(field(p[0]));
+            go(json!({"action": "type", "text": "1", "window": {"pid": pid}}), None).unwrap();
+            go(json!({"action": "paste", "text": "2", "window": {"title_contains": "house"}}), None).unwrap();
+            // The keyboard is with a window that nobody sees: the one used last is meant.
+            win::focus_control(field(p[3]));
+            go(json!({"action": "type", "text": "3", "window": {"pid": pid}}), Some(p[0])).unwrap();
+            // It is with a window that does not fit, and two others do.
+            win::focus_control(field(p[2]));
+            let e = go(json!({"action": "type", "text": "4", "window": {"title_contains": "house"}}), None).unwrap_err().to_string();
+            assert!(e.contains("several windows fit"), "{e}");
+            // One that means a single window gets it.
+            go(json!({"action": "type", "text": "5", "window": {"title_contains": "browser"}}), None).unwrap();
+            let t = texts(&p);
+            let got: Vec<String> = t.iter().map(|t| t.chars().filter(char::is_ascii_digit).collect()).collect();
+            assert_eq!((got[0].len(), got[1].as_str(), got[2].as_str(), got[3].as_str()), (3, "5", "", ""), "{t:?}");
+        });
     }
 
     #[test]

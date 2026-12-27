@@ -124,6 +124,11 @@ impl Window {
     /// which has One (4), and Help with About (3). One of the class "Holds" has a button (7) and a
     /// field with "old" (8), and waits for its dialog "Really?", which has a field too.
     pub fn open(desktop: &str, class: &str, answers: bool) -> Window {
+        Self::with(desktop, class, answers, |_| {})
+    }
+
+    /// And do more on the thread of the window, such as opening others with `pane`.
+    pub fn with(desktop: &str, class: &str, answers: bool, more: impl FnOnce(HWND) + Send + 'static) -> Window {
         let (tx, rx) = mpsc::channel();
         let stop = Arc::new(AtomicBool::new(false));
         let (name, class, done) = (desktop.to_string(), win::wide(class), stop.clone());
@@ -158,6 +163,7 @@ impl Window {
                     EnableWindow(h, 0);
                     child("EDIT", "", 20, 9, dialog);
                 }
+                more(h);
                 tx.send(h as isize).unwrap();
                 while !done.load(Ordering::SeqCst) {
                     let mut m: MSG = std::mem::zeroed();
@@ -176,6 +182,30 @@ impl Window {
 
     pub fn handle(&self) -> HWND {
         self.hwnd as HWND
+    }
+}
+
+unsafe extern "system" fn has_one_field(h: HWND, m: u32, w: usize, l: isize) -> isize {
+    if m == WM_CHAR {
+        return PostMessageW(GetDlgItem(h, 8), m, w, l) as isize;
+    }
+    DefWindowProcW(h, m, w, l)
+}
+
+/// A 200 x 100 window of the class "Pane" with a field that holds its title; letters for the window
+/// go to that field. owner is 0 for none. Without `bar` it has no title bar and shows as a tooltip
+/// does.
+pub fn pane(title: &str, (x, y): (i32, i32), owner: isize, bar: bool) -> isize {
+    unsafe {
+        let mut c: WNDCLASSW = std::mem::zeroed();
+        let (null, class) = (std::ptr::null_mut(), win::wide("Pane"));
+        c.lpfnWndProc = Some(has_one_field);
+        c.lpszClassName = class.as_ptr();
+        RegisterClassW(&c);
+        let (style, ex) = if bar { (WS_CAPTION, 0) } else { (0, WS_EX_NOACTIVATE) };
+        let h = CreateWindowExW(ex, class.as_ptr(), win::wide(title).as_ptr(), WS_POPUP | WS_VISIBLE | style, x, y, 200, 100, owner as _, null, null, std::ptr::null());
+        CreateWindowExW(0, win::wide("EDIT").as_ptr(), win::wide(title).as_ptr(), WS_CHILD | WS_VISIBLE, 10, 10, 180, 25, h, 8 as _, null, std::ptr::null());
+        h as isize
     }
 }
 

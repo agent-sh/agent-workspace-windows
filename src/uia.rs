@@ -693,7 +693,7 @@ pub fn invoke(desktop: &str, hwnd: i64, sel: Selector, max_depth: usize) -> Resu
         };
         // A short while for the answer of those that do give one.
         if held.get_or_insert_with(Instant::now).elapsed() > Duration::from_millis(400) {
-            let Some(dialog) = win::enabled_popup(*h).map(win::title) else {
+            let Some(dialog) = win::dialog_of(*h).map(win::title) else {
                 return Ok(json!({"done": "invoke", "element": n, "note": "it was pressed, and its window takes no input now: the program is at work, or shows a dialog. Take a screenshot"}));
             };
             return Ok(json!({"done": "invoke", "element": n, "dialog": dialog, "note": "it opened a dialog, and the program waits for that; if workspace_ui_* steps cannot reach the dialog, answer it with a key or a click"}));
@@ -710,7 +710,6 @@ fn takes_bm_click(control_type: &str, class_name: &str) -> bool {
 fn invoke_and_wait(desktop: &str, hwnd: i64, sel: Selector, max_depth: usize, pressing: impl Fn(&Node) + Send + 'static) -> Result<Value> {
     let d = win::open_desktop(desktop)?;
     on_desktop(desktop, move |auto| {
-        win::wait_free(win::hwnd(hwnd), crate::actions::BUSY);
         let t0 = Instant::now();
         let (e, n) = pick(auto, hwnd, &sel, max_depth)?;
         let find_ms = t0.elapsed().as_millis() as u64;
@@ -773,7 +772,6 @@ fn invoke_and_wait(desktop: &str, hwnd: i64, sel: Selector, max_depth: usize, pr
 
 pub fn set_value(desktop: &str, hwnd: i64, sel: Selector, value: String, max_depth: usize) -> Result<Value> {
     on_desktop(desktop, move |auto| {
-        win::wait_free(win::hwnd(hwnd), crate::actions::BUSY);
         let (e, n) = pick(auto, hwnd, &sel, max_depth)?;
         takes_input(hwnd, &n)?;
         // Classic Win32 edit boxes: window messages are instant; UIA SetValue waits on the dialog.

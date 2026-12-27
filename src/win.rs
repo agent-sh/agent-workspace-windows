@@ -543,9 +543,12 @@ pub fn shown(h: HWND) -> bool {
     unsafe { IsWindowVisible(h) != 0 }
 }
 
+fn owner(h: HWND) -> Option<HWND> {
+    Some(unsafe { GetWindow(h, GW_OWNER) }).filter(|o| !o.is_null())
+}
+
 /// Whether the owner of this window, or an owner of that one, is `main`.
 fn owned_by(h: HWND, main: HWND) -> bool {
-    let owner = |h: HWND| Some(unsafe { GetWindow(h, GW_OWNER) }).filter(|o| !o.is_null());
     std::iter::successors(owner(h), |up| owner(*up)).take(8).any(|up| root_of(up) == main)
 }
 
@@ -559,22 +562,51 @@ pub fn belongs_to(h: HWND, main: HWND) -> bool {
     owned_by(h, main) || children(main).into_iter().any(|c| window_pid(c).0 == pid)
 }
 
+fn is_menu(h: HWND) -> bool {
+    matches!(class(h).as_str(), "#32768" | "ComboLBox" | "tooltips_class32")
+}
+
 /// A menu, a drop-down list or a tooltip: a window that comes and goes over the one it belongs to.
 pub fn is_popup(h: HWND) -> bool {
     if has_caption(h) {
         return false;
     }
     let (style, ex) = unsafe { (GetClassLongW(h, GCL_STYLE), GetWindowLongW(h, GWL_EXSTYLE) as u32) };
-    matches!(class(h).as_str(), "#32768" | "ComboLBox" | "tooltips_class32") || style & CS_DROPSHADOW != 0 || ex & (WS_EX_NOACTIVATE | WS_EX_TRANSPARENT) != 0
+    is_menu(h) || style & CS_DROPSHADOW != 0 || ex & (WS_EX_NOACTIVATE | WS_EX_TRANSPARENT) != 0
 }
 
-/// The dialog that a window waits for: one that it owns. Another window of a program that is at
-/// work and has switched this one off is no dialog of it.
-pub fn enabled_popup(h: HWND) -> Option<HWND> {
+/// The window at the end of the owner chain: the main window for a dialog or a palette.
+fn main_of(h: HWND) -> HWND {
+    std::iter::successors(Some(root_of(h)), |up| owner(*up).map(root_of)).take(8).last().unwrap_or(h)
+}
+
+/// The dialog that a switched-off window waits for, best guess first: one that it owns, one of the
+/// same main window (a palette is switched off with that), or one without an owner that has all the
+/// other windows of its thread switched off. Another main window of a program that is at work is
+/// none of these.
+pub fn dialog_of(h: HWND) -> Option<HWND> {
+    let (top, main) = (root_of(h), main_of(h));
     let after = |h: HWND, which| Some(unsafe { GetWindow(h, which) }).filter(|n| !n.is_null());
-    let all = std::iter::successors(after(h, GW_HWNDFIRST), |n| after(*n, GW_HWNDNEXT)).take(5000);
-    let own: Vec<HWND> = all.filter(|n| shown(*n) && enabled(*n) && !is_popup(*n) && owned_by(*n, h)).collect();
-    own.iter().find(|n| has_caption(**n)).or(own.first()).copied()
+    let all: Vec<HWND> = std::iter::successors(after(top, GW_HWNDFIRST), |n| after(*n, GW_HWNDNEXT)).take(5000).filter(|n| *n != top && shown(*n)).collect();
+    let open: Vec<HWND> = all.iter().copied().filter(|n| enabled(*n)).collect();
+    let titled = |of: HWND| open.iter().copied().find(|n| has_caption(*n) && owned_by(*n, of));
+    // One without a title bar may look like a menu, so Windows' own answer counts. It also names
+    // helpers that nobody sees.
+    let bare = |of: HWND| after(of, GW_ENABLEDPOPUP).filter(|n| open.contains(n) && !is_menu(*n)).or_else(|| open.iter().copied().find(|n| !is_popup(*n) && owned_by(*n, of)));
+    let held_with = main != top && !enabled(main);
+    titled(top).or_else(|| titled(main).filter(|_| held_with)).or_else(|| bare(top)).or_else(|| bare(main).filter(|_| held_with)).or_else(|| {
+        let thread = |n: HWND| window_pid(n).1;
+        let others_off = |d: HWND| all.iter().all(|n| *n == d || thread(*n) != thread(d) || !has_caption(*n) || !enabled(*n) || off_screen(*n));
+        let no_main_window = |d: HWND| unsafe { GetWindowLongW(d, GWL_STYLE) } as u32 & WS_MINIMIZEBOX == 0;
+        open.iter().copied().find(|d| owner(*d).is_none() && has_caption(*d) && thread(*d) == thread(top) && no_main_window(*d) && !off_screen(*d) && others_off(*d))
+    })
+}
+
+/// Wholly outside the desktop, where some programs park a helper window with a title bar.
+pub fn off_screen(h: HWND) -> bool {
+    let r = rect(h);
+    let (w, hh) = screen_size();
+    r.right <= 0 || r.bottom <= 0 || r.left >= w || r.top >= hh
 }
 
 /// A window with a title bar: a main window or a dialog, not a menu or a drop-down list.
@@ -587,24 +619,15 @@ pub fn enabled(h: HWND) -> bool {
     unsafe { IsWindowEnabled(h) != 0 }
 }
 
-/// Wait while a window is switched off with no dialog to answer: its program is at work, and gives
-/// it back when it is done.
-pub fn wait_free(h: HWND, time: Duration) {
-    let (top, t0) = (root_of(h), Instant::now());
-    while !enabled(top) && enabled_popup(top).is_none() && t0.elapsed() < time {
-        std::thread::sleep(Duration::from_millis(50));
-    }
-}
-
 /// Why a window takes no input from a user now: a dialog holds it, or its program switched it off.
 pub fn held(h: HWND) -> Option<String> {
     let top = root_of(h);
     if enabled(top) {
         return None;
     }
-    Some(match enabled_popup(top).map(title) {
+    Some(match dialog_of(top).map(title) {
         Some(dialog) => format!("{:?} takes no input while its dialog {dialog:?} is open, so nothing was done; answer the dialog first", title(top)),
-        None => format!("{:?} takes no input now, as its program is at work, so nothing was done; use wait_ready or take a screenshot. If another window of the program asks something, name that window", title(top)),
+        None => format!("{:?} takes no input now, as its program is at work, so nothing was done; take a screenshot, and try again when it is done. If another window of the program asks something, name that window", title(top)),
     })
 }
 
@@ -1305,14 +1328,16 @@ pub fn post_scroll(d: &Desktop, sx: i32, sy: i32, clicks: i32, horizontal: bool)
 
 /// The control that has keyboard focus in a window's thread, or the window itself.
 pub fn focus_of(h: HWND) -> HWND {
+    focused(h).unwrap_or(h)
+}
+
+/// The control that has keyboard focus in a window's thread, if one has it.
+pub fn focused(h: HWND) -> Option<HWND> {
     let (_, tid) = window_pid(h);
     let mut gi: GUITHREADINFO = unsafe { std::mem::zeroed() };
     gi.cbSize = std::mem::size_of::<GUITHREADINFO>() as u32;
-    if unsafe { GetGUIThreadInfo(tid, &mut gi) } != 0 && !gi.hwndFocus.is_null() {
-        gi.hwndFocus
-    } else {
-        h
-    }
+    let known = unsafe { GetGUIThreadInfo(tid, &mut gi) } != 0;
+    Some(gi.hwndFocus).filter(|f| known && !f.is_null())
 }
 
 /// Run f on a fresh thread attached to a desktop. Needed for anything that shares input state

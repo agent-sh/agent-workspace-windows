@@ -36,7 +36,8 @@ Never put deleting, overwriting files, or anything the user must approve into a 
 ## Web pages: the workspace browser
 
 - `workspace_open_browser` (Chrome when installed, else Edge) starts a browser inside the workspace on its own fresh profile. Never point `user_data_dir` at the user's own browser profile.
-- Read with `workspace_browser_snapshot` (text, links, and inputs with ready CSS selectors); act with `workspace_browser_navigate`, `workspace_browser_click` (selector, visible text, or viewport point), `workspace_browser_type` (`submit=true` presses Enter). Look with `workspace_browser_screenshot`: its pixels are the page viewport, the same numbers `viewport_x`/`viewport_y` take.
+- Read with `workspace_browser_snapshot` (text, links, and inputs with ready CSS selectors); act with `workspace_browser_navigate`, `workspace_browser_click` (selector, visible text, or viewport point), `workspace_browser_type` (`submit=true` presses Enter; in a list it picks the entry). Look with `workspace_browser_screenshot`: its pixels are the page viewport, the same numbers `viewport_x`/`viewport_y` take.
+- A box of the page (alert, confirm, "leave this page?") stops the page until it is answered. The step that opened it returns `dialog` with its text: press its button with `workspace_ui_invoke` in the browser window (`name="OK"`, `class_contains="Chrome_WidgetWin"`), and do not repeat the click.
 - In batches: `browser_navigate`, `browser_click`, `browser_type`, `browser_snapshot`, `browser_search_results`, `browser_screenshot`, `browser_open`. They work in recipes like any step.
 
 ## Terminals and command-line programs

@@ -94,7 +94,7 @@ The 2 s on UI Automation actions is Windows' own behaviour on a desktop that is 
 
 ## Build
 
-Version 0.4.0. Cross-compiled from Linux: `cargo build --release --target x86_64-pc-windows-gnu` (needs `mingw-w64`); unit tests run under Wine (`cargo test --target x86_64-pc-windows-gnu --no-run`, then run the test exe with `wine64`). CI builds on `windows-latest` with clippy `-D warnings` and `cargo test`; a `v*` tag builds the release exe and attaches it with a `.sha256` and the skill folder as a zip.
+Cross-compiled from Linux: `cargo build --release --target x86_64-pc-windows-gnu` (needs `mingw-w64`); unit tests run under Wine (`cargo test --target x86_64-pc-windows-gnu --no-run`, then run the test exe with `wine64`). CI builds on `windows-latest` with clippy `-D warnings` and `cargo test`; a `v*` tag builds the release exe and attaches it with a `.sha256` and the skill folder as a zip.
 
 ## Use
 

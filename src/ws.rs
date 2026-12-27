@@ -818,7 +818,10 @@ pub fn screenshot_with(id: &str, only: Option<&WindowMatch>, max_width: Option<u
 pub fn next_shot(id: &str, kind: &str) -> Result<PathBuf> {
     static LAST: AtomicU64 = AtomicU64::new(0);
     let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
-    let last = LAST.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |last| Some(now.max(last + 1))).unwrap_or(0);
+    let mut last = LAST.load(Ordering::SeqCst);
+    while let Err(newer) = LAST.compare_exchange(last, now.max(last + 1), Ordering::SeqCst, Ordering::SeqCst) {
+        last = newer;
+    }
     let sd = dir(id).join("screenshots");
     fs::create_dir_all(&sd)?;
     Ok(sd.join(format!("{}{kind}-{}.png", now.max(last + 1), std::process::id())))

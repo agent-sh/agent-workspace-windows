@@ -630,7 +630,7 @@ pub fn run(id: &str, step: &Value, ctx: &mut Ctx, perms: &Permissions) -> Result
                     break;
                 }
                 if t0.elapsed() > Duration::from_millis(timeout) {
-                    bail!("window still there after {timeout} ms");
+                    bail!("the window is still there after {timeout} ms; {}", ws::there_are(&d));
                 }
                 std::thread::sleep(Duration::from_millis(200));
             }
@@ -1465,6 +1465,10 @@ mod tests {
         assert_eq!(r["target_class"], "Below", "{r}");
         let e = step(window.hwnd as i64, 900).unwrap_err().to_string();
         assert!(e.contains("outside") && e.contains("300 x 200"), "{e}");
+        let id = ws.id.clone();
+        let gone = move || run(&id, &json!({"action": "wait_window_gone", "class_contains": "Below", "timeout_ms": 1}), &mut Ctx::default(), &Permissions::default());
+        let e = win::on_desktop(&ws.desktop(), gone).unwrap().unwrap_err().to_string();
+        assert!(e.contains("still there") && e.contains(r#""Above""#), "{e}");
     }
 
     #[test]

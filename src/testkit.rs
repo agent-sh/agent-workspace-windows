@@ -21,6 +21,11 @@ pub fn own_state() {
     ONCE.call_once(|| std::env::set_var("LOCALAPPDATA", std::env::temp_dir().join("agentws-tests")));
 }
 
+pub fn on_wine() -> bool {
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+    unsafe { GetProcAddress(GetModuleHandleA(c"ntdll.dll".as_ptr().cast()), c"wine_get_version".as_ptr().cast()).is_some() }
+}
+
 /// An empty folder that goes away with the test.
 pub struct Folder(pub PathBuf);
 

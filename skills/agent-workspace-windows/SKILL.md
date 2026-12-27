@@ -18,7 +18,7 @@ A desktop of your own on the user's PC. Apps you launch there stay off their scr
 Look once (`workspace_observe`), plan the next 3-15 steps you are sure of, run them in one `workspace_batch`, look at the one screenshot it returns. The batch stops at the first failing step and says which and why. A step with a field its action does not take is refused before anything runs, and so is a recipe saved with one: repair it with `recipe_save` and `replace=true`.
 
 Pick the fastest route per control:
-- **Keys** (about 70 ms): shortcuts (`{"action":"keys","keys":"VG"}`), `key` with modifiers (`ctrl+s`), Tab, Enter, Esc, Alt key tips. Works for WPF and classic apps.
+- **Keys** (about 70 ms): shortcuts (`{"action":"keys","keys":"VG"}`), `key` with modifiers (`ctrl+s`), Tab, Enter, Esc, and Alt keys for the menus of classic apps. Works for WPF and classic apps, but a plain WPF menu bar closes its menus again at once: use the shortcut of the command, or a button for it.
 - **Classic Win32 controls** (a few ms): `click` at coordinates, `type`, `ui_invoke` / `ui_set_value` on buttons and edit boxes (sent as window messages).
 - **UI Automation reads** (20-60 ms): `workspace_ui_tree`, `ui_find`, `ui_read` to locate and check controls.
 - **UI Automation actions on WPF** (about 2 s each, a Windows limit on hidden desktops): `ui_invoke`, `ui_set_value`. Use them when no key route exists.

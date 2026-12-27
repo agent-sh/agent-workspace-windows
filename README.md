@@ -53,7 +53,7 @@ A hidden Windows desktop that an AI agent controls over MCP. Apps run there, nev
 | Full workspace screenshot 1280x800 | ~40 ms |
 | 9-step batch on a Win32 dialog | ~0.5 s |
 
-The 2 s on UI Automation actions is Windows' own behaviour on a desktop that is not the input desktop: Microsoft's managed UIA client inside a hidden desktop measured 2002-2009 ms per Invoke, against 1-8 ms on the normal desktop. Prefer keyboard routes (shortcuts, Tab, Enter, Alt key tips) for WPF apps; use UIA actions where nothing else reaches.
+The 2 s on UI Automation actions is Windows' own behaviour on a desktop that is not the input desktop: Microsoft's managed UIA client inside a hidden desktop measured 2002-2009 ms per Invoke, against 1-8 ms on the normal desktop. Prefer keyboard routes (shortcuts, Tab, Enter) for WPF apps; use UIA actions where nothing else reaches. The menus of a plain WPF menu bar close again at once on such a desktop, by UIA and by Alt keys, so use the shortcut of the command or a button for it; the step says so when it happens.
 
 ## Limits
 

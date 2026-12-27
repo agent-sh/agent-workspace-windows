@@ -176,7 +176,8 @@ fn check_value(root: &Map<String, Value>, at: &str, schema: &Value, v: &Value) -
     }
     let given: String = v.to_string().chars().take(80).collect();
     if !fits {
-        return Err(format!("{at} must be {}, not {given}", words.join(" or ")));
+        let about = schema.get("description").and_then(Value::as_str).map(|d| format!(" ({})", d.lines().collect::<Vec<_>>().join(" ").trim_end_matches('.'))).unwrap_or_default();
+        return Err(format!("{at} must be {}, not {given}{about}", words.join(" or ")));
     }
     if let (Some(n), Some(min)) = (v.as_f64(), schema.get("minimum").and_then(Value::as_f64)) {
         if n < min {

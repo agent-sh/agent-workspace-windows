@@ -113,8 +113,8 @@ pub struct Window {
 
 impl Window {
     /// With answers=false its program has stopped answering: no message is ever taken. One of the
-    /// class "Menus" has a title bar and two menus: File with New (1) and the grey Save (2), and
-    /// Help with About (3).
+    /// class "Menus" has a title bar and two menus: File with New (1), the grey Save (2) and Recent,
+    /// which has One (4), and Help with About (3).
     pub fn open(desktop: &str, class: &str, answers: bool) -> Window {
         let (tx, rx) = mpsc::channel();
         let stop = Arc::new(AtomicBool::new(false));
@@ -134,6 +134,9 @@ impl Window {
                     let (file, help) = (CreatePopupMenu(), CreatePopupMenu());
                     AppendMenuW(file, MF_STRING, 1, win::wide("New").as_ptr());
                     AppendMenuW(file, MF_STRING | MF_GRAYED, 2, win::wide("Save").as_ptr());
+                    let recent = CreatePopupMenu();
+                    AppendMenuW(recent, MF_STRING, 4, win::wide("One").as_ptr());
+                    AppendMenuW(file, MF_POPUP, recent as usize, win::wide("Recent").as_ptr());
                     AppendMenuW(help, MF_STRING, 3, win::wide("About").as_ptr());
                     AppendMenuW(bar, MF_POPUP, file as usize, win::wide("File").as_ptr());
                     AppendMenuW(bar, MF_POPUP, help as usize, win::wide("Help").as_ptr());
@@ -163,6 +166,8 @@ impl Window {
 impl Drop for Window {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
+        // A menu that is still open has a loop of its own.
+        unsafe { PostMessageW(self.handle(), WM_CANCELMODE, 0, 0) };
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }

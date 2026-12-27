@@ -564,8 +564,9 @@ fn press(e: &UIElement, n: &Node) -> Result<&'static str> {
         if t0.elapsed() > Duration::from_secs(2) {
             return anyhow!("{:?} ({}) gave no answer for {} s; it may have been pressed all the same, so take a screenshot before you press it again", n.name, n.control_type, t0.elapsed().as_secs());
         }
+        // A button that closes its own window may end so too.
         let why = err.to_string();
-        anyhow!("{:?} ({}) was not pressed: {}; click it instead ({}, {})", n.name, n.control_type, if why.trim().is_empty() { "it gives no reason" } else { &why }, n.x + n.width / 2, n.y + n.height / 2)
+        anyhow!("{:?} ({}) gave an error and may have been pressed all the same: {}. Take a screenshot, and only when nothing has happened click it ({}, {})", n.name, n.control_type, if why.trim().is_empty() { "no reason given" } else { &why }, n.x + n.width / 2, n.y + n.height / 2)
     })
 }
 
@@ -601,29 +602,31 @@ fn in_tool_strip(auto: &UIAutomation, e: &UIElement) -> bool {
     false
 }
 
-/// Where to click an entry of such a menu, with the menus above it opened first.
-fn open_to(auto: &UIAutomation, d: &win::Desktop, e: &UIElement, name: &str, levels: usize) -> Result<(i32, i32)> {
+/// Where to click an entry of such a menu, with the menus above it opened first. None when it has
+/// no place of its own in the window, such as one that did not fit on a tool bar.
+fn open_to(auto: &UIAutomation, d: &win::Desktop, own: windows_sys::Win32::Foundation::HWND, e: &UIElement, levels: usize) -> Result<Option<(i32, i32)>> {
     // A closed menu gives its entries a place of a pixel or none.
     let place = || {
         let r = e.get_bounding_rectangle().ok().filter(|r| r.get_width() > 3 && r.get_height() > 3)?;
         let at = (r.get_left() + r.get_width() / 2, r.get_top() + r.get_height() / 2);
-        win::top_window_at(d, at.0, at.1).map(|_| at)
+        let over = || win::top_window_at(d, at.0, at.1).is_some_and(|top| top == own || (win::is_popup(top) && win::belongs_to(top, own)));
+        (over() || (win::raise(own) && over())).then_some(at)
     };
     if let Some(at) = place() {
-        return Ok(at);
+        return Ok(Some(at));
     }
     let walker = auto.get_control_view_walker().map_err(|e| anyhow!("{e}"))?;
     let mut up = walker.get_parent(e).ok();
     while let Some(p) = up.take() {
         let kind = p.get_control_type().ok();
         if kind == Some(ControlType::MenuItem) && levels > 0 {
-            let (x, y) = open_to(auto, d, &p, name, levels - 1)?;
+            let Some((x, y)) = open_to(auto, d, own, &p, levels - 1)? else { break };
             win::post_click(d, x, y, win::Button::Left, 1)?;
             let t0 = Instant::now();
             while t0.elapsed() < Duration::from_millis(1500) {
                 std::thread::sleep(Duration::from_millis(50));
                 if let Some(at) = place() {
-                    return Ok(at);
+                    return Ok(Some(at));
                 }
             }
             break;
@@ -632,7 +635,7 @@ fn open_to(auto: &UIAutomation, d: &win::Desktop, e: &UIElement, name: &str, lev
             up = walker.get_parent(&p).ok();
         }
     }
-    bail!("{name:?} is in a menu that is closed; click that menu open first, and take a screenshot")
+    Ok(None)
 }
 
 /// Press an element the way its control expects: Invoke, Toggle, Select or Expand. Some programs
@@ -640,7 +643,8 @@ fn open_to(auto: &UIAutomation, d: &win::Desktop, e: &UIElement, name: &str, lev
 pub fn invoke(desktop: &str, hwnd: i64, sel: Selector, max_depth: usize) -> Result<Value> {
     let d = win::open_desktop(desktop)?;
     let pid = win::window_pid(win::hwnd(hwnd)).0;
-    let free: Vec<_> = win::top_windows(&d).into_iter().filter(|h| win::window_pid(*h).0 == pid && win::has_caption(*h) && win::enabled(*h)).collect();
+    let own = win::root_of(win::hwnd(hwnd));
+    let free: Vec<_> = win::top_windows(&d).into_iter().filter(|h| win::window_pid(*h).0 == pid && (*h == own || win::has_caption(*h)) && win::enabled(*h)).collect();
     let (tell, answer) = std::sync::mpsc::channel();
     let (name, found) = (desktop.to_string(), tell.clone());
     std::thread::spawn(move || {
@@ -662,7 +666,9 @@ pub fn invoke(desktop: &str, hwnd: i64, sel: Selector, max_depth: usize) -> Resu
         };
         // A short while for the answer of those that do give one.
         if held.get_or_insert_with(Instant::now).elapsed() > Duration::from_millis(400) {
-            let dialog = win::enabled_popup(*h).map(win::title).unwrap_or_default();
+            let Some(dialog) = win::enabled_popup(*h).map(win::title) else {
+                return Ok(json!({"done": "invoke", "element": n, "note": "it was pressed, and its window takes no input now: the program is at work, or shows a dialog. Take a screenshot"}));
+            };
             return Ok(json!({"done": "invoke", "element": n, "dialog": dialog, "note": "it opened a dialog, and the program waits for that; if workspace_ui_* steps cannot reach the dialog, answer it with a key or a click"}));
         }
     }
@@ -701,9 +707,10 @@ fn invoke_and_wait(desktop: &str, hwnd: i64, sel: Selector, max_depth: usize, pr
         // A menu or a tool bar of Windows Forms takes no more questions while a dialog is open that
         // it opened as an answer to one, so nobody could answer that dialog. A click has no answer.
         if n.class_name.is_empty() && matches!(n.control_type.as_str(), "MenuItem" | "Button" | "SplitButton") && in_tool_strip(auto, &e) {
-            let (x, y) = open_to(auto, &d, &e, &n.name, 4)?;
-            win::post_click(&d, x, y, win::Button::Left, 1)?;
-            return Ok(json!({"done": "click", "element": n, "find_ms": find_ms, "total_ms": t0.elapsed().as_millis() as u64}));
+            if let Some((x, y)) = open_to(auto, &d, top, &e, 4)? {
+                win::post_click(&d, x, y, win::Button::Left, 1)?;
+                return Ok(json!({"done": "click", "element": n, "find_ms": find_ms, "total_ms": t0.elapsed().as_millis() as u64}));
+            }
         }
         // An entry of a classic list box says it can be invoked and then does nothing, and UIA's
         // Select is not taken by a list that allows several: the dialog went on with what was

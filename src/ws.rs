@@ -685,9 +685,12 @@ pub fn fitting(m: &Manifest, wm: &WindowMatch, windows: Vec<WinInfo>) -> Result<
 
 /// The window that a match means. A program's open menu or drop-down list lies on top of it, but
 /// who names the program means its window or its dialog, and counts places from there.
-fn meant(wm: &WindowMatch, mut found: Vec<WinInfo>) -> Option<WinInfo> {
+pub fn meant(wm: &WindowMatch, mut found: Vec<WinInfo>) -> Option<WinInfo> {
     if wm.window_id.is_none() && wm.class_contains.is_none() && (wm.app.is_some() || wm.pid.is_some()) {
-        found.sort_by_key(|w| !win::has_caption(win::hwnd(w.window_id)));
+        found.sort_by_key(|w| {
+            let h = win::hwnd(w.window_id);
+            (!w.visible, win::is_popup(h), !win::enabled(h))
+        });
     }
     found.into_iter().next()
 }

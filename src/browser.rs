@@ -471,6 +471,7 @@ const LOCATE_JS: &str = r##"(() => {
   const x = kind === "viewport" ? vx : r.left + Math.max(1, r.width / 2);
   const y = kind === "viewport" ? vy : r.top + Math.max(1, r.height / 2);
   window.__awTarget = el;
+  window.__awView = null;
   window.__awClicked = false;
   document.addEventListener("click", () => { window.__awClicked = true; }, { capture: true, once: true });
   const a = el.closest("a[href]");
@@ -714,7 +715,7 @@ fn wait_load_begun(w: &mut Ws, origin_before: f64, begin: Duration, timeout: Dur
     let t0 = Instant::now();
     let mut begun = false;
     while t0.elapsed() < if begun { timeout } else { begin.min(timeout) } {
-        match w.eval("({o: performance.timeOrigin, s: document.readyState})") {
+        match w.eval(LOADED_JS) {
             Ok(v) => {
                 begun = v["o"].as_f64().unwrap_or(origin_before) != origin_before;
                 if begun && v["s"] == "complete" {
@@ -730,8 +731,14 @@ fn wait_load_begun(w: &mut Ws, origin_before: f64, begin: Duration, timeout: Dur
     false
 }
 
+/// When the page was made that a step works on, or its frame, and whether it is whole.
+const LOADED_JS: &str = r##"(() => {
+  const v = window.__awView || window;
+  try { return { o: v.performance.timeOrigin, s: v.document.readyState }; } catch (_) { return { o: -1, s: "complete" }; }
+})()"##;
+
 fn origin(w: &mut Ws) -> f64 {
-    w.eval("performance.timeOrigin").ok().and_then(|v| v.as_f64()).unwrap_or(0.0)
+    w.eval(LOADED_JS).ok().map(|v| v["o"].clone()).and_then(|v| v.as_f64()).unwrap_or(0.0)
 }
 
 pub fn snapshot(id: &str, step: &Value, last: &mut Option<String>) -> Result<Value> {
@@ -851,6 +858,8 @@ const WATCH_ENTER_JS: &str = r##"(() => {
   // Of the field's own frame and tree: neither lets a submit out.
   const root = (window.__awTarget || document).getRootNode();
   const view = (root.ownerDocument || root).defaultView || window;
+  // A form in a frame loads its answer there.
+  window.__awView = view === window ? null : view;
   for (const at of new Set([view, root])) {
     at.addEventListener("submit", (e) => { seen.submit = e; }, once);
     for (const type of ["keydown", "keypress"]) at.addEventListener(type, (e) => { seen.keys.push(e); }, once);
@@ -870,11 +879,16 @@ const ENTER_TAKEN_JS: &str = r##"(() => {
 const TAKES_TEXT_JS: &str = r##"(() => {
   let e = window.__awTarget;
   if (e.tagName === "LABEL" && e.control) e = e.control;
+  const only = (tree) => {
+    const all = [...tree.querySelectorAll("input, textarea, select, [contenteditable]")].filter((f) => f.getClientRects().length && !f.disabled && !f.readOnly && !["checkbox", "radio", "button", "submit", "reset", "image", "file"].includes(f.type));
+    if (all.length > 1) throw new Error("there are " + all.length + " fields in there; click the one you want with viewport_x and viewport_y, then type without a selector");
+    return all[0];
+  };
   // The field itself is in the element's own tree, or in a frame that is in the hands of the page.
   for (let deeper = true; deeper;) {
     const tree = e.shadowRoot || (() => { try { return e.tagName === "IFRAME" ? e.contentDocument : null; } catch (_) { return null; } })();
     if (tree && e.shadowRoot && !tree.activeElement) e.focus();
-    const inner = !tree ? null : tree.activeElement && tree.activeElement !== tree.body ? tree.activeElement : tree.body && tree.body.isContentEditable ? tree.body : tree.querySelector("input, textarea, select, [contenteditable]");
+    const inner = !tree ? null : tree.activeElement && tree.activeElement !== tree.body ? tree.activeElement : tree.body && tree.body.isContentEditable ? tree.body : only(tree);
     deeper = !!inner;
     if (inner) e = inner;
   }
@@ -893,6 +907,7 @@ const TAKES_TEXT_JS: &str = r##"(() => {
     return "select";
   }
   if (["checkbox", "radio", "button", "submit", "reset", "image", "color", "range"].includes(type)) throw new Error("this is a " + type + " and takes no text; use browser_click");
+  if (type === "hidden") throw new Error("this field is hidden and nobody can type into it");
   if (type === "file") throw new Error("this field takes a file, not text: click it and give the path in the Open dialog of the browser window");
   // A page of another site in a frame, or a field that keeps its parts to itself: only the browser
   // knows what has the keyboard in there.
@@ -935,9 +950,12 @@ pub fn type_text(id: &str, step: &Value, last: &mut Option<String>) -> Result<Va
     if let Value::Object(o) = &mut target {
         o.remove("origin");
     }
-    let mut out = json!({"typed_chars": text.chars().count(), "method": "select_option", "into": target, "submitted": false, "ms": 0, "target_id": t["target_id"]});
-    // From here on the page has the text, or may have it.
+    // Choosing in a list is one step in the page, and its scripts may show a box in the middle of it.
+    let mut out = json!({"typed_chars": text.chars().count(), "method": if found["tag_name"] == "select" { json!("select_option") } else { Value::Null }, "into": target, "submitted": false, "ms": 0, "target_id": t["target_id"]});
     let after = enter_text(&mut w, step, text, &mut out).and_then(|()| after_typing(&mut w, step, &mut out));
+    if let (Err(e), true) = (&after, out["method"].is_null()) {
+        bail!("nothing was typed: {e}");
+    }
     out["ms"] = json!(t0.elapsed().as_millis() as u64);
     done(out, after, &w)
 }
@@ -945,13 +963,16 @@ pub fn type_text(id: &str, step: &Value, last: &mut Option<String>) -> Result<Va
 fn enter_text(w: &mut Ws, step: &Value, text: &str, out: &mut Value) -> Result<()> {
     let takes = w.eval(&TAKES_TEXT_JS.replace("__TEXT__", &js_str(Some(text))))?;
     let (list, inside) = (takes == "select", takes == "inside");
+    if list {
+        out["method"] = json!("select_option");
+    }
     if inside {
         if flag(step, "clear").unwrap_or(false) {
             w.call("Input.dispatchKeyEvent", json!({"type": "rawKeyDown", "key": "a", "code": "KeyA", "windowsVirtualKeyCode": 65, "modifiers": 2, "commands": ["selectAll"]}))?;
             w.call("Input.dispatchKeyEvent", json!({"type": "keyUp", "key": "a", "code": "KeyA", "windowsVirtualKeyCode": 65, "modifiers": 2}))?;
         }
-        w.call("Input.insertText", json!({"text": text}))?;
         out["method"] = json!("cdp_insert_text");
+        w.call("Input.insertText", json!({"text": text}))?;
         out["note"] = json!("typed into a part of the page that cannot be read back: check it in a screenshot");
         return Ok(());
     }
@@ -982,8 +1003,8 @@ fn enter_text(w: &mut Ws, step: &Value, text: &str, out: &mut Value) -> Result<(
 fn after_typing(w: &mut Ws, step: &Value, out: &mut Value) -> Result<()> {
     let submit = flag(step, "submit").unwrap_or(false);
     if submit {
-        let before_o = origin(w);
         w.eval(WATCH_ENTER_JS)?;
+        let before_o = origin(w);
         out["submitted"] = json!(true);
         for (ty, extra) in [("rawKeyDown", json!({})), ("char", json!({"text": "\r"})), ("keyUp", json!({}))] {
             let mut p = json!({"type": ty, "key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13, "nativeVirtualKeyCode": 13});
@@ -1176,7 +1197,7 @@ mod tests {
                 return if tells { json!({"event": event}) } else { json!({"silent": true}) };
             }
             match method {
-                "Runtime.evaluate" if js.contains("match_kind") => value(json!({"match_kind": "text", "x": 5, "y": 5, "origin": 1.0})),
+                "Runtime.evaluate" if js.contains("match_kind") => value(json!({"match_kind": "text", "tag_name": "select", "x": 5, "y": 5, "origin": 1.0})),
                 "Runtime.evaluate" if js.contains("takes no text") => value(json!("select")),
                 "Runtime.evaluate" => value(json!({"title": "back"})),
                 _ => json!({}),

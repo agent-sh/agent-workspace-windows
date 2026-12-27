@@ -103,7 +103,7 @@ fn session_named_window(id: &str, step: &Value, ctx: &mut Ctx) -> Option<(win::W
     let wm = window_match(step).ok()?;
     let (m, d) = ws::open(id).ok()?;
     let visible = win::list_windows(&d, false);
-    if let Some(w) = ws::find_windows_ext(&m, &d, &wm, true).ok()?.into_iter().next() {
+    if let Some(w) = ws::meant(&wm, ws::find_windows_ext(&m, &d, &wm, true).ok()?) {
         ctx.named_windows.retain(|x| x.window_id != w.window_id);
         ctx.named_windows.push(w.clone());
         return Some((w, visible));
@@ -393,7 +393,8 @@ fn in_first(windows: &[i64], own: i64, mut f: impl FnMut(i64) -> Result<Value>) 
     let mut not_there = None;
     for h in windows {
         match f(*h) {
-            Err(e) if e.to_string().starts_with("no element matches") => {
+            // A menu or a tooltip may have closed in the meantime.
+            Err(e) if e.to_string().starts_with("no element matches") || (*h != own && !win::is_window(win::hwnd(*h))) => {
                 if *h == own || not_there.is_none() {
                     not_there = Some(e);
                 }
@@ -405,10 +406,13 @@ fn in_first(windows: &[i64], own: i64, mut f: impl FnMut(i64) -> Result<Value>) 
 }
 
 /// find in the first of these windows that has a match.
-fn find_first(desktop: &str, windows: &[i64], step: &Value, max_nodes: usize) -> Result<Value> {
+fn find_first(desktop: &str, windows: &[i64], own: i64, step: &Value, max_nodes: usize) -> Result<Value> {
     let mut none = Value::Null;
     for h in windows {
-        let r = uia::find(desktop, *h, selector(step), i(step, "max_depth").unwrap_or(30) as usize, max_nodes)?;
+        let r = match uia::find(desktop, *h, selector(step), i(step, "max_depth").unwrap_or(30) as usize, max_nodes) {
+            Err(_) if *h != own && !win::is_window(win::hwnd(*h)) => continue,
+            r => r?,
+        };
         if r["matches"].as_array().is_some_and(|a| !a.is_empty()) {
             return Ok(r);
         }
@@ -829,7 +833,7 @@ pub fn run(id: &str, step: &Value, ctx: &mut Ctx, perms: &Permissions) -> Result
                     ctx.last_control = out["control_id"].as_i64();
                     out
                 }
-                _ => find_first(&m.desktop, &windows, step, i(step, "max_nodes").unwrap_or(4000) as usize)?,
+                _ => find_first(&m.desktop, &windows, w.window_id, step, i(step, "max_nodes").unwrap_or(4000) as usize)?,
             }
         }
         "ui_wait" => {
@@ -837,7 +841,7 @@ pub fn run(id: &str, step: &Value, ctx: &mut Ctx, perms: &Permissions) -> Result
             let t0 = Instant::now();
             loop {
                 let (m, d, w) = target(id, step, ctx)?;
-                let r = find_first(&m.desktop, &ui_windows(&d, step, &w)?, step, 4000)?;
+                let r = find_first(&m.desktop, &ui_windows(&d, step, &w)?, w.window_id, step, 4000)?;
                 if r["matches"].as_array().map(|a| !a.is_empty()).unwrap_or(false) {
                     break r;
                 }
@@ -1542,6 +1546,10 @@ mod tests {
     fn clicks_reach_the_menus_and_the_title_bar_of_a_window() {
         use crate::testkit::{Window, Workspace, COMMAND};
         use windows_sys::Win32::UI::WindowsAndMessaging::{OBJID_CLIENT, OBJID_MENU};
+        // Wine's menus know nothing of a message that picks an entry.
+        if crate::testkit::on_wine() {
+            return;
+        }
         let ws = Workspace::start("menus");
         let window = Window::open(&ws.desktop(), "Menus", true);
         let (id, name, main) = (ws.id.clone(), ws.desktop(), window.hwnd as i64);
@@ -1549,11 +1557,17 @@ mod tests {
             let click = |(x, y): (i32, i32)| run(&id, &json!({"action": "click", "x": x, "y": y}), &mut Ctx::default(), &Permissions::default());
             let middle = |h, part, i| win::entry_area(h, part, i).map(|r| ((r.left + r.right) / 2, (r.top + r.bottom) / 2)).unwrap();
             let popup = || win::list_windows(&win::open_desktop(&name).unwrap(), false).into_iter().find(|w| w.class == "#32768").map(|w| win::hwnd(w.window_id));
-            // From one menu straight to the other, and an entry of that.
-            for (menu, entry, command) in [(1, 0, 3), (0, 0, 1)] {
+            // From one menu straight to the other, and an entry of that, also with the menu open that
+            // hangs from the entry below.
+            for (menu, below, entry, command) in [(1, None, 0, 3), (0, None, 0, 1), (1, None, 0, 3), (0, Some(2), 0, 1)] {
                 click(middle(win::hwnd(main), OBJID_MENU, 0)).unwrap();
                 click(middle(win::hwnd(main), OBJID_MENU, menu)).unwrap();
-                click(middle(popup().expect("no menu opened"), OBJID_CLIENT, entry)).unwrap();
+                let opened = popup().expect("no menu opened");
+                if let Some(i) = below {
+                    click(middle(opened, OBJID_CLIENT, i)).unwrap();
+                    assert_ne!(popup(), Some(opened), "the menu below did not open");
+                }
+                click(middle(opened, OBJID_CLIENT, entry)).unwrap();
                 let t0 = Instant::now();
                 while COMMAND.load(std::sync::atomic::Ordering::SeqCst) != command && t0.elapsed() < Duration::from_secs(3) {
                     std::thread::sleep(Duration::from_millis(20));

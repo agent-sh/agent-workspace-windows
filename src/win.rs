@@ -535,6 +535,15 @@ pub fn belongs_to(h: HWND, main: HWND) -> bool {
     children(main).into_iter().any(|c| window_pid(c).0 == pid)
 }
 
+/// A menu, a drop-down list or a tooltip: a window that comes and goes over the one it belongs to.
+pub fn is_popup(h: HWND) -> bool {
+    if has_caption(h) {
+        return false;
+    }
+    let (style, ex) = unsafe { (GetClassLongW(h, GCL_STYLE), GetWindowLongW(h, GWL_EXSTYLE) as u32) };
+    matches!(class(h).as_str(), "#32768" | "ComboLBox" | "tooltips_class32") || style & CS_DROPSHADOW != 0 || ex & (WS_EX_NOACTIVATE | WS_EX_TRANSPARENT) != 0
+}
+
 /// The dialog that a window waits for.
 pub fn enabled_popup(h: HWND) -> Option<HWND> {
     let p = unsafe { GetWindow(h, GW_ENABLEDPOPUP) };
@@ -967,6 +976,7 @@ pub fn press_frame(target: HWND, sx: i32, sy: i32) -> Result<bool> {
         HTMAXBUTTON => SC_MAXIMIZE,
         _ => return Ok(false),
     };
+    leave_menus(target);
     unsafe { PostMessageW(target, WM_SYSCOMMAND, command as WPARAM, make_lparam(sx, sy)) };
     Ok(true)
 }
@@ -974,31 +984,28 @@ pub fn press_frame(target: HWND, sx: i32, sy: i32) -> Result<bool> {
 /// What lies at a place of the window's frame. The answer to WM_NCHITTEST counts with the narrow
 /// buttons of older Windows, and takes Maximize as it is drawn today for Minimize.
 fn title_button(h: HWND, hit: u32, sx: i32, sy: i32) -> Result<u32> {
-    if !matches!(hit, HTCAPTION | HTMINBUTTON | HTMAXBUTTON | HTHELP | HTCLOSE | HTTOP | HTTOPRIGHT) {
+    // A program that draws its title bar into its own area answers for itself.
+    if !matches!(hit, HTCAPTION | HTMINBUTTON | HTMAXBUTTON | HTHELP | HTCLOSE | HTTOP | HTTOPRIGHT) || client_holds(h, sx, sy) {
         return Ok(hit);
     }
     let mut t: TITLEBARINFOEX = unsafe { std::mem::zeroed() };
     t.cbSize = std::mem::size_of::<TITLEBARINFOEX>() as u32;
     unsafe { ask(h, WM_GETTITLEBARINFOEX, 0, &mut t as *mut _ as LPARAM) };
     let buttons = [(2, HTMINBUTTON), (3, HTMAXBUTTON), (4, HTHELP), (5, HTCLOSE)];
-    // A program that draws its own title bar has none of these, and answers for itself.
     if buttons.iter().all(|(i, _)| t.rgrect[*i].right <= t.rgrect[*i].left) {
         return Ok(hit);
     }
     let holds = |x: i32, y: i32| buttons.iter().find(|(i, _)| x >= t.rgrect[*i].left && x < t.rgrect[*i].right && y >= t.rgrect[*i].top && y < t.rgrect[*i].bottom);
-    let own = own_place(h, sx, sy);
-    match holds(sx, sy).or_else(|| holds(own.0, own.1)) {
+    // A program that knows nothing of display scaling answers in its own, smaller pixels.
+    let (r, s) = (rect(h), drawn_scale(h));
+    let its_own = s < 1.0 && f64::from(t.rcTitleBar.right - r.left) <= f64::from(r.right - r.left) * s + 2.0;
+    let (x, y) = if its_own { (r.left + (f64::from(sx - r.left) * s) as i32, r.top + (f64::from(sy - r.top) * s) as i32) } else { (sx, sy) };
+    match holds(x, y) {
         // Off, or not there.
         Some((i, _)) if t.rgstate[*i] & 0x8001 != 0 => bail!("that button of the title bar is switched off, so nothing was pressed"),
         Some((_, button)) => Ok(*button),
         None => Ok(HTCAPTION),
     }
-}
-
-/// A place on the screen as a window counts that knows nothing of display scaling.
-fn own_place(h: HWND, sx: i32, sy: i32) -> (i32, i32) {
-    let (r, s) = (rect(h), drawn_scale(h));
-    (r.left + (f64::from(sx - r.left) * s) as i32, r.top + (f64::from(sy - r.top) * s) as i32)
 }
 
 /// Where an entry of a menu is; see entry_at.
@@ -1009,17 +1016,38 @@ pub fn entry_area(h: HWND, part: OBJECT_IDENTIFIER, i: i32) -> Option<RECT> {
 }
 
 /// The entry of a menu at a place on the screen; the menu is the bar of its window (OBJID_MENU) or
-/// the window itself (OBJID_CLIENT). A program that knows nothing of display scaling may give the
-/// places in its own, smaller pixels.
+/// the window itself (OBJID_CLIENT).
 fn entry_at(h: HWND, menu: HMENU, part: OBJECT_IDENTIFIER, (sx, sy): (i32, i32)) -> Result<Option<i32>> {
-    let own = own_place(h, sx, sy);
-    let all: Vec<Option<RECT>> = (0..unsafe { GetMenuItemCount(menu) }).map(|i| entry_area(h, part, i)).collect();
-    let holds = |(x, y): (i32, i32)| all.iter().position(|a| a.is_some_and(|a| x >= a.left && x < a.right && y >= a.top && y < a.bottom));
-    let Some(i) = holds((sx, sy)).or_else(|| holds(own)) else { return Ok(None) };
-    if unsafe { GetMenuState(menu, i as u32, MF_BYPOSITION) } & (MF_GRAYED | MF_DISABLED) != 0 {
+    let holds = |a: RECT| sx >= a.left && sx < a.right && sy >= a.top && sy < a.bottom;
+    let Some(i) = (0..unsafe { GetMenuItemCount(menu) }).find(|i| entry_area(h, part, *i).is_some_and(holds)) else { return Ok(None) };
+    let state = unsafe { GetMenuState(menu, i as u32, MF_BYPOSITION) };
+    if state & (MF_GRAYED | MF_DISABLED) != 0 {
         bail!("this entry of the menu is greyed out, so nothing was pressed");
     }
-    Ok(Some(i as i32))
+    if state & MF_SEPARATOR != 0 && unsafe { GetSubMenu(menu, i) }.is_null() {
+        bail!("there is only a line of the menu at this place, so nothing was pressed");
+    }
+    Ok(Some(i))
+}
+
+/// Wait until the window's program has a menu open, or none; false when it did not come to that.
+fn menu_is(h: HWND, open: bool, ms: u64) -> bool {
+    let t0 = Instant::now();
+    while in_menu(h) != open && t0.elapsed() < Duration::from_millis(ms) {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    in_menu(h) == open
+}
+
+/// Close the menus of a window: one Esc takes only the last of them, or leaves the bar waiting.
+fn leave_menus(h: HWND) {
+    for _ in 0..5 {
+        if !in_menu(h) {
+            break;
+        }
+        menu_key(h, VK_ESCAPE);
+        menu_is(h, false, 200);
+    }
 }
 
 fn menu_key(h: HWND, key: VIRTUAL_KEY) {
@@ -1042,23 +1070,9 @@ fn open_menu(h: HWND, sx: i32, sy: i32) -> Result<bool> {
         return Ok(false);
     }
     let Some(i) = entry_at(h, bar, OBJID_MENU, (sx, sy))? else { return Ok(true) };
-    let until = |open: bool, ms: u64| {
-        let t0 = Instant::now();
-        while in_menu(h) != open && t0.elapsed() < Duration::from_millis(ms) {
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        in_menu(h) == open
-    };
-    // Another menu may still be open, with a menu in it.
-    for _ in 0..4 {
-        if !in_menu(h) {
-            break;
-        }
-        menu_key(h, VK_ESCAPE);
-        until(false, 200);
-    }
+    leave_menus(h);
     unsafe { PostMessageW(h, WM_SYSCOMMAND, SC_KEYMENU as WPARAM, 0) };
-    if !until(true, 2000) {
+    if !menu_is(h, true, 2000) {
         bail!("the menu did not open; open it with its Alt key instead, such as key alt+f");
     }
     let on = if unsafe { GetWindowLongW(h, GWL_EXSTYLE) as u32 } & WS_EX_LAYOUTRTL != 0 { VK_LEFT } else { VK_RIGHT };
@@ -1070,6 +1084,20 @@ fn open_menu(h: HWND, sx: i32, sy: i32) -> Result<bool> {
     Ok(true)
 }
 
+/// The open menu that hangs from this one, or from one that does.
+fn menu_over(popup: HWND) -> Option<HWND> {
+    let mut h = popup;
+    loop {
+        h = unsafe { GetWindow(h, GW_HWNDPREV) };
+        if h.is_null() {
+            return None;
+        }
+        if class(h) == "#32768" && unsafe { IsWindowVisible(h) } != 0 && window_pid(h) == window_pid(popup) {
+            return Some(h);
+        }
+    }
+}
+
 /// Press the entry of an open menu at this place. One with a menu of its own opens that.
 fn pick_entry(popup: HWND, sx: i32, sy: i32) -> Result<bool> {
     const MN_GETHMENU: u32 = 0x01E1;
@@ -1078,8 +1106,20 @@ fn pick_entry(popup: HWND, sx: i32, sy: i32) -> Result<bool> {
     if menu.is_null() {
         return Ok(false);
     }
-    let Some(i) = entry_at(popup, menu, OBJID_CLIENT, (sx, sy))? else { return Ok(false) };
+    let Some(i) = entry_at(popup, menu, OBJID_CLIENT, (sx, sy))? else { bail!("there is no entry of the menu at this place, so nothing was pressed") };
+    // The keys go to the last menu that is open, so one that hangs from this menu has to go first.
+    for _ in 0..5 {
+        let Some(last) = menu_over(popup) else { break };
+        menu_key(popup, VK_ESCAPE);
+        let t0 = Instant::now();
+        while is_window(last) && unsafe { IsWindowVisible(last) } != 0 && t0.elapsed() < Duration::from_millis(500) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
     unsafe { ask(popup, MN_SELECTITEM, i as WPARAM, 0) };
+    if menu_over(popup).is_some() || unsafe { GetMenuState(menu, i as u32, MF_BYPOSITION) } & MF_HILITE == 0 {
+        bail!("the menu did not take the entry at this place, so nothing was pressed; open the menu again and take a screenshot");
+    }
     menu_key(popup, VK_RETURN);
     std::thread::sleep(Duration::from_millis(100));
     Ok(true)

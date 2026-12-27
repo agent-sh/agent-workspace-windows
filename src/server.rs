@@ -9,10 +9,11 @@ use crate::ws::{self, Shot, WindowMatch, DEFAULT_ID};
 use crate::Permissions;
 use base64::Engine;
 use rmcp::{
-    handler::server::wrapper::Parameters,
-    model::{CallToolResult, ContentBlock},
+    handler::server::{tool::ToolCallContext, wrapper::Parameters},
+    model::{CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock},
     schemars::JsonSchema,
-    tool, tool_handler, tool_router, ServerHandler, ServiceExt,
+    service::RequestContext,
+    tool, tool_handler, tool_router, RoleServer, ServerHandler, ServiceExt,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -111,6 +112,86 @@ fn with_images(v: Value, shots: &[Shot], ok: bool) -> CallToolResult {
 
 fn shot_meta(s: &Shot) -> Value {
     json!({"path": s.path, "width": s.width, "height": s.height, "scale": s.scale, "origin": [s.origin.0, s.origin.1], "notes": s.notes})
+}
+
+/// Check the arguments of a call against the tool's own schema. A name that no tool field has was
+/// passed over without a word, and the call did something else than it said: close_window with
+/// "title" closed the window on top, and stop with "workspace_id" stopped the default workspace.
+fn check_arguments(tool: &str, schema: &Map<String, Value>, args: &mut Map<String, Value>) -> Result<(), String> {
+    let has = |k: &str| schema.get("properties").is_some_and(|p| p.get(k).is_some());
+    // Names that other tools of this server have for the same thing.
+    for (other, own) in [("workspace_id", "id"), ("id", "workspace_id"), ("app", "app_id"), ("app_id", "app")] {
+        let same = !has(other) && has(own) && (own != "id" || tool.starts_with("workspace_") || tool.starts_with("recipe_"));
+        let Some(v) = args.get(other).cloned().filter(|_| same) else { continue };
+        if args.get(own).is_some_and(|x| !x.is_null() && *x != v) {
+            return Err(format!("{tool}: {other} and {own} are the same field and have two values"));
+        }
+        args.shift_remove(other);
+        args.insert(own.into(), v);
+    }
+    check_object(schema, tool, schema, args)
+}
+
+fn check_object(root: &Map<String, Value>, at: &str, schema: &Map<String, Value>, args: &Map<String, Value>) -> Result<(), String> {
+    let none = Map::new();
+    let own = schema.get("properties").and_then(Value::as_object).unwrap_or(&none);
+    // A window may be named by fields of its own or by one "window" with these fields in it.
+    let window = own.contains_key("title_contains") && own.contains_key("class_contains");
+    for (k, v) in args.iter().filter(|(k, v)| !v.is_null() && !(window && *k == "window")) {
+        let Some(field) = own.get(k) else {
+            let names: Vec<&str> = own.keys().map(String::as_str).collect();
+            return Err(format!("{at} has no field {k:?}, so nothing was done; it takes {}", if names.is_empty() { "none".to_string() } else { names.join(", ") }));
+        };
+        check_value(root, &format!("{at}: {k}"), field, v)?;
+    }
+    for k in schema.get("required").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str) {
+        if args.get(k).is_none_or(Value::is_null) {
+            return Err(format!("{at} needs {k:?}"));
+        }
+    }
+    Ok(())
+}
+
+fn check_value(root: &Map<String, Value>, at: &str, schema: &Value, v: &Value) -> Result<(), String> {
+    let named = schema.get("$ref").and_then(Value::as_str).and_then(|r| r.strip_prefix("#/$defs/"));
+    let schema = named.and_then(|n| root.get("$defs")?.get(n)).unwrap_or(schema);
+    let types: Vec<&str> = match schema.get("type") {
+        Some(Value::String(t)) => vec![t],
+        Some(Value::Array(a)) => a.iter().filter_map(Value::as_str).filter(|t| *t != "null").collect(),
+        _ => return Ok(()),
+    };
+    let (mut fits, mut words) = (false, vec![]);
+    for t in types {
+        let (ok, word) = match t {
+            "string" => (v.is_string(), "text"),
+            "boolean" => (v.is_boolean(), "true or false"),
+            "integer" => (v.is_i64() || v.is_u64(), "a whole number"),
+            "number" => (v.is_number(), "a number"),
+            "array" => (v.is_array(), "a list"),
+            "object" => (v.is_object(), "an object"),
+            _ => (true, ""),
+        };
+        fits |= ok;
+        words.push(word);
+    }
+    let given: String = v.to_string().chars().take(80).collect();
+    if !fits {
+        return Err(format!("{at} must be {}, not {given}", words.join(" or ")));
+    }
+    if let (Some(n), Some(min)) = (v.as_f64(), schema.get("minimum").and_then(Value::as_f64)) {
+        if n < min {
+            return Err(format!("{at} must be at least {min}, not {given}"));
+        }
+    }
+    if let (Some(items), Some(list)) = (schema.get("items"), v.as_array()) {
+        for (i, x) in list.iter().enumerate() {
+            check_value(root, &format!("{at}[{i}]"), items, x)?;
+        }
+    }
+    match (schema.as_object().filter(|s| s.contains_key("properties")), v.as_object()) {
+        (Some(s), Some(o)) => check_object(root, at, s, o),
+        _ => Ok(()),
+    }
 }
 
 fn id_of(id: &Option<String>) -> String {
@@ -2278,7 +2359,17 @@ fn action_catalog() -> Value {
     name = "agent-workspace-windows",
     instructions = "First, in every conversation: call guide_list and read (guide_read) the guide that fits the user's request; follow it, it was written for this user and computer (a guide's references/x.md files are read with guide_read name+file). A Windows desktop of the agent's own: apps run there, and the user's mouse and keyboard stay theirs. The user watches it in a small window that opens with the workspace and has Pause and Stop; give workspace_start a purpose in the user's language, it is shown there. When the user stopped the workspace, ask before you start it again. Start with workspace_doctor and recipe_list. guide_search finds the section for the task at hand; use it before each kind of task and when something fails. Revit: its drawing area is blank in screenshots, so see it with workspace_look (or a look step at the end of a batch) and use keyboard shortcuts through keys steps before ribbon clicks. Give every batch a goal: one that works is kept as a recipe by itself. note_add keeps what you learned. workspace_start (acknowledge_hidden_workspace=true), workspace_launch_app (software_render=true for WPF apps such as Revit), then work in rounds: workspace_observe once, plan several steps, run them with workspace_batch, look at the one screenshot it returns. workspace_click works on what the screenshot shows (divide image coordinates by its scale), ribbons included; classic controls also take key/type. In large WPF windows such as Revit click by position: finding a control by name (workspace_ui_invoke, ui_find, ui_tree) can take half a minute the first time. Web pages: workspace_open_browser, then workspace_browser_snapshot/navigate/click/type/screenshot (DevTools; works without the window painting). Text goes in with workspace_paste_text; the Windows clipboard is the user's, so never send Ctrl+C/Ctrl+V; the workspace has its own clipboard (workspace_set_clipboard/get_clipboard). Console commands: workspace_run_app; interactive CLI/TUI programs: workspace_run_in_terminal, then workspace_terminal_read/terminal_input (text, no screenshots); app output: workspace_read_app_log. Typed text is logged only as its size unless a batch has recordable=true. workspace_guardrails lists the rules. mcp_agent_context orients in one call; profile_list and workspace_open_profile start saved setups. After a job that worked and may be asked for again, save it with recipe_save (from_events_since from the batch result) using {{params}}; next time use recipe_run. Repair a recipe that failed. Not a sandbox: apps act as the user. Respect mcp_control_state: when the user pauses, stop acting."
 )]
-impl ServerHandler for Server {}
+impl ServerHandler for Server {
+    async fn call_tool(&self, mut request: CallToolRequestParams, context: RequestContext<RoleServer>) -> Result<CallToolResponse, rmcp::ErrorData> {
+        let router = Self::tool_router();
+        if let Some(tool) = router.get(&request.name) {
+            if let Err(e) = check_arguments(&request.name, &tool.input_schema, request.arguments.get_or_insert_default()) {
+                return Ok(fail(e).into());
+            }
+        }
+        router.call(ToolCallContext::new(self, request, context)).await
+    }
+}
 
 pub async fn serve(perms: Permissions) -> anyhow::Result<()> {
     ws::restore_wpf_setting();
@@ -2300,6 +2391,40 @@ mod tests {
             assert_ne!(control_from(file).mode, "active", "the file is {what}, and the agent may act although the user paused it");
         }
         assert_eq!(control_from(Ok(r#"{"mode":"active"}"#.into())).mode, "active");
+    }
+
+    #[test]
+    fn a_misspelt_argument_is_refused_and_not_passed_over() {
+        let router = Server::tool_router();
+        let check = |tool: &str, args: Value| {
+            let mut args = args.as_object().unwrap().clone();
+            check_arguments(tool, &router.get(tool).unwrap().input_schema, &mut args).map(|_| Value::Object(args))
+        };
+        for (tool, args, says) in [
+            ("workspace_close_window", json!({"title": "Options"}), "no field \"title\""),
+            ("workspace_open_browser", json!({"dry_run": true}), "no field \"dry_run\""),
+            ("workspace_wait_window", json!({"title_contains": "x", "timeout": 5}), "timeout_ms"),
+            ("workspace_wait_window", json!({"title_contains": "x", "timeout_ms": -5}), "timeout_ms must be at least 0, not -5"),
+            ("workspace_wait_window", json!({"title_contains": 7}), "title_contains must be text, not 7"),
+            ("workspace_click", json!({"x": 1}), "needs \"y\""),
+            ("workspace_batch", json!({"steps": {"action": "key"}}), "steps must be a list"),
+            ("profile_put", json!({"profile": {"id": "a", "startup_apps": [{"command": "notepad.exe"}]}}), "startup_apps[0]: command must be a list, not \"notepad.exe\""),
+            ("profile_put", json!({"profile": {"id": "a", "size": [800, 600]}}), "no field \"size\""),
+            ("workspace_kill_app", json!({"app": "a", "app_id": "b"}), "two values"),
+        ] {
+            let e = check(tool, args.clone()).expect_err(&format!("{tool} {args}"));
+            assert!(e.contains(says) && e.starts_with(tool), "{tool} {args}: {e}");
+        }
+        for (tool, args, then) in [
+            ("workspace_stop", json!({"workspace_id": "b"}), json!({"id": "b"})),
+            ("mcp_agent_context", json!({"id": "b"}), json!({"workspace_id": "b"})),
+            ("workspace_read_app_log", json!({"app": "form"}), json!({"app_id": "form"})),
+            ("workspace_kill_app", json!({"app_id": "app-1"}), json!({"app": "app-1"})),
+            ("workspace_click", json!({"x": 1, "y": 2, "window": {"title": "a"}, "pid": null}), json!({"x": 1, "y": 2, "window": {"title": "a"}, "pid": null})),
+            ("recipe_run", json!({"name": "r", "params": {"anything": 1}}), json!({"name": "r", "params": {"anything": 1}})),
+        ] {
+            assert_eq!(check(tool, args), Ok(then), "{tool}");
+        }
     }
 
     #[test]

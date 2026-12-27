@@ -319,7 +319,7 @@ pub fn check_values(step: &Value) -> Result<()> {
 /// A run of single keys takes no repeat and no modifiers.
 fn plain_run(step: &Value) -> Result<()> {
     if repeat_of(step)? != 1 || !modifiers(step)?.is_empty() {
-        bail!("keys {:?} are pressed one after the other, once each: repeat and modifiers need \"key\", or a chord such as \"ctrl+z\"", s(step, "keys").unwrap_or(""));
+        bail!("the letters in keys are pressed one after the other, once each: repeat and modifiers need \"key\", or a chord such as \"ctrl+z\"");
     }
     Ok(())
 }
@@ -1268,11 +1268,15 @@ pub fn run_logged(id: &str, step: &Value, ctx: &mut Ctx, perms: &Permissions) ->
                 add_lasting_target(&mut shown, &lasting_target(&w, &others));
             }
         }
+        let mut error = r.as_ref().err().map(|e| e.to_string());
         let shortcut = action == "keys" && (r.as_ref().map(|d| d["shortcut"] == true).unwrap_or(false) || s(step, "keys").is_some_and(is_chord));
         if !shortcut {
+            if let (Some(e), Some(text), false) = (&mut error, private_field(&action).and_then(|f| s(step, f)), ctx.recordable) {
+                *e = without(e, text);
+            }
             hide_text(&mut shown, &action, ctx.recordable);
         }
-        let mut detail = json!({"ok": ok, "ms": ms, "step": shown, "recordable": ctx.recordable, "error": r.as_ref().err().map(|e| e.to_string())});
+        let mut detail = json!({"ok": ok, "ms": ms, "step": shown, "recordable": ctx.recordable, "error": error});
         if passed_over {
             detail["passed_over"] = json!(true);
         }
@@ -1291,6 +1295,16 @@ pub fn log_skipped(id: &str, step: &Value, recordable: bool) {
     }
     hide_text(&mut shown, &action, recordable);
     ws::event(id, "step", json!({"ok": true, "skipped": true, "step": shown, "recordable": recordable}));
+}
+
+/// An error for the log, without the text that the step typed. A page may quote it. One or two
+/// letters are left: they are in most words.
+fn without(error: &str, text: &str) -> String {
+    if text.chars().count() < 3 {
+        return error.into();
+    }
+    let quoted = json!(text).to_string();
+    error.replace(&quoted[1..quoted.len() - 1], "(the text)").replace(text, "(the text)")
 }
 
 fn hide_text(shown: &mut Value, action: &str, recordable: bool) {
@@ -1563,6 +1577,28 @@ mod tests {
         let gone = move || run(&id, &json!({"action": "wait_window_gone", "class_contains": "Below", "timeout_ms": 1}), &mut Ctx::default(), &Permissions::default());
         let e = win::on_desktop(&ws.desktop(), gone).unwrap().unwrap_err().to_string();
         assert!(e.contains("still there") && e.contains(r#""Above""#), "{e}");
+    }
+
+    #[test]
+    fn typed_text_stays_out_of_the_log_also_in_an_error() {
+        use crate::testkit::{value, Browser, Folder, Workspace};
+        const TEXT: &str = r#"4111 "1111""#;
+        // The page's own words for what went wrong.
+        let b = Browser::start(|_, p| match p["expression"].as_str().unwrap_or("") {
+            js if js.contains("takes no text") => json!({"exceptionDetails": {"exception": {"description": format!("Error: no {TEXT} here, nor {}", json!(TEXT))}}}),
+            js if js.contains("match_kind") => value(json!({"match_kind": "selector", "tag_name": "select", "x": 5, "y": 5, "origin": 1.0})),
+            _ => value(json!("x")),
+        });
+        let dir = Folder::new("textinerror");
+        let ws = Workspace::on_paper("textinerror", false, vec![b.app("app-1", 4, &dir.0)]);
+        let step = json!({"action": "browser_type", "selector": "#c", "text": TEXT});
+        let e = run_logged(&ws.id, &step, &mut Ctx::default(), &Permissions::default()).unwrap_err().to_string();
+        assert!(e.contains(TEXT), "the agent sees what the page says: {e}");
+        let log = ws::events(&ws.id, 0, 10).unwrap();
+        let error = log.last().unwrap()["detail"]["error"].as_str().unwrap();
+        assert!(error.contains("no (the text) here") && !error.contains("4111"), "{error}");
+        let keys = check_values(&json!({"action": "keys", "keys": "hunter", "repeat": 2})).unwrap_err().to_string();
+        assert!(!keys.contains("hunter"), "{keys}");
     }
 
     #[test]

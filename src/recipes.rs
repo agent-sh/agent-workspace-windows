@@ -898,7 +898,7 @@ mod tests {
             (json!({"action": "close_window", "window": {"window_id": "the form"}}), "window_id must be a whole number"),
             (json!({"action": "click", "x": 1, "y": 2, "pid": "excel"}), "pid must be a whole number"),
             (json!({"action": "key", "key": "down", "repeat": 0}), "repeat must be"),
-            (json!({"action": "keys", "keys": "VG", "repeat": 3}), "\"VG\""),
+            (json!({"action": "keys", "keys": "VG", "repeat": 3}), "repeat and modifiers"),
         ] {
             let e = batch(&ws.id, &[json!({"action": "set_clipboard", "text": "ran"}), bad.clone()], true, false, None, &Permissions::default(), false).map(|b| b.report).map_err(|e| e.to_string());
             assert!(e.as_ref().is_err_and(|e| e.starts_with("step 1: ") && e.contains(why)), "{bad}: {e:?}");

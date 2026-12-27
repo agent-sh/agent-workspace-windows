@@ -900,7 +900,7 @@ const TAKES_TEXT_JS: &str = r##"(() => {
   if (tag === "select") {
     const all = Array.from(e.options), want = clean(text).toLowerCase();
     const hit = all.find((o) => o.value === text) || all.find((o) => clean(o.text).toLowerCase() === want);
-    if (!hit || hit.disabled) throw new Error("the list has no entry " + JSON.stringify(text) + " to choose; it has " + all.filter((o) => !o.disabled).slice(0, 50).map((o) => JSON.stringify(clean(o.text))).join(", "));
+    if (!hit || hit.disabled) throw new Error("the list has no such entry to choose; it has " + all.filter((o) => !o.disabled).slice(0, 50).map((o) => JSON.stringify(clean(o.text))).join(", "));
     e.focus();
     if (e.multiple) hit.selected = true; else e.selectedIndex = hit.index;
     for (const type of ["input", "change"]) e.dispatchEvent(new Event(type, { bubbles: true }));

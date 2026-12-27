@@ -429,6 +429,36 @@ fn fill_text(s: &str, params: &Map<String, Value>) -> Result<String> {
     Ok(out)
 }
 
+/// The names in the {{placeholders}} of a recipe's steps and defaults.
+fn placeholders(r: &Recipe) -> Vec<String> {
+    fn collect(v: &Value, out: &mut Vec<String>) {
+        let mut text = |s: &str| {
+            let mut rest = s;
+            while let Some(at) = rest.find("{{") {
+                rest = rest[at..].trim_start_matches('{');
+                let Some((key, after)) = rest.split_once("}}") else { break };
+                let key = key.trim().to_string();
+                if !out.contains(&key) {
+                    out.push(key);
+                }
+                rest = after;
+            }
+        };
+        match v {
+            Value::String(s) => text(s),
+            Value::Array(a) => a.iter().for_each(|x| collect(x, out)),
+            Value::Object(o) => {
+                o.keys().for_each(|k| text(k));
+                o.values().for_each(|x| collect(x, out));
+            }
+            _ => {}
+        }
+    }
+    let mut out = vec![];
+    r.steps.iter().chain(r.params.values()).for_each(|v| collect(v, &mut out));
+    out
+}
+
 pub fn run(id: &str, dir: &std::path::Path, name: &str, args: Map<String, Value>, max_width: Option<u32>, perms: &Permissions, recordable: bool) -> Result<BatchOut> {
     let mut r = get(dir, name)?;
     let mut params = r.params.clone();
@@ -438,17 +468,33 @@ pub fn run(id: &str, dir: &std::path::Path, name: &str, args: Map<String, Value>
     for (n, s) in r.steps.iter().enumerate() {
         actions::check_fields(s).map_err(|e| anyhow!("recipe {name:?} was saved with a field that does nothing, step {n}: {e}. Nothing ran. Save it again with recipe_save and replace=true, with the right field or without it"))?;
     }
+    // Passed over, a misspelt one would run the job with the value of last time.
+    let open = placeholders(&r);
+    if let Some(k) = args.keys().find(|k| !r.params.contains_key(*k) && !open.contains(k)) {
+        let mut known: Vec<&String> = r.params.keys().chain(open.iter().filter(|k| !r.params.contains_key(*k))).collect();
+        known.sort();
+        bail!("recipe {name:?} has no param {k:?}, so nothing ran; it takes {}", if known.is_empty() { "none".to_string() } else { serde_json::to_string(&known)? });
+    }
     let missing: Vec<&String> = params.iter().filter(|(_, v)| v.is_null()).map(|(k, _)| k).collect();
     if !missing.is_empty() {
         bail!("recipe {name:?} needs values for {missing:?}");
     }
     let bad = |e| anyhow!("recipe {name:?} has {e}");
-    // A default may be made of other parameters; a value that came with the call is taken as it is.
-    let given = params.clone();
-    for (k, v) in r.params.iter().filter(|(k, _)| !args.contains_key(*k)) {
-        params.insert(k.clone(), fill(v, &given).map_err(bad)?);
+    // A default may be made of other parameters, and those of others again; a value that came with
+    // the call is taken as it is.
+    let mut left: Vec<(&String, &Value)> = r.params.iter().filter(|(k, _)| !args.contains_key(*k)).collect();
+    params.retain(|k, _| args.contains_key(k));
+    loop {
+        let before = left.len();
+        left.retain(|(k, v)| fill(v, &params).map(|v| params.insert((*k).clone(), v)).is_err());
+        if left.len() == before {
+            break;
+        }
     }
-    let steps = r.steps.iter().map(|s| fill(s, &params)).collect::<Result<Vec<_>>>().map_err(bad)?;
+    let steps = r.steps.iter().map(|s| fill(s, &params)).collect::<Result<Vec<_>>>().map_err(|e| {
+        let names: Vec<&String> = left.iter().map(|(k, _)| *k).collect();
+        if names.is_empty() { bad(e) } else { anyhow!("recipe {name:?} has {e}. The defaults of {names:?} need each other, or a parameter that there is not") }
+    })?;
     for (n, s) in steps.iter().enumerate() {
         actions::check_values(s).map_err(|e| anyhow!("recipe {name:?} cannot run, step {n}: {e}. Nothing ran. If the saved step is wrong, save the recipe again with recipe_save and replace=true"))?;
     }
@@ -588,6 +634,10 @@ pub fn save(id: Option<&str>, dir: &std::path::Path, mut r: Recipe, from_events_
         rules_of(s).and_then(|_| if open { Ok(()) } else { actions::check_values(s) }).map_err(|e| anyhow!("step {n}: {e}"))?;
     }
     check_lasting_targets(&r.steps)?;
+    // A placeholder that nobody declared is a value that every run has to give.
+    for p in placeholders(&r) {
+        r.params.entry(p).or_insert(Value::Null);
+    }
     let mut stripped = false;
     for s in r.steps.iter_mut() {
         stripped |= strip_session_ids(s);
@@ -630,7 +680,7 @@ mod tests {
     #[test]
     fn a_run_that_never_started_says_nothing_about_the_recipe() {
         let dir = Folder::new("notstarted");
-        put(&dir.0, &recipe("bad", json!({"action": "no such action"}))).unwrap();
+        put(&dir.0, &recipe("bad", json!({"action": "set_clipboard"}))).unwrap();
         let on = Workspace::on_paper("recipeon", false, vec![]);
         let off = Workspace::on_paper("recipeoff", true, vec![]);
         // As a control, a recipe whose own step fails twice is broken.
@@ -751,12 +801,40 @@ mod tests {
         assert_eq!(filled(json!({})).unwrap(), "C:\\out\\a.pdf, 2 times");
         assert_eq!(filled(json!({"dir": "D:"})).unwrap(), "D:\\a.pdf, 2 times");
         assert_eq!(filled(json!({"file": "{{dir}}"})).unwrap(), "{{dir}}, 2 times");
+        // One default may need another one that needs a third.
+        r.params.insert("file".into(), json!("{{sub}}\\a.pdf"));
+        r.params.insert("sub".into(), json!("{{dir}}\\x"));
+        r.params.insert("unused".into(), json!("{{unused}}"));
+        put(&dir.0, &r).unwrap();
+        assert_eq!(filled(json!({})).unwrap(), "C:\\out\\x\\a.pdf, 2 times");
+        r.params.insert("sub".into(), json!("{{file}}"));
+        put(&dir.0, &r).unwrap();
+        let e = filled(json!({})).unwrap_err().to_string();
+        assert!(e.contains("\"file\", \"sub\"") && e.contains("need each other"), "{e}");
+        r.params.insert("sub".into(), json!(""));
         r.steps[0]["text"] = json!("{\"n\":{{{n}}}}");
         put(&dir.0, &r).unwrap();
         assert_eq!(filled(json!({})).unwrap(), "{\"n\":{2}}");
         r.steps[0]["text"] = json!("{{folder}}");
         put(&dir.0, &r).unwrap();
         assert!(filled(json!({})).unwrap_err().to_string().contains("no value: {{folder}}"));
+    }
+
+    #[test]
+    fn a_param_the_recipe_does_not_have_is_refused() {
+        let dir = Folder::new("params");
+        let on = Workspace::on_paper("recipeparams", false, vec![]);
+        let mut r = recipe("note", json!({"action": "set_clipboard", "text": "{{who}}: {{note}}"}));
+        r.params.insert("note".into(), json!("hello"));
+        // who was never declared: saving it makes it a param without a default.
+        let saved = save(None, &dir.0, r, None, false).unwrap().1;
+        assert_eq!(saved.params.get("who"), Some(&Value::Null));
+        let go = |args: Value| run(&on.id, &dir.0, "note", args.as_object().unwrap().clone(), None, &Permissions::default(), false).map(|o| o.ok);
+        assert!(go(json!({"who": "Dana", "note": "x"})).unwrap());
+        let e = go(json!({"who": "Dana", "nte": "x"})).unwrap_err().to_string();
+        assert!(e.contains("no param \"nte\"") && e.contains(r#"["note","who"]"#), "{e}");
+        assert!(go(json!({"note": "x"})).unwrap_err().to_string().contains("needs values for [\"who\"]"));
+        assert_eq!(get(&dir.0, "note").unwrap().fails, 0);
     }
 
     #[test]

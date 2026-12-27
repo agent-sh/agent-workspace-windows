@@ -222,11 +222,14 @@ fn fields_of(action: &str) -> Option<Vec<&'static str>> {
     Some(groups.concat())
 }
 
-/// Refuse a field that the action does not read. Passed over without a word, it changes what the
+const ACTIONS: &str = "click, double_click, right_click, move, drag, scroll, key, keys, type, set_text, paste, set_clipboard, command, wait, wait_ready, wait_window, wait_window_gone, focus_window, raise_window, minimize_window, show_window, move_window, resize_window, maximize_window, close_window, active_window, launch, run_app, run_in_terminal, terminal_input, terminal_read, ui_invoke, ui_set_value, ui_read, ui_focus, ui_find, ui_wait, look, screenshot, browser_open, browser_targets, browser_snapshot, browser_navigate, browser_click, browser_type, browser_search_results, browser_screenshot";
+
+/// Refuse an action that there is not, before the steps ahead of it have run, and a field that the action does not read. Passed over without a word, it changes what the
 /// step does: {"action": "close_window", "title": "Options"} would close the window on top.
 pub fn check_fields(step: &Value) -> Result<()> {
-    let action = s(step, "action").unwrap_or("").to_ascii_lowercase();
-    let (Some(given), Some(own)) = (step.as_object(), fields_of(&action)) else { return Ok(()) };
+    let given = step.as_object().ok_or_else(|| anyhow!("a step is an object such as {{\"action\": \"key\", \"key\": \"enter\"}}, not {step}"))?;
+    let action = s(step, "action").map(str::to_ascii_lowercase).ok_or_else(|| anyhow!("the step needs an \"action\": {ACTIONS}"))?;
+    let own = fields_of(&action).ok_or_else(|| anyhow!("there is no action {action:?}; there are {ACTIONS}"))?;
     let known = |k: &str| matches!(k, "action" | "optional" | "unless_window") || own.contains(&k);
     if let Some((k, _)) = given.iter().find(|(k, v)| !v.is_null() && !known(k)) {
         bail!("{action} has no field {k:?}; it takes {}", if own.is_empty() { "none".to_string() } else { own.join(", ") });
@@ -1374,6 +1377,18 @@ mod tests {
             s["window_id"] = json!(window);
             let r = within(Duration::from_secs(12), move || win::on_desktop(&name, move || run(&id, &s, &mut Ctx::default(), &Permissions::default())).unwrap());
             assert!(r.as_ref().is_some_and(|r| r.as_ref().is_err_and(|e| e.to_string().contains("does not answer"))), "{step}: {r:?}");
+        }
+    }
+
+    #[test]
+    fn a_step_with_an_action_that_there_is_not_is_refused() {
+        for a in ACTIONS.split(", ") {
+            assert!(check_fields(&json!({"action": a})).is_ok(), "{a}");
+        }
+        assert!(check_fields(&json!({"action": "Key", "key": "enter"})).is_ok());
+        for (step, says) in [(json!({"action": "clik", "x": 1}), "no action \"clik\""), (json!({"x": 1}), "needs an \"action\""), (json!("key"), "is an object")] {
+            let e = check_fields(&step).unwrap_err().to_string();
+            assert!(e.contains(says), "{e}");
         }
     }
 

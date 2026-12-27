@@ -46,6 +46,10 @@ pub fn control_mode() -> String {
 }
 
 fn control() -> ControlState {
+    #[cfg(test)]
+    if let Some(mode) = tests::MODE.get() {
+        return ControlState { mode: mode.into(), reason: None, updated: 0, unreadable: false };
+    }
     let mut c = control_from(std::fs::read_to_string(control_path()));
     // It may be on its way to being replaced, or held by a virus scanner for a moment.
     for _ in 0..3 {
@@ -2396,6 +2400,43 @@ pub async fn serve(perms: Permissions) -> anyhow::Result<()> {
 mod tests {
     use super::*;
     use crate::testkit::{app, Workspace};
+
+    thread_local! {
+        /// The live control mode for this test alone. The file is shared by all of them.
+        pub static MODE: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
+    }
+
+    #[test]
+    fn looking_goes_on_while_the_user_has_paused_and_actions_do_not() {
+        let ws = Workspace::start("paused");
+        let (id, desktop) = (ws.id.clone(), ws.desktop());
+        std::thread::spawn(move || win::on_desktop(&desktop, move || crate::daemon::serve(&id)));
+        let said = |r: CallToolResult| (r.is_error == Some(true), r.content[0].as_text().unwrap().text.clone());
+        let server = Server { perms: Permissions::default() };
+        let id = Some(ws.id.clone());
+        // To the console itself: Wine gives a console program no other way to it.
+        actions::via_daemon(&ws.id, &json!({"action": "run_in_terminal", "terminal_id": "build", "command": ["cmd.exe", "/c", "echo built> CON & exit 7"]})).unwrap();
+        for mode in ["paused", "read_only"] {
+            MODE.set(Some(mode));
+            let read = || said(server.workspace_terminal_read(Parameters(TerminalReadParams { id: id.clone(), terminal_id: Some("build".into()), preserve_trailing_spaces: None, wait_ms: Some(300), attributes: None })));
+            let mut screen = read();
+            for _ in 0..20 {
+                if screen.0 || screen.1.contains("built") {
+                    break;
+                }
+                screen = read();
+            }
+            assert!(!screen.0 && screen.1.contains("built"), "{mode}: {}", screen.1);
+            let ended = said(server.workspace_wait_app(Parameters(WaitAppParams { id: id.clone(), app_id: "build".into(), timeout_ms: Some(5000), kill_on_timeout: None })));
+            assert!(serde_json::from_str::<Value>(&ended.1).is_ok_and(|v| v["exit_code"] == 7), "{mode}: {}", ended.1);
+            actions::via_daemon(&ws.id, &json!({"action": "active_window"})).unwrap();
+            for step in [json!({"action": "terminal_input", "terminal_id": "build", "text": "x"}), json!({"action": "key", "key": "a"})] {
+                let e = actions::via_daemon(&ws.id, &step).unwrap_err().to_string();
+                assert!(e.contains(&format!("nothing was done: the user set live control to {mode}")), "{step}: {e}");
+            }
+            assert!(said(server.workspace_terminal_input(Parameters(TerminalInputParams { id: id.clone(), terminal_id: None, text: Some("x".into()), keys: None, delay_ms: None }))).0);
+        }
+    }
 
     #[test]
     fn a_control_file_that_cannot_be_read_is_not_a_resume() {

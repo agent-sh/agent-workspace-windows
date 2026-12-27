@@ -26,6 +26,13 @@ pub fn routed(action: &str) -> bool {
     )
 }
 
+/// The routed steps that only look. They stay allowed while the user has paused the agent or set it
+/// to read_only.
+fn only_looks(step: &Value) -> bool {
+    let action = step["action"].as_str().unwrap_or("").to_ascii_lowercase();
+    matches!(action.as_str(), "terminal_read" | "active_window" | "ui_read" | "ui_find" | "ui_wait")
+}
+
 pub fn serve(id: &str) -> Result<()> {
     let m = ws::load(id)?;
     // One daemon per workspace: a second one (started while the first was between pipe
@@ -92,13 +99,13 @@ pub fn serve(id: &str) -> Result<()> {
 /// a client waits for a tool.
 const TURN: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 15 });
 
-/// The daemon runs, and is at work for another client.
+/// The daemon runs, and is at work: for another client, or on a step that this one gave up on.
 #[derive(Debug)]
 struct Busy;
 
 impl std::fmt::Display for Busy {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        write!(f, "the workspace is still busy with a step of another client (a second agent or server), so nothing was sent; try again when that step is done")
+        write!(f, "the workspace is still busy with a step of another client (a second agent or server), or with an earlier step of yours that has not ended, so nothing was sent; try again when that step is done. If every step fails like this, workspace_stop ends it")
     }
 }
 
@@ -145,11 +152,13 @@ pub fn call(id: &str, req: &Value, wait: Duration) -> Result<Value> {
 }
 
 fn call_within(id: &str, req: &Value, wait: Duration, patience: Duration) -> Result<Value> {
-    let step = req.get("step").is_some();
-    let f = connect(id, wait, if step { TURN } else { wait })?;
+    let step = req.get("step");
+    let f = connect(id, wait, if step.is_some() { TURN } else { wait })?;
     // The user may have paused or stopped the workspace while the step waited for its turn.
-    if let Some(why) = crate::recipes::halted(id).filter(|_| step) {
-        bail!("nothing was done: {why}");
+    if step.is_some_and(|s| !only_looks(s)) {
+        if let Some(why) = crate::recipes::halted(id) {
+            bail!("nothing was done: {why}");
+        }
     }
     let mut w = f.try_clone()?;
     writeln!(w, "{req}")?;
@@ -215,7 +224,7 @@ mod tests {
 
         let send = |id: String| std::thread::spawn(move || call_within(&id, &json!({"step": {"action": "key", "key": "a"}}), Duration::from_millis(500), Duration::from_secs(5)));
         let late = send(ws.id.clone()).join().unwrap().unwrap_err().to_string();
-        assert!(late.contains("another client") && late.contains("nothing was sent"), "{late}");
+        assert!(["another client", "an earlier step of yours", "nothing was sent", "workspace_stop"].iter().all(|w| late.contains(w)), "{late}");
 
         let step = send(ws.id.clone());
         std::thread::sleep(Duration::from_millis(900));

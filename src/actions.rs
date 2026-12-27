@@ -434,8 +434,8 @@ fn keyboard_window(id: &str, step: &Value, ctx: &Ctx, clipboard: bool) -> Result
 
 /// The window that keys and text are for, and whether it is the only one that the step can mean.
 /// When the step names none and the last one waits for a dialog, that is the dialog, as it is for a
-/// user. Of several that fit, it is the one that has the keyboard, or was used last: a program's
-/// palettes always lie above its main window.
+/// user. Of several that fit, it is the one that has the keyboard, or was used last, also while it is
+/// switched off: a program's palettes always lie above its main window, and must not take its text.
 fn keyboard_choice(id: &str, step: &Value, ctx: &Ctx) -> Result<(ws::Manifest, win::Desktop, win::WinInfo, bool)> {
     let wm = window_match(step)?;
     if wm.is_empty() {
@@ -449,15 +449,17 @@ fn keyboard_choice(id: &str, step: &Value, ctx: &Ctx) -> Result<(ws::Manifest, w
     let (m, d) = ws::open(id)?;
     let mut found = ws::find_windows(&m, &d, &wm)?;
     let passed_over = |h: HWND| win::off_screen(h) || (wm.class_contains.is_none() && win::is_popup(h));
+    let has_keyboard = |h: HWND| win::focused(h).map(win::root_of) == Some(h) && !win::off_screen(h);
     found.sort_by_key(|w| {
         let h = win::hwnd(w.window_id);
-        let has_keyboard = match win::focused(h).map(win::root_of).filter(|r| !win::off_screen(*r)) {
-            Some(r) => r == h,
-            None => ctx.last_window == Some(w.window_id),
-        };
-        (!win::enabled(h), !has_keyboard, passed_over(h))
+        (!has_keyboard(h), ctx.last_window != Some(w.window_id), !win::enabled(h), passed_over(h))
     });
-    let only = found.iter().map(|w| win::hwnd(w.window_id)).filter(|h| win::enabled(*h) && !passed_over(*h)).count() < 2;
+    let handles: Vec<HWND> = found.iter().map(|w| win::hwnd(w.window_id)).collect();
+    if let Some(dialog) = handles.first().filter(|h| !win::enabled(**h)).and_then(|h| win::dialog_of(*h)).filter(|d| has_keyboard(*d)) {
+        found.sort_by_key(|w| win::hwnd(w.window_id) != dialog);
+    }
+    let first = found.first().map(|w| win::hwnd(w.window_id));
+    let only = handles.iter().all(|h| Some(*h) == first || passed_over(*h) || (!win::enabled(*h) && win::dialog_of(*h) == first));
     match found.into_iter().next() {
         Some(w) => Ok((m, d, w, only)),
         None => ws::resolve(&m, &d, &wm).map(|w| (m, d, w, true)),
@@ -1272,7 +1274,7 @@ fn paste(id: &str, step: &Value, ctx: &mut Ctx) -> Result<Value> {
     if given.is_some() {
         std::fs::write(ws::clipboard_path(id), &text)?;
     }
-    let (m, _d, w) = keyboard_window(id, step, ctx, true)?;
+    let (m, _d, w) = keyboard_window(id, step, ctx, !matches!(s(step, "method"), Some("chars" | "replace_sel")))?;
     ctx.last_window = Some(w.window_id);
     let wanted = s(step, "method").unwrap_or("auto");
     let browser = browser_of(&m, &w);
@@ -1988,9 +1990,33 @@ mod tests {
             assert!(e.contains("several windows fit"), "{e}");
             // One that means a single window gets it.
             go(json!({"action": "type", "text": "5", "window": {"title_contains": "browser"}}), None).unwrap();
+            // The main window has the keyboard, or was used last, and is switched off: no other gets it.
+            for (focus, window) in [(p[0], json!({"pid": pid})), (p[0], json!({"title_contains": "house"})), (p[2], json!({"title_contains": "house"}))] {
+                switch(p[0], true);
+                win::focus_control(field(focus));
+                switch(p[0], false);
+                // Wine takes the keyboard from a window that is switched off.
+                let has_it = win::focused(p[0]).map(win::root_of) == Some(p[0]);
+                let e = go(json!({"action": "type", "text": "6", "window": window}), (!has_it).then_some(p[0])).unwrap_err().to_string();
+                assert!(e.contains(r#""House" takes no input"#), "{window}: {e}");
+            }
             let t = texts(&p);
             let got: Vec<String> = t.iter().map(|t| t.chars().filter(char::is_ascii_digit).collect()).collect();
             assert_eq!((got[0].len(), got[1].as_str(), got[2].as_str(), got[3].as_str()), (3, "5", "", ""), "{t:?}");
+        });
+        // At work for a moment, with the toolbox of another main window open: it is waited for.
+        let open = || {
+            let (main, other) = (pane("House", (10, 10), 0, true), pane("Garden", (10, 150), 0, true));
+            vec![main, other, pane("Toolbox", (10, 300), other, true)]
+        };
+        with_panes("toolbox", open, |id, p| {
+            win::focus_control(field(p[0]));
+            switch(p[0], false);
+            let back = soon(p[0], |h| switch(h, true));
+            run(&id, &json!({"action": "type", "text": "7", "window": {"pid": std::process::id()}}), &mut Ctx { last_window: Some(p[0] as i64), last_control: Some(field(p[0]) as i64), ..Default::default() }, &Permissions::default()).unwrap();
+            back.join().unwrap();
+            let t = texts(&p);
+            assert!(t[0].contains('7') && t[1..] == ["Garden", "Toolbox"], "{t:?}");
         });
     }
 

@@ -1463,7 +1463,30 @@ pub fn decode_console(bytes: &[u8]) -> String {
 
 /// Put a window on top of the workspace's stacking order without activating it.
 pub fn raise(h: HWND) -> bool {
-    place(h, HWND_TOP, (0, 0, 0, 0), SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW)
+    let stack = |after: HWND| place(h, after, (0, 0, 0, 0), SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+    let ok = stack(HWND_TOP);
+    // Windows says yes and leaves it under the window of the program that has the foreground. To
+    // pin it above all others and let go again is not refused.
+    let pinned = unsafe { GetWindowLongW(h, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST != 0 };
+    if ok && !pinned && covered(h) {
+        return stack(HWND_TOPMOST) && stack(HWND_NOTOPMOST);
+    }
+    ok
+}
+
+/// Whether a window of another program lies above it. Its own dialogs and menus may, and so may a
+/// window that stays on top of all.
+fn covered(h: HWND) -> bool {
+    let pid = window_pid(h).0;
+    let mut above = unsafe { GetWindow(h, GW_HWNDPREV) };
+    while !above.is_null() {
+        let style = unsafe { GetWindowLongW(above, GWL_EXSTYLE) as u32 };
+        if unsafe { IsWindowVisible(above) } != 0 && style & WS_EX_TOPMOST == 0 && window_pid(above).0 != pid {
+            return true;
+        }
+        above = unsafe { GetWindow(above, GW_HWNDPREV) };
+    }
+    false
 }
 
 pub fn minimize(h: HWND) -> bool {

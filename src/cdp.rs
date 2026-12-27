@@ -262,7 +262,8 @@ impl Ws {
             if left.is_zero() {
                 return Err(late().into());
             }
-            self.s.set_read_timeout(Some(left))?;
+            // On the end that is read: Windows keeps the time for each handle of a socket.
+            self.r.get_ref().set_read_timeout(Some(left))?;
             let m = self.read_msg().map_err(|e| match e.downcast_ref::<std::io::Error>().map(|e| e.kind()) {
                 Some(std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => late().into(),
                 _ => anyhow!("DevTools {method}: {e}"),

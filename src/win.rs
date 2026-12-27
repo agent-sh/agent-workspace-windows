@@ -543,7 +543,7 @@ pub fn shown(h: HWND) -> bool {
     unsafe { IsWindowVisible(h) != 0 }
 }
 
-fn owner(h: HWND) -> Option<HWND> {
+pub fn owner(h: HWND) -> Option<HWND> {
     Some(unsafe { GetWindow(h, GW_OWNER) }).filter(|o| !o.is_null())
 }
 
@@ -576,7 +576,7 @@ pub fn is_popup(h: HWND) -> bool {
 }
 
 /// The window at the end of the owner chain: the main window for a dialog or a palette.
-fn main_of(h: HWND) -> HWND {
+pub fn main_of(h: HWND) -> HWND {
     std::iter::successors(Some(root_of(h)), |up| owner(*up).map(root_of)).take(8).last().unwrap_or(h)
 }
 

@@ -72,6 +72,7 @@ pub fn serve(id: &str) -> Result<()> {
                 Ok(req) if req.get("ping").is_some() => json!({"ok": true, "pid": std::process::id(), "desktop": win::input_desktop_name()}),
                 // A panic in one step must not end the daemon (it owns the workspace's terminals).
                 Ok(req) => {
+                    ctx.forget_after_launch(id);
                     if let Some(w) = req.get("last_window") {
                         ctx.last_window = w.as_i64();
                     }

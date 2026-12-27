@@ -19,6 +19,8 @@ pub struct Ctx {
     /// last_window is what this batch knows, also when it is None. A fresh context knows nothing
     /// and leaves the daemon its own memory.
     pub window_known: bool,
+    /// Programs started in the workspace up to the step before (see forget_after_launch).
+    pub launches: Option<usize>,
     /// Program started last in this batch, until a step names a window: what wait_ready waits for.
     pub launched: Option<u32>,
     pub shots: Vec<Shot>,
@@ -203,11 +205,14 @@ fn still_wanted(id: &str, h: HWND, title: &str) -> Result<()> {
 }
 
 /// Wait until the window's program takes input. What is sent to one that hangs is lost, or comes
-/// late and in the wrong place. True when that took a while.
-fn awake(id: &str, h: HWND) -> Result<bool> {
+/// late and in the wrong place. True when that took a while. A step that only looks goes on while the
+/// user has paused the agent.
+fn awake(id: &str, h: HWND, looks: bool) -> Result<bool> {
     let (title, t0) = (win::title(win::root_of(h)), Instant::now());
     while !win::wait_answer(h, Duration::ZERO) {
-        still_wanted(id, h, &title)?;
+        if !looks || !win::is_window(h) {
+            still_wanted(id, h, &title)?;
+        }
         if t0.elapsed() >= BUSY {
             bail!("{title:?} does not answer, so nothing was sent. If it is working, use wait_ready with a long timeout_ms and try again; if it hangs, workspace_kill_app ends it");
         }
@@ -222,7 +227,7 @@ fn awake(id: &str, h: HWND) -> Result<bool> {
 fn ready(id: &str, h: HWND) -> Result<bool> {
     let top = win::root_of(h);
     let title = win::title(top);
-    let (mut waited, t0) = (awake(id, h)?, Instant::now());
+    let (mut waited, t0) = (awake(id, h, false)?, Instant::now());
     while !win::enabled(top) && win::dialog_of(top).is_none() && t0.elapsed() < FREE {
         still_wanted(id, top, &title)?;
         waited = true;
@@ -420,23 +425,95 @@ fn target(id: &str, step: &Value, ctx: &Ctx) -> Result<(ws::Manifest, win::Deskt
 /// The window that keys and text are for, ready for them, and with the keyboard when the step names
 /// it: keys follow the thread, not the name.
 fn keyboard_window(id: &str, step: &Value, ctx: &Ctx, clipboard: bool) -> Result<(ws::Manifest, win::Desktop, win::WinInfo)> {
-    let (mut m, mut d, mut w, mut only) = keyboard_choice(id, step, ctx)?;
+    let (mut m, mut d, mut w) = keyboard_choice(id, step, ctx, None)?;
     if ready(id, win::hwnd(w.window_id))? {
-        (m, d, w, only) = keyboard_choice(id, step, ctx)?;
+        (m, d, w) = keyboard_choice(id, step, ctx, Some(w.window_id))?;
         ready(id, win::hwnd(w.window_id))?;
     }
     // Text goes into and comes out of a page of a workspace browser without the keyboard.
     if !clipboard || browser_of(&m, &w).is_none() {
-        give_keyboard(&m, &w, step, only || ctx.last_window == Some(w.window_id))?;
+        give_keyboard(&m, &w, step)?;
     }
     Ok((m, d, w))
 }
 
-/// The window that keys and text are for, and whether it is the only one that the step can mean.
-/// When the step names none and the last one waits for a dialog, that is the dialog, as it is for a
-/// user. Of several that fit, it is the one that has the keyboard, or was used last, also while it is
-/// switched off: a program's palettes always lie above its main window, and must not take its text.
-fn keyboard_choice(id: &str, step: &Value, ctx: &Ctx) -> Result<(ws::Manifest, win::Desktop, win::WinInfo, bool)> {
+/// A window that fits what a step names, as `choose` sees it.
+#[derive(Clone, Debug)]
+struct Fit {
+    window: i64,
+    thread: u32,
+    enabled: bool,
+    /// A menu, a tooltip or a window outside the screen: meant only when nothing else fits.
+    aside: bool,
+    /// The dialog that it waits for, when it is switched off and there is one.
+    dialog: Option<i64>,
+}
+
+/// Where the keyboard of a thread is: each thread has its own.
+#[derive(Clone, Debug)]
+struct Keyboard {
+    thread: u32,
+    /// The window that has it. When that is a box without a title bar, then its owners too, up to
+    /// the first one with a title bar.
+    windows: Vec<i64>,
+    /// Whether the last of them has a title bar.
+    captioned: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum Choice {
+    This(i64),
+    /// Switched off while its program is at work.
+    Wait(i64),
+    /// Switched off for a dialog, which is the second one.
+    Held(i64, i64),
+    Several,
+    Nothing,
+}
+
+/// Which of the windows that fit gets the keys and the text. `fits` is in the order on the screen,
+/// top first. `waited_for` is the one that this step has just waited for.
+///
+/// - The one used last is meant when it is switched off: its program is at work on what was asked.
+/// - Otherwise the thread comes first, that of the window on top: a new program or a message box
+///   lies there. Within the thread it is the window that has the keyboard, else the one used last,
+///   as a program's palettes always lie above its main window. Else it is the only one, or the one
+///   on top when no window with a title bar has the keyboard.
+/// - A dialog takes the place of the window that it holds when it fits too and has the keyboard. A
+///   palette that stays switched on looks like a dialog, but the keyboard is not there.
+fn choose(fits: &[Fit], keyboards: &[Keyboard], used_last: Option<i64>, waited_for: Option<i64>) -> Choice {
+    let plain = fits.iter().any(|f| !f.aside);
+    let candidates: Vec<&Fit> = fits.iter().filter(|f| !f.aside || !plain).collect();
+    let named = |w: Option<i64>| candidates.iter().copied().find(|f| Some(f.window) == w);
+    let (last, waited) = (named(used_last), named(waited_for));
+    let keyboard_in = |thread: u32| keyboards.iter().find(|k| k.thread == thread);
+    let meant = if let Some(busy) = last.filter(|f| !f.enabled) {
+        busy
+    } else {
+        let Some(first) = waited.or(candidates.first().copied()) else { return Choice::Nothing };
+        let here: Vec<&Fit> = candidates.iter().copied().filter(|f| f.thread == first.thread).collect();
+        let keyboard = keyboard_in(first.thread);
+        let has_it = keyboard.and_then(|k| k.windows.iter().find_map(|w| here.iter().copied().find(|f| f.window == *w)));
+        match has_it.or(waited).or(last.filter(|f| f.thread == first.thread)) {
+            Some(f) => f,
+            None if here.len() == 1 || !keyboard.is_some_and(|k| k.captioned) => here[0],
+            None => return Choice::Several,
+        }
+    };
+    match meant.dialog {
+        _ if meant.enabled => Choice::This(meant.window),
+        None => Choice::Wait(meant.window),
+        Some(dialog) => match fits.iter().find(|f| f.window == dialog) {
+            Some(f) if keyboard_in(f.thread).is_some_and(|k| k.windows.contains(&dialog)) => Choice::This(dialog),
+            _ => Choice::Held(meant.window, dialog),
+        },
+    }
+}
+
+/// Collect what `choose` needs, and take its choice. One that is switched off is returned as it is:
+/// `ready` waits for it, or names its dialog. When the step names no window it is the one used last,
+/// or the dialog that this one waits for, as it is for a user.
+fn keyboard_choice(id: &str, step: &Value, ctx: &Ctx, waited_for: Option<i64>) -> Result<(ws::Manifest, win::Desktop, win::WinInfo)> {
     let wm = window_match(step)?;
     if wm.is_empty() {
         let (m, d, mut w) = target(id, step, ctx)?;
@@ -444,25 +521,41 @@ fn keyboard_choice(id: &str, step: &Value, ctx: &Ctx) -> Result<(ws::Manifest, w
         if let Some(dialog) = Some(h).filter(|h| !win::enabled(*h)).and_then(win::dialog_of) {
             w = win::info(dialog, 0);
         }
-        return Ok((m, d, w, true));
+        return Ok((m, d, w));
     }
     let (m, d) = ws::open(id)?;
-    let mut found = ws::find_windows(&m, &d, &wm)?;
-    let passed_over = |h: HWND| win::off_screen(h) || (wm.class_contains.is_none() && win::is_popup(h));
-    let has_keyboard = |h: HWND| win::focused(h).map(win::root_of) == Some(h) && !win::off_screen(h);
-    found.sort_by_key(|w| {
+    let found = ws::find_windows(&m, &d, &wm)?;
+    let (mut fits, mut keyboards): (Vec<Fit>, Vec<Keyboard>) = (vec![], vec![]);
+    for w in &found {
         let h = win::hwnd(w.window_id);
-        (!has_keyboard(h), ctx.last_window != Some(w.window_id), !win::enabled(h), passed_over(h))
-    });
-    let handles: Vec<HWND> = found.iter().map(|w| win::hwnd(w.window_id)).collect();
-    if let Some(dialog) = handles.first().filter(|h| !win::enabled(**h)).and_then(|h| win::dialog_of(*h)).filter(|d| has_keyboard(*d)) {
-        found.sort_by_key(|w| win::hwnd(w.window_id) != dialog);
+        let (thread, enabled) = (win::window_pid(h).1, win::enabled(h));
+        let aside = win::off_screen(h) || (wm.class_contains.is_none() && win::is_popup(h));
+        fits.push(Fit { window: w.window_id, thread, enabled, aside, dialog: if enabled { None } else { win::dialog_of(h).map(|d| d as i64) } });
+        if keyboards.iter().all(|k| k.thread != thread) {
+            let up = |h: &HWND| if win::has_caption(*h) { None } else { win::owner(*h).map(win::root_of) };
+            let windows: Vec<HWND> = std::iter::successors(win::focused(h).map(win::root_of), up).take(8).collect();
+            if let Some(last) = windows.last() {
+                keyboards.push(Keyboard { thread, captioned: win::has_caption(*last), windows: windows.iter().map(|h| *h as i64).collect() });
+            }
+        }
     }
-    let first = found.first().map(|w| win::hwnd(w.window_id));
-    let only = handles.iter().all(|h| Some(*h) == first || passed_over(*h) || (!win::enabled(*h) && win::dialog_of(*h) == first));
-    match found.into_iter().next() {
-        Some(w) => Ok((m, d, w, only)),
-        None => ws::resolve(&m, &d, &wm).map(|w| (m, d, w, true)),
+    let chosen = match choose(&fits, &keyboards, ctx.last_window, waited_for) {
+        Choice::This(w) | Choice::Wait(w) | Choice::Held(w, _) => w,
+        Choice::Several => bail!("several windows fit, and none of them has the keyboard, so nothing was sent; name one by window_id or title_contains, or click into it first"),
+        Choice::Nothing => return ws::resolve(&m, &d, &wm).map(|w| (m, d, w)),
+    };
+    let w = found.into_iter().find(|w| w.window_id == chosen).ok_or_else(|| anyhow!("no window"))?;
+    Ok((m, d, w))
+}
+
+/// The title of the window that keys or text for this control go to, for the step's reply: a wrong
+/// choice must be seen. A palette may have no title of its own.
+fn receiver(control: HWND) -> String {
+    let (top, main) = (win::root_of(control), win::main_of(control));
+    match win::title(top) {
+        t if !t.is_empty() => t,
+        _ if main != top => format!("(no title) of {:?}", win::title(main)),
+        _ => format!("(no title) {}", win::class(top)),
     }
 }
 
@@ -514,16 +607,12 @@ fn find_first(desktop: &str, windows: &[i64], own: i64, step: &Value, max_nodes:
 }
 
 /// Give a window that the step names the keyboard when another window of the same thread has it. A
-/// box without a title bar that the window opened keeps it. When several windows fit the name
-/// (sure=false) and none of them has it, nobody can say which one is meant.
-fn give_keyboard(m: &ws::Manifest, w: &win::WinInfo, step: &Value, sure: bool) -> Result<()> {
+/// box without a title bar that the window opened keeps it.
+fn give_keyboard(m: &ws::Manifest, w: &win::WinInfo, step: &Value) -> Result<()> {
     let top = win::hwnd(w.window_id);
     let elsewhere = || Some(win::root_of(win::focus_of(top))).filter(|r| *r != top && win::has_caption(*r) && win::has_caption(top));
     if window_match(step)?.is_empty() || elsewhere().is_none() {
         return Ok(());
-    }
-    if !sure {
-        bail!("several windows fit, and none of them has the keyboard, so nothing was sent; name one by window_id or title_contains, or click into it first");
     }
     // Revit's main window hands the keyboard on to its drawing.
     let raw = crate::look::canvases(top).first().copied().filter(|_| crate::look::is_revit(w)).unwrap_or(top) as isize;
@@ -677,11 +766,11 @@ pub fn run(id: &str, step: &Value, ctx: &mut Ctx, perms: &Permissions) -> Result
                     tgt = raw;
                 }
             }
-            let rep = repeat_of(step)?;
+            let (rep, window) = (repeat_of(step)?, receiver(win::focus_of(tgt as _)));
             let t = win::on_desktop(&_m.desktop, move || win::post_key(tgt as _, code, &mods, rep).map(|h| h as isize))?? as i64;
             let t = win::hwnd(t);
             ctx.last_window = Some(w.window_id);
-            json!({"key": key, "to_class": win::class(t), "window": w.title})
+            json!({"key": key, "to_class": win::class(t), "window": window})
         }
         "keys" => {
             // A run of plain keys, such as a Revit shortcut "VG" or "ZF".
@@ -708,14 +797,16 @@ pub fn run(id: &str, step: &Value, ctx: &mut Ctx, perms: &Permissions) -> Result
                 win::on_desktop(&_m.desktop, move || win::focus_control(raw as _))?;
                 tgt = raw as _;
             }
+            let window = receiver(win::focus_of(tgt));
             press_letters(tgt, seq, revit)?;
             ctx.last_window = Some(w.window_id);
-            json!({"keys": seq, "window": w.title, "shortcut": shortcut})
+            json!({"keys": seq, "window": window, "shortcut": shortcut})
         }
         "type" | "type_text" => {
             let text = s(step, "text").ok_or_else(|| anyhow!("type needs \"text\""))?;
             let (_m, _d, w) = keyboard_window(id, step, ctx, false)?;
             let t = win::focus_of(keyboard_target(&_m, &w, ctx)?);
+            let window = receiver(t);
             // The first digit typed over Revit's drawing opens a small box for the length, and the
             // rest belongs in that box.
             let first = text.chars().next().filter(|c| c.is_ascii_digit() && text.len() > 1 && win::class(t).starts_with("AfxFrameOrView"));
@@ -730,16 +821,17 @@ pub fn run(id: &str, step: &Value, ctx: &mut Ctx, perms: &Permissions) -> Result
                 win::post_chars(t, text);
             }
             ctx.last_window = Some(w.window_id);
-            json!({"typed_chars": text.chars().count(), "to_class": win::class(t)})
+            json!({"typed_chars": text.chars().count(), "to_class": win::class(t), "window": window})
         }
         "set_text" => {
             let text = s(step, "text").ok_or_else(|| anyhow!("set_text needs \"text\""))?;
             let (_m, _d, w) = keyboard_window(id, step, ctx, false)?;
             let t = win::focus_of(keyboard_target(&_m, &w, ctx)?);
+            let window = receiver(t);
             if !win::enter_text(t, text) {
                 bail!("the focused control ({}) did not take WM_SETTEXT; use ui_set_value or type", win::class(t));
             }
-            json!({"set_text": true, "now": win::get_text(t)})
+            json!({"set_text": true, "now": win::get_text(t), "window": window})
         }
         "wait" => {
             let ms = i(step, "ms").unwrap_or(500).clamp(0, 60_000) as u64;
@@ -816,7 +908,7 @@ pub fn run(id: &str, step: &Value, ctx: &mut Ctx, perms: &Permissions) -> Result
         }
         "focus_window" => {
             let (_m, _d, w) = target(id, step, ctx)?;
-            awake(id, win::hwnd(w.window_id))?;
+            awake(id, win::hwnd(w.window_id), false)?;
             win::activate(win::hwnd(w.window_id));
             ctx.last_window = Some(w.window_id);
             json!({"focused": w.title})
@@ -908,7 +1000,14 @@ pub fn run(id: &str, step: &Value, ctx: &mut Ctx, perms: &Permissions) -> Result
             ws::set_clipboard(id, text)?
         }
         "paste" | "paste_text" => paste(id, step, ctx)?,
-        "browser_open" => crate::browser::open(id, step, perms, &mut ctx.browser_target)?,
+        "browser_open" => {
+            let before = launches(id);
+            let out = crate::browser::open(id, step, perms, &mut ctx.browser_target);
+            if launches(id) != before {
+                (ctx.last_window, ctx.window_known) = (None, true);
+            }
+            out?
+        }
         "browser_targets" => crate::browser::targets_report(id, step)?,
         "browser_snapshot" => crate::browser::snapshot(id, step, &mut ctx.browser_target)?,
         "browser_navigate" => crate::browser::navigate(id, step, &mut ctx.browser_target)?,
@@ -929,7 +1028,7 @@ pub fn run(id: &str, step: &Value, ctx: &mut Ctx, perms: &Permissions) -> Result
             // A box without a title bar that holds the window is searched with it.
             let own_box = || !win::enabled(h) && win::dialog_of(h).is_some_and(|b| windows.contains(&(b as i64)));
             if !matches!(action.as_str(), "ui_invoke" | "ui_set_value") || own_box() {
-                awake(id, h)?;
+                awake(id, h, matches!(action.as_str(), "ui_read" | "ui_find"))?;
             } else if ready(id, h)? {
                 w = target(id, step, ctx)?.2;
                 windows = ui_windows(&d, step, &w)?;
@@ -1195,7 +1294,7 @@ fn read_selection(id: &str, ctx: &mut Ctx, m: &ws::Manifest, w: &win::WinInfo, c
         let (t, deleted) = crate::browser::selection(id, &browser, cut, ws::CLIPBOARD_MAX)?;
         return Ok((t, if cut && deleted { "browser_selection+delete" } else { "browser_selection" }, None));
     }
-    awake(id, win::hwnd(w.window_id))?;
+    awake(id, win::hwnd(w.window_id), false)?;
     let t = win::focus_of(keyboard_target(m, w, ctx)?);
     let cls = win::class(t);
     let lc = cls.to_ascii_lowercase();
@@ -1234,11 +1333,12 @@ fn clipboard_shortcut(id: &str, step: &Value, ctx: &mut Ctx, op: &str) -> Result
         return Ok(r);
     }
     // Text can be copied from a window that a dialog holds.
-    let (m, _d, w) = match keyboard_choice(id, step, ctx)? {
-        (m, d, w, _) if op == "copy" && !win::enabled(win::hwnd(w.window_id)) => (m, d, w),
+    let (m, _d, w) = match keyboard_choice(id, step, ctx, None)? {
+        (m, d, w) if op == "copy" && !win::enabled(win::hwnd(w.window_id)) => (m, d, w),
         _ => keyboard_window(id, step, ctx, true)?,
     };
     ctx.last_window = Some(w.window_id);
+    let window = if browser_of(&m, &w).is_some() { w.title.clone() } else { receiver(win::focus_of(win::hwnd(w.window_id))) };
     let (text, route, class) = read_selection(id, ctx, &m, &w, op == "cut").map_err(|e| anyhow!("{op} was not sent: the selection could not be read without the user's clipboard ({e})"))?;
     if text.is_empty() {
         bail!("{op} was not sent: nothing is selected in the focused control (the workspace clipboard is unchanged)");
@@ -1247,7 +1347,7 @@ fn clipboard_shortcut(id: &str, step: &Value, ctx: &mut Ctx, op: &str) -> Result
         bail!("{op} was not sent: the selection is larger than the 64 KiB workspace clipboard");
     }
     std::fs::write(ws::clipboard_path(id), &text)?;
-    Ok(json!({"shortcut": op, "route": route, "chars": text.chars().count(), "to_class": class, "window": w.title, "clipboard": "workspace (private); the user's clipboard was not used"}))
+    Ok(json!({"shortcut": op, "route": route, "chars": text.chars().count(), "to_class": class, "window": window, "clipboard": "workspace (private); the user's clipboard was not used"}))
 }
 
 /// The app_id of the workspace browser that a window belongs to. A window of another process of
@@ -1286,6 +1386,7 @@ fn paste(id: &str, step: &Value, ctx: &mut Ctx) -> Result<Value> {
         return Ok(json!({"pasted_chars": text.chars().count(), "method": "browser_insert_text", "detail": r, "window": w.title}));
     }
     let t = win::focus_of(keyboard_target(&m, &w, ctx)?);
+    let window = receiver(t);
     let cls = win::class(t).to_ascii_lowercase();
     // Edit, RichEdit and their superclasses (WinForms TextBox is WindowsForms10.EDIT.*).
     let edit_like = cls == "edit" || cls.starts_with("richedit") || cls.contains(".edit.") || cls.contains(".richedit");
@@ -1300,12 +1401,29 @@ fn paste(id: &str, step: &Value, ctx: &mut Ctx) -> Result<Value> {
     } else {
         bail!("method must be auto, browser, replace_sel or chars");
     };
-    Ok(json!({"pasted_chars": text.chars().count(), "method": method, "to_class": win::class(t), "window": w.title}))
+    Ok(json!({"pasted_chars": text.chars().count(), "method": method, "to_class": win::class(t), "window": window}))
 }
 
 /// Run a step in the workspace's own daemon (inside the hidden desktop).
 pub fn via_daemon(id: &str, step: &Value) -> Result<Value> {
     in_daemon(id, step, &mut Ctx::default())
+}
+
+/// How many programs were started in a workspace. Terminals and commands that only print have no
+/// window here.
+fn launches(id: &str) -> usize {
+    ws::load(id).map_or(0, |m| m.apps.iter().filter(|a| !matches!(a.kind.as_str(), "terminal" | "run")).count())
+}
+
+impl Ctx {
+    /// Forget the window used last when a program was started since: the next step means that one.
+    /// The daemon asks before each step, as most programs are started by the server, not by it.
+    pub fn forget_after_launch(&mut self, id: &str) {
+        let now = launches(id);
+        if self.launches.replace(now).is_some_and(|before| before != now) {
+            self.last_window = None;
+        }
+    }
 }
 
 /// The daemon and the server each run a part of a batch: both must mean the same window by "the
@@ -1808,23 +1926,27 @@ mod tests {
         let (tx, panes) = std::sync::mpsc::channel();
         let _thread = Window::with(&ws.desktop(), "Behind", true, move |_| tx.send(open()).unwrap());
         let (id, panes) = (ws.id.clone(), panes.recv().unwrap());
-        // New windows take the keyboard one after the other, once their thread gets to it. Wait
-        // until it stays where it is.
         win::on_desktop(&ws.desktop(), move || {
             let panes: Vec<HWND> = panes.into_iter().map(|h| h as HWND).collect();
-            let (mut same, mut had) = (0, None);
-            for _ in 0..60 {
-                std::thread::sleep(Duration::from_millis(50));
-                let has = win::focused(panes[0]);
-                same = if has.is_some() && has == had { same + 1 } else { 0 };
-                had = has;
-                if same == 10 {
-                    break;
-                }
-            }
+            settled(panes[0]);
             f(id, panes)
         })
         .unwrap();
+    }
+
+    /// New windows take the keyboard one after the other, once their thread gets to it. Wait until it
+    /// stays where it is.
+    fn settled(h: HWND) {
+        let (mut same, mut had) = (0, None);
+        for _ in 0..60 {
+            std::thread::sleep(Duration::from_millis(50));
+            let has = win::focused(h);
+            same = if has.is_some() && has == had { same + 1 } else { 0 };
+            had = has;
+            if same == 10 {
+                break;
+            }
+        }
     }
 
     fn switch(h: HWND, on: bool) {
@@ -1965,6 +2087,155 @@ mod tests {
             assert!(on_wine() || e.contains("no element matches"), "{e}");
             assert!(t0.elapsed() < FREE * 4, "it waited for each bar: {:?}", t0.elapsed());
         });
+    }
+
+    /// Every sequence that reviews of this choice came up with. The windows are listed top first,
+    /// and "0.6.3" says what that version did where it was something else: it took the window on
+    /// top, and the text went to whatever had the keyboard in the thread of that window.
+    #[test]
+    fn keys_and_text_go_to_the_window_that_is_meant() {
+        use Choice::*;
+        // The windows of the sequences. A is another document or program, W a window that only shows
+        // progress, B a box without a title bar, X a window that does not fit.
+        const MAIN: i64 = 1;
+        const PALETTE: i64 = 2;
+        const DIALOG: i64 = 3;
+        const A: i64 = 4;
+        const W: i64 = 5;
+        const B: i64 = 6;
+        const X: i64 = 7;
+        let on = |window, thread| Fit { window, thread, enabled: true, aside: false, dialog: None };
+        let off = |window, thread, dialog| Fit { enabled: false, dialog, ..on(window, thread) };
+        let aside = |window, thread| Fit { aside: true, ..on(window, thread) };
+        let has = |thread, window| Keyboard { thread, windows: vec![window], captioned: true };
+        let nobody: Option<i64> = None;
+        let rows = vec![
+            // Second review, 1: a palette is switched off with its main window. The main window owns the dialog.
+            ("palette used last, dialog open", vec![on(DIALOG, 1), off(PALETTE, 1, Some(DIALOG)), off(MAIN, 1, Some(DIALOG))], vec![has(1, DIALOG)], Some(PALETTE), nobody, This(DIALOG)),
+            // 0.6.3: into the dialog, without a word.
+            ("palette named, dialog open", vec![off(PALETTE, 1, Some(DIALOG))], vec![has(1, DIALOG)], Some(PALETTE), nobody, Held(PALETTE, DIALOG)),
+            // 0.6.3: into the dialog, without a word.
+            ("main window named, dialog without an owner", vec![off(MAIN, 1, Some(DIALOG))], vec![has(1, DIALOG)], Some(MAIN), nobody, Held(MAIN, DIALOG)),
+            ("dialog without a title bar", vec![aside(DIALOG, 1), off(MAIN, 1, Some(DIALOG))], vec![has(1, DIALOG)], Some(MAIN), nobody, This(DIALOG)),
+            // Second review, 4: a palette always lies above its main window.
+            ("field of the main window clicked, palette above", vec![on(PALETTE, 1), on(MAIN, 1)], vec![has(1, MAIN)], Some(MAIN), nobody, This(MAIN)),
+            ("the same in a new session", vec![on(PALETTE, 1), on(MAIN, 1)], vec![has(1, MAIN)], None, nobody, This(MAIN)),
+            ("palette clicked", vec![on(PALETTE, 1), on(MAIN, 1)], vec![has(1, PALETTE)], Some(PALETTE), nobody, This(PALETTE)),
+            // Second review, 5: 0.6.3 cut the selection in X.
+            ("cut, named window at work, keyboard elsewhere", vec![off(MAIN, 1, None)], vec![has(1, X)], Some(X), nobody, Wait(MAIN)),
+            ("cut, after the wait", vec![on(MAIN, 1)], vec![has(1, X)], Some(X), Some(MAIN), This(MAIN)),
+            // Third review, B: the main window switches off only itself while it works.
+            // 0.6.3: into the field of the main window, although that is switched off.
+            ("at work, toolbox of another main window open", vec![on(PALETTE, 1), on(A, 1), off(MAIN, 1, None)], vec![has(1, MAIN)], Some(MAIN), nobody, Wait(MAIN)),
+            ("the same in a new session", vec![on(PALETTE, 1), on(A, 1), off(MAIN, 1, None)], vec![has(1, MAIN)], None, nobody, Wait(MAIN)),
+            // 0.6.3: as above. A window that the busy one owns counts as its dialog, and is only named.
+            ("at work, own toolbox open", vec![on(PALETTE, 1), off(MAIN, 1, Some(PALETTE))], vec![has(1, MAIN)], Some(MAIN), nobody, Held(MAIN, PALETTE)),
+            // 0.6.3: into the palette.
+            ("at work, own toolbox open, the keyboard lost", vec![on(PALETTE, 1), off(MAIN, 1, Some(PALETTE))], vec![], Some(MAIN), nobody, Held(MAIN, PALETTE)),
+            // 0.6.3: into the dialog.
+            ("title of main window and palette, dialog has another", vec![on(PALETTE, 1), off(MAIN, 1, Some(DIALOG))], vec![has(1, DIALOG)], Some(MAIN), nobody, Held(MAIN, DIALOG)),
+            // Fourth review, E.
+            ("second program started, the first used before", vec![on(A, 2), on(MAIN, 1)], vec![has(2, A), has(1, MAIN)], None, nobody, This(A)),
+            ("the same when nobody noticed the start", vec![on(A, 2), on(MAIN, 1)], vec![has(2, A), has(1, MAIN)], Some(MAIN), nobody, This(A)),
+            ("message box of a worker thread", vec![on(DIALOG, 2), on(MAIN, 1)], vec![has(2, DIALOG), has(1, MAIN)], Some(MAIN), nobody, This(DIALOG)),
+            ("message box of a worker thread, no focus known", vec![on(DIALOG, 2), on(MAIN, 1)], vec![has(1, MAIN)], Some(MAIN), nobody, This(DIALOG)),
+            // Fourth review, F. 0.6.3: into the progress window.
+            ("at work, progress window on another thread", vec![on(W, 2), off(MAIN, 1, None)], vec![has(2, W)], Some(MAIN), nobody, Wait(MAIN)),
+            ("the same, after the wait", vec![on(W, 2), on(MAIN, 1)], vec![has(2, W)], Some(MAIN), Some(MAIN), This(MAIN)),
+            ("after the wait, not used last, with a palette", vec![on(W, 2), on(PALETTE, 1), on(MAIN, 1)], vec![has(2, W)], None, Some(MAIN), This(MAIN)),
+            ("a result window came up in the thread during the wait", vec![on(A, 1), on(MAIN, 1)], vec![has(1, A)], Some(MAIN), Some(MAIN), This(A)),
+            // Fourth review, the cases that were right.
+            ("file dialog of the same program", vec![on(DIALOG, 1), off(MAIN, 1, Some(DIALOG))], vec![has(1, DIALOG)], Some(MAIN), nobody, This(DIALOG)),
+            ("two documents of one thread", vec![on(A, 1), on(MAIN, 1)], vec![has(1, MAIN)], Some(A), nobody, This(MAIN)),
+            ("window used last is closed, keyboard in the lower one", vec![on(A, 1), on(MAIN, 1)], vec![has(1, MAIN)], Some(99), nobody, This(MAIN)),
+            ("window used last is closed, no keyboard", vec![on(A, 1), on(MAIN, 1)], vec![], Some(99), nobody, This(A)),
+            // Further ones. 0.6.3: into X.
+            ("two fit, the keyboard is in a third", vec![on(PALETTE, 1), on(MAIN, 1)], vec![has(1, X)], None, nobody, Several),
+            // 0.6.3: into X.
+            ("two fit, one was used last, the keyboard is in a third", vec![on(PALETTE, 1), on(MAIN, 1)], vec![has(1, X)], Some(MAIN), nobody, This(MAIN)),
+            // 0.6.3: into X.
+            ("one fits, the keyboard is in another", vec![on(MAIN, 1)], vec![has(1, X)], Some(X), nobody, This(MAIN)),
+            // 0.6.3: into the helper, where nobody sees it.
+            ("the keyboard is in a helper outside the screen", vec![on(PALETTE, 1), on(MAIN, 1), aside(W, 1)], vec![has(1, W)], Some(MAIN), nobody, This(MAIN)),
+            ("the same in a new session", vec![on(PALETTE, 1), on(MAIN, 1), aside(W, 1)], vec![has(1, W)], None, nobody, Several),
+            ("a drop-down of the main window has the keyboard", vec![aside(B, 1), on(PALETTE, 1), on(MAIN, 1)], vec![Keyboard { thread: 1, windows: vec![B, MAIN], captioned: true }], None, nobody, This(MAIN)),
+            ("a box without a title bar and an owner has it", vec![on(PALETTE, 1), on(MAIN, 1)], vec![Keyboard { thread: 1, windows: vec![B], captioned: false }], None, nobody, This(PALETTE)),
+            // 0.6.3: into the menu.
+            ("a menu on top, on a thread of its own", vec![aside(B, 2), on(MAIN, 1)], vec![has(1, MAIN)], None, nobody, This(MAIN)),
+            ("only a menu fits", vec![aside(B, 1)], vec![], None, nobody, This(B)),
+            // As in 0.6.3, though the lower one was clicked before: a new window looks the same from
+            // here. The reply names the window.
+            ("two programs, the lower one was clicked", vec![on(A, 2), on(MAIN, 1)], vec![has(2, A), has(1, MAIN)], Some(MAIN), nobody, This(A)),
+            ("no window fits", vec![], vec![], Some(MAIN), nobody, Nothing),
+        ];
+        let wrong: Vec<String> = rows.iter().filter_map(|(what, fits, keyboards, last, waited, want)| Some(choose(fits, keyboards, *last, *waited)).filter(|got| got != want).map(|got| format!("{what}: {got:?}, not {want:?}"))).collect();
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    #[test]
+    fn of_two_programs_the_one_on_top_gets_the_text_and_the_reply_names_it() {
+        use crate::testkit::{pane, Window, Workspace};
+        let ws = Workspace::start("threads");
+        // Two windows, each with a thread and so a keyboard of its own.
+        let open = |title: &'static str, y| {
+            let (tx, made) = std::sync::mpsc::channel();
+            let thread = Window::with(&ws.desktop(), "Behind", true, move |_| tx.send(pane(title, (10, y), 0, true)).unwrap());
+            (thread, made.recv().unwrap())
+        };
+        let ((_one, first), (_two, second)) = (open("First - Notes", 10), open("Second - Notes", 150));
+        let id = ws.id.clone();
+        win::on_desktop(&ws.desktop(), move || {
+            let p = [first as HWND, second as HWND];
+            p.iter().for_each(|h| settled(*h));
+            p.iter().for_each(|h| assert!(win::focus_control(field(*h))));
+            assert!(win::raise(p[1]));
+            let go = |s: Value| {
+                let mut ctx = Ctx { last_window: Some(first as i64), ..Default::default() };
+                run(&id, &s, &mut ctx, &Permissions::default()).map(|r| r["window"].as_str().unwrap_or("none").to_string()).unwrap_or_else(|e| e.to_string())
+            };
+            let window = json!({"title_contains": "notes"});
+            let mut to = vec![];
+            for step in [json!({"action": "type", "text": "1"}), json!({"action": "key", "key": "2"}), json!({"action": "keys", "keys": "3"}), json!({"action": "paste", "text": "4"})] {
+                let mut step = step;
+                step["window"] = window.clone();
+                to.push(go(step));
+            }
+            assert_eq!(to, ["Second - Notes"; 4]);
+            // The one used before is at work: it is meant, also after the wait.
+            switch(p[0], false);
+            let back = soon(p[0], |h| switch(h, true));
+            assert_eq!(go(json!({"action": "type", "text": "5", "window": window})), "First - Notes");
+            back.join().unwrap();
+            // Wine takes the keyboard from a window that is switched off.
+            win::focus_control(field(p[0]));
+            assert_eq!(go(json!({"action": "set_text", "text": "all", "window_id": first as i64})), "First - Notes");
+            assert_eq!(go(json!({"action": "type", "text": "6"})), "First - Notes");
+            let t = texts(&p);
+            let digits = |t: &str| t.chars().filter(char::is_ascii_digit).collect::<String>();
+            // The test's windows make no letters of keys.
+            assert!(["1", "4"].iter().all(|n| t[1].contains(n)) && !t[1].contains('5'), "{t:?}");
+            assert_eq!((digits(&t[0]).as_str(), t[0].contains("all")), ("6", true), "{t:?}");
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn a_launch_clears_the_window_used_last() {
+        use crate::testkit::{app, Workspace};
+        let ws = Workspace::on_paper("clears", false, vec![app("app-1", "one", 0)]);
+        let mut ctx = Ctx::default();
+        ctx.forget_after_launch(&ws.id);
+        ctx.last_window = Some(5);
+        let terminal = ws::App { kind: "terminal".into(), ..app("app-2", "two", 0) };
+        ws.set_apps(vec![app("app-1", "one", 0), terminal.clone()]);
+        ctx.forget_after_launch(&ws.id);
+        assert_eq!(ctx.last_window, Some(5), "a terminal has no window");
+        ws.set_apps(vec![app("app-1", "one", 0), terminal, app("app-3", "three", 0)]);
+        ctx.forget_after_launch(&ws.id);
+        assert_eq!(ctx.last_window, None);
+        ctx.last_window = Some(6);
+        ctx.forget_after_launch(&ws.id);
+        assert_eq!(ctx.last_window, Some(6));
     }
 
     #[test]

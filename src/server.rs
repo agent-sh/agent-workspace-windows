@@ -1273,21 +1273,22 @@ impl Server {
                 Err(e) => fail(e),
             };
         }
+        let before: Vec<i64> = ws::open(&id).map(|(_, d)| win::list_windows(&d, false).iter().map(|w| w.window_id).collect()).unwrap_or_default();
         let app = match ws::launch(&id, &p.command, &p.args.unwrap_or_default(), p.cwd.as_deref(), p.name, p.software_render.unwrap_or(false), &self.perms, &env) {
             Ok(a) => a,
             Err(e) => return fail(e),
         };
+        let mut out = json!({"app": app, "window": null});
         let wait = p.wait_window_ms.unwrap_or(20_000);
-        let window = if wait > 0 {
-            let wm = WindowMatch { pid: Some(app.pid), ..Default::default() };
-            match ws::wait_window(&id, &wm, wait) {
-                Ok(w) => json!(w),
-                Err(_) => json!(format!("no window from pid {} yet; some programs start a second process: check workspace_list_windows", app.pid)),
+        if wait > 0 {
+            match ws::first_window(&id, &app, &before, wait) {
+                Ok(Value::Object(found)) => out.as_object_mut().unwrap().extend(found),
+                Ok(_) => {}
+                // It was started, whatever came between.
+                Err(e) => out["note"] = json!(format!("{e}")),
             }
-        } else {
-            Value::Null
-        };
-        text(json!({"app": app, "window": window}))
+        }
+        text(out)
     }
 
     #[tool(name = "workspace_list_apps", description = "Apps launched in the workspace and whether they still run.", annotations(read_only_hint = true, open_world_hint = false))]

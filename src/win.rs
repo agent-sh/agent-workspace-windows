@@ -515,6 +515,11 @@ pub fn shown(h: HWND) -> bool {
     unsafe { IsWindowVisible(h) != 0 }
 }
 
+/// A window with a title bar: a main window or a dialog, not a menu or a drop-down list.
+pub fn has_caption(h: HWND) -> bool {
+    unsafe { GetWindowLongW(h, GWL_STYLE) as u32 & WS_CAPTION == WS_CAPTION }
+}
+
 /// False while a modal dialog holds the window.
 pub fn enabled(h: HWND) -> bool {
     unsafe { IsWindowEnabled(h) != 0 }
@@ -556,6 +561,20 @@ const ANSWER_MS: u32 = 5_000;
 /// For calls that wait for the program without a limit of their own.
 fn answers(h: HWND) -> bool {
     unsafe { ask(h, WM_NULL, 0, 0) }.is_some()
+}
+
+/// Give a busy program time to answer. False when it did not within that time.
+pub fn wait_answer(h: HWND, wait: Duration) -> bool {
+    let t0 = Instant::now();
+    loop {
+        if answers(h) {
+            return true;
+        }
+        if t0.elapsed() >= wait || !is_window(h) {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
 }
 
 /// Move, size or stack a window of another program. One that hangs does it once it goes on.
@@ -706,7 +725,7 @@ pub fn capture_window(h: HWND) -> Picture {
     static LEFT: Mutex<Vec<isize>> = Mutex::new(vec![]);
     let left = || LEFT.lock().unwrap_or_else(|e| e.into_inner());
     let raw = h as isize;
-    let hangs = || anyhow!("not in the picture, its program does not answer. If it is only busy, use wait_ready and take the picture again");
+    let hangs = || anyhow!("not in the picture, its program does not answer. If it is only busy, use wait_ready and take the picture again; if it hangs, workspace_kill_app ends it");
     if left().contains(&raw) {
         return Err(hangs());
     }
@@ -763,7 +782,40 @@ fn print_window(h: HWND) -> Picture {
         if ok == 0 {
             bail!("PrintWindow failed");
         }
-        Ok((w, hh, data))
+        Ok((w, hh, to_full_size(w, hh, data, drawn_scale(h))))
+    }
+}
+
+/// How large a window draws itself, against the size it has: less than 1 for a program that knows
+/// nothing of display scaling. It draws for 96 dpi, and Windows stretches that on a real screen.
+fn drawn_scale(h: HWND) -> f64 {
+    use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
+    let (mut x, mut y) = (0u32, 0u32);
+    let own = unsafe { GetDpiForWindow(h) };
+    let screen = unsafe { GetDpiForMonitor(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), MDT_EFFECTIVE_DPI, &mut x, &mut y) };
+    if screen < 0 || own == 0 || x == 0 {
+        return 1.0;
+    }
+    f64::from(own) / f64::from(x)
+}
+
+/// A picture that fills only the top left part of its window, stretched to the whole of it, so
+/// that everything stands where the window has it. One that is drawn beyond that part stays.
+fn to_full_size(w: i32, h: i32, data: Vec<u8>, scale: f64) -> Vec<u8> {
+    // Rounded up: a last row or column may be only partly drawn.
+    let (dw, dh) = ((f64::from(w) * scale).ceil() as i32, (f64::from(h) * scale).ceil() as i32);
+    if scale > 0.99 || dw < 1 || dh < 1 {
+        return data;
+    }
+    let drawn = |x: i32, y: i32| data[((y * w + x) * 4) as usize..][..3] != [0, 0, 0];
+    if (0..h).any(|y| (if y <= dh { dw + 1 } else { 0 }..w).any(|x| drawn(x, y))) {
+        return data;
+    }
+    let part = |img: &image::RgbaImage| image::imageops::crop_imm(img, 0, 0, dw as u32, dh as u32).to_image();
+    match image::RgbaImage::from_raw(w as u32, h as u32, data) {
+        // The order of the colours does not matter here.
+        Some(img) => image::imageops::resize(&part(&img), w as u32, h as u32, image::imageops::FilterType::Triangle).into_raw(),
+        None => vec![0; (w * h * 4) as usize],
     }
 }
 
@@ -1277,6 +1329,19 @@ pub fn launch_logged(desktop_name: &str, command_line: &str, cwd: Option<&str>, 
     Ok(p)
 }
 
+/// Why Windows did not start a program, and what to do about it.
+fn start_error(line: &str, cwd: Option<&str>, code: u32) -> String {
+    let why = match code {
+        2 | 3 => "there is no such program. Give its full path; workspace_run_app with where.exe finds one that is on PATH".to_string(),
+        5 => "Windows does not allow it (access denied)".to_string(),
+        193 | 216 => "this is no program that Windows can run here. To open a document, start its program and give the file in args".to_string(),
+        267 => format!("cwd is not a folder: {}", cwd.unwrap_or("")),
+        740 => "it needs administrator rights, which nothing in the workspace has. Tell the user; do not look for a way round it".to_string(),
+        _ => "Windows did not start it".to_string(),
+    };
+    format!("{line} did not start: {why} (error {code})")
+}
+
 #[allow(clippy::too_many_arguments)]
 fn spawn_logged(desktop_name: &str, command_line: &str, cwd: Option<&str>, job: &Job, env: &[(String, String)], out: &std::path::Path, err: &std::path::Path, no_window: bool) -> Result<Proc> {
     const PROC_THREAD_ATTRIBUTE_HANDLE_LIST: usize = 0x0002_0002;
@@ -1335,7 +1400,7 @@ fn spawn_logged(desktop_name: &str, command_line: &str, cwd: Option<&str>, job: 
     unsafe { DeleteProcThreadAttributeList(attrs) };
     close_all();
     if ok == 0 {
-        bail!("CreateProcessW failed for {command_line:?}: error {e}");
+        bail!("{}", start_error(command_line, cwd, e));
     }
     let run_job = match create_anon_job() {
         Ok(j) => j,
@@ -1354,7 +1419,7 @@ fn spawn_logged(desktop_name: &str, command_line: &str, cwd: Option<&str>, job: 
             TerminateProcess(pi.hProcess, 1);
             CloseHandle(pi.hThread);
             CloseHandle(pi.hProcess);
-            bail!("AssignProcessToJobObject failed: error {e}");
+            bail!("{command_line} was started and ended at once: it cannot be kept inside the workspace (error {e}). Store programs run outside it; use the classic program");
         }
         ResumeThread(pi.hThread);
         CloseHandle(pi.hThread);
@@ -1564,7 +1629,7 @@ pub fn spawn_pty(desktop_name: &str, command_line: &str, cwd: Option<&str>, job:
     let e = last_error();
     unsafe { DeleteProcThreadAttributeList(attrs) };
     if ok == 0 {
-        return Err(fail(format!("CreateProcessW failed for {command_line:?}: error {e}")));
+        return Err(fail(start_error(command_line, cwd, e)));
     }
     unsafe {
         if AssignProcessToJobObject(job.0, pi.hProcess) == 0 {
@@ -1672,6 +1737,30 @@ mod tests {
         assert!(is_group_box("Button", 0x5000_0007));
         assert!(!is_group_box("Button", 0x5000_0001));
         assert!(!is_group_box("Edit", 0x5000_0007));
+    }
+
+    #[test]
+    fn a_window_drawn_too_small_fills_its_place_again() {
+        // 100 x 50 with a mark at 40,20 of the 80 x 40 that were drawn.
+        let paint = |beyond: bool| {
+            let mut d = vec![0u8; 100 * 50 * 4];
+            for y in 0..40 {
+                for x in 0..80 {
+                    let c = if (38..42).contains(&x) && (18..22).contains(&y) { 10 } else { 200 };
+                    d[(y * 100 + x) * 4..][..3].fill(c);
+                }
+            }
+            if beyond {
+                d[(48 * 100 + 98) * 4..][..3].fill(200);
+            }
+            d
+        };
+        let at = |d: &[u8], x: usize, y: usize| d[(y * 100 + x) * 4];
+        let full = to_full_size(100, 50, paint(false), 0.8);
+        assert_eq!((at(&full, 50, 25), at(&full, 40, 20), at(&full, 98, 48)), (10, 200, 200), "the mark belongs at 50,25");
+        for (kept, d, scale) in [("drawn at full size", paint(false), 1.0), ("drawn beyond that part", paint(true), 0.8)] {
+            assert_eq!(to_full_size(100, 50, d.clone(), scale), d, "{kept}");
+        }
     }
 
     #[test]

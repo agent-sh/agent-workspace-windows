@@ -529,6 +529,37 @@ pub fn launch(id: &str, command: &str, args: &[String], cwd: Option<&str>, name:
     Ok(app)
 }
 
+/// The first window of a program that was just started; `before` are the windows from before. One
+/// that ends without a window is told at once, and so is one that handed over to another program.
+pub fn first_window(id: &str, app: &App, before: &[i64], wait_ms: u64) -> Result<Value> {
+    let t0 = Instant::now();
+    let mut ended: Option<Instant> = None;
+    loop {
+        let (_m, d) = open(id)?;
+        let windows = win::list_windows(&d, false);
+        if let Some(w) = windows.iter().find(|w| w.pid == app.pid) {
+            return Ok(json!({"window": w}));
+        }
+        if ended.is_none() && !app.runs() {
+            ended = Some(Instant::now());
+        }
+        if let Some(t) = ended {
+            if let Some(w) = windows.iter().find(|w| !before.contains(&w.window_id)) {
+                return Ok(json!({"window": w, "note": format!("{} ended after it had started another program, pid {}, which owns this window: name the window by window_id or title_contains, not by app", app.app_id, w.pid)}));
+            }
+            if t.elapsed() > Duration::from_secs(3) {
+                let text = |p: &Option<PathBuf>| p.as_ref().map(|p| tail(p, 2000).0).unwrap_or_default();
+                return Ok(json!({"window": null, "ended": true, "stdout": text(&app.stdout_log), "stderr": text(&app.stderr_log), "note": "the program ended and showed no window. Check its arguments and cwd. A command that prints and ends belongs in workspace_run_app, a console program that stays in workspace_run_in_terminal"}));
+            }
+        }
+        if t0.elapsed() > Duration::from_millis(wait_ms) {
+            let others: Vec<&WinInfo> = windows.iter().filter(|w| !before.contains(&w.window_id)).collect();
+            return Ok(json!({"window": null, "new_windows_of_others": others, "note": format!("{} runs and has shown no window within {wait_ms} ms. If it is still loading, use workspace_wait_window; workspace_read_app_log shows what it printed", app.app_id)}));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
 pub fn kill_app(id: &str, target: &str, dry_run: bool) -> Result<Value> {
     let m = load(id)?;
     let app = live_app(&m, target)?;
@@ -721,6 +752,11 @@ pub fn composite_with(id: &str, only: Option<&WindowMatch>, fill: Option<&crate:
                         }
                         canvas.put_pixel(cx as u32, cy as u32, image::Rgba([r, g, b, 255]));
                     }
+                }
+                // A dialog centres itself on the real screen, which may be larger than the workspace.
+                let hidden = (w.x < -16 || w.y < -16 || w.x + w.width > m.width + 16 || w.y + w.height > m.height + 16) && !w.title.is_empty();
+                if hidden && only.is_none_or(WindowMatch::is_empty) {
+                    notes.push(format!("window {:?} is partly outside this picture ({}, {}, {} x {} in a workspace of {} x {}): bring it in with move_window x=0 y=0, or maximize_window", w.title, w.x, w.y, w.width, w.height, m.width, m.height));
                 }
                 if blank {
                     notes.push(format!("window {:?} captured blank: if it is a WPF app, relaunch it with software_render=true", w.title));
@@ -1275,6 +1311,33 @@ mod tests {
         assert_eq!(line(r#""C:\Program Files\Revit.exe""#, &[r"C:\My Files\", "x"]).unwrap(), r#""C:\Program Files\Revit.exe" "C:\My Files\\" x"#);
         assert!(line(r#""C:\Windows\cmd.exe" "C:\revit.exe""#, &[]).is_err());
         assert!(line("C:/Users/x/AppData/Local/Microsoft/WindowsApps/revit.exe", &[]).is_err());
+    }
+
+    #[test]
+    fn a_program_that_ends_without_a_window_is_told_at_once() {
+        let ws = crate::testkit::Workspace::start("nowindow");
+        let log = dir(&ws.id).join("app-1.stderr");
+        fs::write(&log, "no such project").unwrap();
+        let app = App { stderr_log: Some(log), ..crate::testkit::app("app-1", "form", 4_000_000_000) };
+        let (id, t0) = (ws.id.clone(), Instant::now());
+        let r = win::on_desktop(&ws.desktop(), move || first_window(&id, &app, &[], 20_000)).unwrap().unwrap();
+        assert!(t0.elapsed() < Duration::from_secs(10), "waited {:?} for a window of a program that had ended", t0.elapsed());
+        assert_eq!((&r["ended"], &r["stderr"]), (&json!(true), &json!("no such project")), "{r}");
+    }
+
+    #[test]
+    fn a_program_that_cannot_start_says_what_to_do() {
+        let ws = crate::testkit::Workspace::start("nostart");
+        let folder = crate::testkit::Folder::new("nostart");
+        let text = folder.0.join("notes.txt");
+        fs::write(&text, "x").unwrap();
+        let start = |command: &str, cwd: Option<&str>| run_app(&ws.id, command, &[], cwd, &[], None, 1000, 1000, true, &crate::Permissions::default()).unwrap_err().to_string();
+        let gone = start(r"C:\no\such\program.exe", None);
+        assert!(gone.contains("no such program") && gone.contains("full path"), "{gone}");
+        let document = start(&text.display().to_string(), None);
+        assert!(document.contains("start its program"), "{document}");
+        let folder = start("cmd.exe", Some(r"C:\no\such\folder"));
+        assert!(folder.contains(r"cwd is not a folder: C:\no\such\folder"), "{folder}");
     }
 
     #[test]

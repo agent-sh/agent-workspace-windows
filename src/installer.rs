@@ -89,9 +89,18 @@ fn linked_file(cfg_path: &Path) -> Result<PathBuf> {
     cfg_path.canonicalize().with_context(|| format!("{} is a link, and the file it leads to cannot be opened. Correct or delete the link and run this again", cfg_path.display()))
 }
 
+/// A file that is marked read-only opens as any other and is refused only when it is replaced.
+fn not_read_only(cfg_path: &Path) -> Result<()> {
+    if std::fs::metadata(cfg_path).is_ok_and(|m| m.permissions().readonly()) {
+        bail!("{} is marked read-only and was left as it is. Right-click it, choose Properties, clear Read-only and run this again", cfg_path.display());
+    }
+    Ok(())
+}
+
 /// Replace Claude's settings in one step, with a copy of the file as it was next to it.
 fn save_config(cfg_path: &Path, cfg: &Value) -> Result<()> {
     let cfg_path = &linked_file(cfg_path)?;
+    not_read_only(cfg_path)?;
     let text = serde_json::to_vec_pretty(cfg)?;
     let backup = cfg_path.exists().then(|| cfg_path.with_extension(format!("json.bak-{}", crate::ws::now())));
     let tmp = cfg_path.with_extension("json.tmp");
@@ -126,6 +135,7 @@ fn new_config(cfg_path: &Path, exe: &Path, perm: &Path, recipes: &Path) -> Resul
     check_entry(entry).with_context(|| format!("the server {ENTRY} in {} would not start. Correct that entry, or take it out, and run setup again. Nothing in Claude's settings was changed", cfg_path.display()))?;
     // To replace a file is to delete the old one, which a program that has it open may not allow.
     let file = linked_file(cfg_path)?;
+    not_read_only(&file)?;
     match std::fs::OpenOptions::new().access_mode(DELETE).open(&file) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(not_replaced(&file, e)),
         _ => Ok(cfg),
@@ -589,6 +599,16 @@ mod tests {
         let (r, ended, copied) = go(&cfg);
         assert!(r.as_ref().is_err_and(|e| e.contains("quit Claude")) && !ended && !copied, "held open: {r:?}, ended the old copies: {ended}");
         drop(held);
+        let read_only = |on| {
+            let mut p = std::fs::metadata(&cfg).unwrap().permissions();
+            p.set_readonly(on);
+            std::fs::set_permissions(&cfg, p).unwrap();
+        };
+        read_only(true);
+        let ((r, ended, copied), removed) = (go(&cfg), remove_from_config(&cfg).map_err(|e| e.to_string()));
+        read_only(false);
+        assert!(r.as_ref().is_err_and(|e| e.contains("marked read-only")) && !ended && !copied, "read-only: {r:?}, ended the old copies: {ended}");
+        assert!(removed.as_ref().is_err_and(|e| e.contains("marked read-only")), "{removed:?}");
         assert_eq!(go(&cfg), (Ok(None), true, true));
         assert_eq!(go(&f.0.join(r"new\claude_desktop_config.json")), (Ok(None), true, true), "a first setup");
     }

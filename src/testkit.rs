@@ -94,6 +94,16 @@ pub fn app(app_id: &str, name: &str, pid: u32) -> App {
     App { app_id: app_id.into(), name: Some(name.into()), pid, command: "\"form.exe\"".into(), started: 1, kind: "app".into(), ..Default::default() }
 }
 
+/// The command of a menu that a Window with a menu was given last.
+pub static COMMAND: AtomicU32 = AtomicU32::new(0);
+
+unsafe extern "system" fn takes_commands(h: HWND, m: u32, w: usize, l: isize) -> isize {
+    if m == WM_COMMAND {
+        COMMAND.store(w as u32, Ordering::SeqCst);
+    }
+    DefWindowProcW(h, m, w, l)
+}
+
 /// A 300 x 200 window at 10,10 of a workspace's desktop, on a thread of its own.
 pub struct Window {
     pub hwnd: isize,
@@ -102,7 +112,9 @@ pub struct Window {
 }
 
 impl Window {
-    /// With answers=false its program has stopped answering: no message is ever taken.
+    /// With answers=false its program has stopped answering: no message is ever taken. One of the
+    /// class "Menus" has a title bar and two menus: File with New (1) and the grey Save (2), and
+    /// Help with About (3).
     pub fn open(desktop: &str, class: &str, answers: bool) -> Window {
         let (tx, rx) = mpsc::channel();
         let stop = Arc::new(AtomicBool::new(false));
@@ -112,11 +124,21 @@ impl Window {
             win::set_thread_desktop(&d).unwrap();
             unsafe {
                 let mut c: WNDCLASSW = std::mem::zeroed();
-                c.lpfnWndProc = Some(DefWindowProcW);
+                c.lpfnWndProc = Some(takes_commands);
                 c.lpszClassName = class.as_ptr();
                 RegisterClassW(&c);
                 let null = std::ptr::null_mut();
-                let h = CreateWindowExW(0, class.as_ptr(), class.as_ptr(), WS_POPUP | WS_VISIBLE, 10, 10, 300, 200, null, null, null, std::ptr::null());
+                let (mut style, mut bar) = (WS_POPUP | WS_VISIBLE, null);
+                if class == win::wide("Menus") {
+                    (style, bar) = (WS_OVERLAPPEDWINDOW | WS_VISIBLE, CreateMenu());
+                    let (file, help) = (CreatePopupMenu(), CreatePopupMenu());
+                    AppendMenuW(file, MF_STRING, 1, win::wide("New").as_ptr());
+                    AppendMenuW(file, MF_STRING | MF_GRAYED, 2, win::wide("Save").as_ptr());
+                    AppendMenuW(help, MF_STRING, 3, win::wide("About").as_ptr());
+                    AppendMenuW(bar, MF_POPUP, file as usize, win::wide("File").as_ptr());
+                    AppendMenuW(bar, MF_POPUP, help as usize, win::wide("Help").as_ptr());
+                }
+                let h = CreateWindowExW(0, class.as_ptr(), class.as_ptr(), style, 10, 10, 300, 200, null, bar, null, std::ptr::null());
                 tx.send(h as isize).unwrap();
                 while !done.load(Ordering::SeqCst) {
                     let mut m: MSG = std::mem::zeroed();

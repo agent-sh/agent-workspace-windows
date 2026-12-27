@@ -19,7 +19,7 @@ Look once (`workspace_observe`), plan the next 3-15 steps you are sure of, run t
 
 Pick the fastest route per control:
 - **Keys** (about 70 ms): shortcuts (`{"action":"keys","keys":"VG"}`), `key` with modifiers (`ctrl+s`), Tab, Enter, Esc, and Alt keys for the menus of classic apps. Works for WPF and classic apps, but a plain WPF menu bar closes its menus again at once: use the shortcut of the command, or a button for it.
-- **Classic Win32 controls** (a few ms): `click` at coordinates, `type`, `ui_invoke` / `ui_set_value` on buttons and edit boxes (sent as window messages).
+- **Classic Win32 and Windows Forms controls** (a few ms): `click` at coordinates, `type`, `ui_invoke` / `ui_set_value` on buttons and edit boxes (sent as window messages). Clicks and `ui_invoke` also work on their menus and on the buttons of the title bar; open the menu in one step, press its entry in the next.
 - **UI Automation reads** (20-60 ms): `workspace_ui_tree`, `ui_find`, `ui_read` to locate and check controls.
 - **UI Automation actions on WPF** (about 2 s each, a Windows limit on hidden desktops): `ui_invoke`, `ui_set_value`. Use them when no key route exists.
 - A single left `click` in a WPF window presses the control under the point (0.3.2 and later). In large windows such as Revit this is the fast way: take the position from the screenshot, divided by its `scale`. Finding a control by name there takes about half a minute the first time and is quick when repeated. Right clicks, double clicks and drags do not reach WPF, but they do reach web panels inside it, such as Revit's Project Browser.
@@ -36,7 +36,7 @@ Never put deleting, overwriting files, or anything the user must approve into a 
 ## Web pages: the workspace browser
 
 - `workspace_open_browser` (Chrome when installed, else Edge) starts a browser inside the workspace on its own fresh profile. Never point `user_data_dir` at the user's own browser profile.
-- Read with `workspace_browser_snapshot` (text, links, and inputs with ready CSS selectors); act with `workspace_browser_navigate`, `workspace_browser_click` (selector, visible text, or viewport point), `workspace_browser_type` (`submit=true` presses Enter; in a list it picks the entry). Look with `workspace_browser_screenshot`: its pixels are the page viewport, the same numbers `viewport_x`/`viewport_y` take.
+- Read with `workspace_browser_snapshot` (text, links, and inputs with ready CSS selectors); act with `workspace_browser_navigate`, `workspace_browser_click` (selector, visible text, or viewport point), `workspace_browser_type` (`submit=true` presses Enter, with `wait_ms` for a login that a script of the page takes long over; in a list it picks the entry). Look with `workspace_browser_screenshot`: its pixels are the page viewport, the same numbers `viewport_x`/`viewport_y` take.
 - A box of the page (alert, confirm, "leave this page?") stops the page until it is answered. The step that opened it returns `dialog` with its text: press its button with `workspace_ui_invoke` in the browser window (`name="OK"`, `class_contains="Chrome_WidgetWin"`), and do not repeat the click.
 - In batches: `browser_navigate`, `browser_click`, `browser_type`, `browser_snapshot`, `browser_search_results`, `browser_screenshot`, `browser_open`. They work in recipes like any step.
 
@@ -52,7 +52,9 @@ Never put deleting, overwriting files, or anything the user must approve into a 
 
 ## Windows
 
-Every window filter takes `title_contains`, `class_contains`, `window_id`, `pid` or `app` (the name or app_id from launch). An `app` the workspace did not start is an error that lists the apps it did.
+Do not press a program's Help buttons and web links: Windows may open them in the user's own browser on the user's desktop. Open pages with `workspace_open_browser`.
+
+Every window filter takes `title_contains`, `class_contains`, `window_id`, `pid` or `app` (the name or app_id from launch), which is the program's window or dialog even while a menu of it is open. An `app` the workspace did not start is an error that lists the apps it did.
 
 `workspace_active_window` says where keys go. `workspace_click_window`, `_drag_window`, `_scroll_window` (direction + amount), `_key_window` (chords such as `ctrl+s`), `_type_window`, `_paste_window` and `_move_pointer_window` take coordinates relative to the window's top-left corner. `workspace_raise_window`, `workspace_minimize_window`, `workspace_show_window` (also finds minimized windows), `workspace_focus_matching_window` and `workspace_close_matching_window` (`dry_run=true` first) wait for a matching window when given `timeout_ms`.
 

@@ -158,7 +158,7 @@ fn reach(d: &win::Desktop, named: Option<&win::WinInfo>, x: i32, y: i32) -> Resu
     };
     let own = win::hwnd(w.window_id);
     // Its menus and drop-down lists are windows of their own, and may reach beyond it.
-    let takes = || win::top_window_at(d, x, y).filter(|top| *top == own || (win::window_pid(*top).0 == w.pid && !win::has_caption(*top)));
+    let takes = || win::top_window_at(d, x, y).filter(|top| *top == own || (!win::has_caption(*top) && win::belongs_to(*top, own)));
     if takes().is_none() {
         let r = win::rect(own);
         if x < r.left || y < r.top || x >= r.right || y >= r.bottom {
@@ -168,6 +168,10 @@ fn reach(d: &win::Desktop, named: Option<&win::WinInfo>, x: i32, y: i32) -> Resu
         win::raise(own);
     }
     match takes() {
+        Some(top) if !win::enabled(win::root_of(top)) => {
+            let dialog = win::enabled_popup(top).map(win::title).unwrap_or_default();
+            bail!("{:?} takes no input while its dialog {dialog:?} is open, so nothing was sent; answer the dialog first", win::title(top))
+        }
         Some(top) => awake(top),
         None => {
             let over = win::top_window_at(d, x, y).map(win::title).unwrap_or_default();
@@ -188,13 +192,20 @@ fn awake(h: windows_sys::Win32::Foundation::HWND) -> Result<()> {
     bail!("{:?} does not answer, so nothing was sent. If it is working, use wait_ready with a long timeout_ms and try again; if it hangs, workspace_kill_app ends it", win::title(win::root_of(h)))
 }
 
-/// Give a control the keyboard, or say that it did not take it: the next keys would go to the
-/// field that had it before.
-fn give_focus(desktop: &str, control: isize) -> Result<()> {
-    if win::on_desktop(desktop, move || win::focus_control(control as _))? {
-        return Ok(());
+/// Give a control that was clicked the keyboard, or say that it did not take it: the next keys
+/// would go to the field that had it before. Never an error, as the click has been sent.
+fn give_focus(desktop: &str, control: isize) -> Result<Option<&'static str>> {
+    let h = control as windows_sys::Win32::Foundation::HWND;
+    if !win::wait_answer(h, BUSY) && win::is_window(h) {
+        return Ok(Some("the click was sent, and the program is busy since: use wait_ready before you type, and do not click again"));
     }
-    bail!("the click was sent, but the field did not take the keyboard; use wait_ready and click it again")
+    win::on_desktop(desktop, move || win::focus_control(control as _))?;
+    let now = win::focus_of(h);
+    // Closed by the click, or behind the dialog that the click opened.
+    if !win::is_window(h) || !win::enabled(win::root_of(h)) || now == h || win::children(h).contains(&now) {
+        return Ok(None);
+    }
+    Ok(Some("the click was sent, but the keyboard is with another control of the window: take a screenshot before you type"))
 }
 
 fn s<'a>(v: &'a Value, k: &str) -> Option<&'a str> {
@@ -254,7 +265,7 @@ fn fields_of(action: &str) -> Option<Vec<&'static str>> {
         "browser_snapshot" => &[&["max_text_chars"], PAGE],
         "browser_navigate" => &[&["url", "wait_ms"], SNAPSHOT, PAGE],
         "browser_click" => &[&["selector", "text", "viewport_x", "viewport_y", "wait_ms"], SNAPSHOT, PAGE],
-        "browser_type" => &[&["selector", "viewport_x", "viewport_y", "text", "clear", "submit"], SNAPSHOT, PAGE],
+        "browser_type" => &[&["selector", "viewport_x", "viewport_y", "text", "clear", "submit", "wait_ms"], SNAPSHOT, PAGE],
         "browser_search_results" => &[&["max_results", "min_vram_gb"], PAGE],
         "browser_screenshot" => &[&["full_page", "max_width", "output_path"], PAGE],
         "ui_invoke" | "ui_read" | "ui_focus" => &[CONTROL, WINDOW],
@@ -364,6 +375,48 @@ fn target(id: &str, step: &Value, ctx: &Ctx) -> Result<(ws::Manifest, win::Deskt
     Ok((m, d, w))
 }
 
+/// The windows to look for a control in, best first: an open menu, the window that the step means,
+/// then the program's other windows without a title bar (drop-downs and pop-ups). One that the
+/// step names by its id or class is the only one.
+fn ui_windows(d: &win::Desktop, step: &Value, w: &win::WinInfo) -> Result<Vec<i64>> {
+    let wm = window_match(step)?;
+    if wm.window_id.is_some() || wm.class_contains.is_some() {
+        return Ok(vec![w.window_id]);
+    }
+    let popups = win::list_windows(d, false).into_iter().filter(|p| p.pid == w.pid && p.window_id != w.window_id && !win::has_caption(win::hwnd(p.window_id)));
+    let (menus, others): (Vec<_>, Vec<_>) = popups.map(|p| (p.class == "#32768", p.window_id)).partition(|(menu, _)| *menu);
+    Ok(menus.into_iter().map(|(_, h)| h).chain([w.window_id]).chain(others.into_iter().map(|(_, h)| h)).collect())
+}
+
+/// Do something with a control in the first of these windows that has it.
+fn in_first(windows: &[i64], own: i64, mut f: impl FnMut(i64) -> Result<Value>) -> Result<Value> {
+    let mut not_there = None;
+    for h in windows {
+        match f(*h) {
+            Err(e) if e.to_string().starts_with("no element matches") => {
+                if *h == own || not_there.is_none() {
+                    not_there = Some(e);
+                }
+            }
+            r => return r,
+        }
+    }
+    Err(not_there.unwrap_or_else(|| anyhow!("the window is gone")))
+}
+
+/// find in the first of these windows that has a match.
+fn find_first(desktop: &str, windows: &[i64], step: &Value, max_nodes: usize) -> Result<Value> {
+    let mut none = Value::Null;
+    for h in windows {
+        let r = uia::find(desktop, *h, selector(step), i(step, "max_depth").unwrap_or(30) as usize, max_nodes)?;
+        if r["matches"].as_array().is_some_and(|a| !a.is_empty()) {
+            return Ok(r);
+        }
+        none = r;
+    }
+    Ok(none)
+}
+
 /// Where keys go: the focused control of the window; if nothing inside has focus, the control
 /// clicked last in that window.
 fn keyboard_target(m: &ws::Manifest, w: &win::WinInfo, ctx: &Ctx) -> Result<windows_sys::Win32::Foundation::HWND> {
@@ -425,14 +478,19 @@ pub fn run(id: &str, step: &Value, ctx: &mut Ctx, perms: &Permissions) -> Result
                 ctx.last_control = Some(t as isize as i64);
                 // A real click gives the drawing the keyboard; a posted one leaves it where it was,
                 // in Properties or the Project Browser, and the next keys would go there.
+                let mut note = None;
                 if win::is_text_input(t) || win::class(t).starts_with("AfxFrameOrView") {
                     std::thread::sleep(Duration::from_millis(30));
                     // It may have opened a dialog or closed its window instead.
                     if win::is_window(t) && win::enabled(win::root_of(t)) {
-                        give_focus(&m.desktop, t as isize)?;
+                        note = give_focus(&m.desktop, t as isize)?;
                     }
                 }
-                json!({"clicked": [x, y], "target_class": win::class(t), "window": win::title(win::root_of(t))})
+                let mut out = json!({"clicked": [x, y], "target_class": win::class(t), "window": win::title(win::root_of(t))});
+                if let Some(note) = note {
+                    out["note"] = json!(note);
+                }
+                out
             }
         }
         "drag" => {
@@ -698,7 +756,15 @@ pub fn run(id: &str, step: &Value, ctx: &mut Ctx, perms: &Permissions) -> Result
             let t0 = Instant::now();
             let timeout = timeout_ms(step, 0);
             let w = loop {
-                if let Some(w) = ws::find_windows_ext(&m, &d, &wm, include_hidden)?.into_iter().next() {
+                // Among a program's hidden windows most are helpers that nobody should see.
+                let rank = |w: &win::WinInfo| match (w.minimized, w.visible) {
+                    _ if !include_hidden => 0,
+                    (true, _) => 0,
+                    (_, true) => 1,
+                    _ if win::has_caption(win::hwnd(w.window_id)) => 2,
+                    _ => 3,
+                };
+                if let Some(w) = ws::find_windows_ext(&m, &d, &wm, include_hidden)?.into_iter().min_by_key(rank) {
                     break w;
                 }
                 if t0.elapsed() >= Duration::from_millis(timeout) {
@@ -736,9 +802,10 @@ pub fn run(id: &str, step: &Value, ctx: &mut Ctx, perms: &Permissions) -> Result
         }
         "ui_invoke" | "ui_set_value" | "ui_read" | "ui_focus" | "ui_find" => {
             let _t_ui = Instant::now();
-            let (m, _d, w) = target(id, step, ctx)?;
+            let (m, d, w) = target(id, step, ctx)?;
             let depth = i(step, "max_depth").unwrap_or(30) as usize;
             awake(win::hwnd(w.window_id))?;
+            let windows = ui_windows(&d, step, &w)?;
             ctx.last_window = Some(w.window_id);
             // Finding a ribbon button by its id takes a minute or two in a large project. The
             // same command by the user's own shortcut takes none. Shortcuts need a drawing view.
@@ -751,26 +818,26 @@ pub fn run(id: &str, step: &Value, ctx: &mut Ctx, perms: &Permissions) -> Result
                 }
             }
             match action.as_str() {
-                "ui_invoke" => uia::invoke(&m.desktop, w.window_id, selector(step), depth).map_err(|e| match known {
+                "ui_invoke" => in_first(&windows, w.window_id, |h| uia::invoke(&m.desktop, h, selector(step), depth)).map_err(|e| match known {
                     Some(Err(hint)) => anyhow!("{e}. {hint}"),
                     _ => e,
                 })?,
-                "ui_set_value" => uia::set_value(&m.desktop, w.window_id, selector(step), s(step, "value").unwrap_or("").to_string(), depth)?,
-                "ui_read" => uia::read(&m.desktop, w.window_id, selector(step), depth)?,
+                "ui_set_value" => in_first(&windows, w.window_id, |h| uia::set_value(&m.desktop, h, selector(step), s(step, "value").unwrap_or("").to_string(), depth))?,
+                "ui_read" => in_first(&windows, w.window_id, |h| uia::read(&m.desktop, h, selector(step), depth))?,
                 "ui_focus" => {
-                    let out = uia::focus(&m.desktop, w.window_id, selector(step), depth)?;
+                    let out = in_first(&windows, w.window_id, |h| uia::focus(&m.desktop, h, selector(step), depth))?;
                     ctx.last_control = out["control_id"].as_i64();
                     out
                 }
-                _ => uia::find(&m.desktop, w.window_id, selector(step), depth, i(step, "max_nodes").unwrap_or(4000) as usize)?,
+                _ => find_first(&m.desktop, &windows, step, i(step, "max_nodes").unwrap_or(4000) as usize)?,
             }
         }
         "ui_wait" => {
             let timeout = timeout_ms(step, 10_000);
             let t0 = Instant::now();
             loop {
-                let (m, _d, w) = target(id, step, ctx)?;
-                let r = uia::find(&m.desktop, w.window_id, selector(step), i(step, "max_depth").unwrap_or(30) as usize, 4000)?;
+                let (m, d, w) = target(id, step, ctx)?;
+                let r = find_first(&m.desktop, &ui_windows(&d, step, &w)?, step, 4000)?;
                 if r["matches"].as_array().map(|a| !a.is_empty()).unwrap_or(false) {
                     break r;
                 }
@@ -1469,6 +1536,43 @@ mod tests {
         let gone = move || run(&id, &json!({"action": "wait_window_gone", "class_contains": "Below", "timeout_ms": 1}), &mut Ctx::default(), &Permissions::default());
         let e = win::on_desktop(&ws.desktop(), gone).unwrap().unwrap_err().to_string();
         assert!(e.contains("still there") && e.contains(r#""Above""#), "{e}");
+    }
+
+    #[test]
+    fn clicks_reach_the_menus_and_the_title_bar_of_a_window() {
+        use crate::testkit::{Window, Workspace, COMMAND};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{OBJID_CLIENT, OBJID_MENU};
+        let ws = Workspace::start("menus");
+        let window = Window::open(&ws.desktop(), "Menus", true);
+        let (id, name, main) = (ws.id.clone(), ws.desktop(), window.hwnd as i64);
+        win::on_desktop(&ws.desktop(), move || {
+            let click = |(x, y): (i32, i32)| run(&id, &json!({"action": "click", "x": x, "y": y}), &mut Ctx::default(), &Permissions::default());
+            let middle = |h, part, i| win::entry_area(h, part, i).map(|r| ((r.left + r.right) / 2, (r.top + r.bottom) / 2)).unwrap();
+            let popup = || win::list_windows(&win::open_desktop(&name).unwrap(), false).into_iter().find(|w| w.class == "#32768").map(|w| win::hwnd(w.window_id));
+            // From one menu straight to the other, and an entry of that.
+            for (menu, entry, command) in [(1, 0, 3), (0, 0, 1)] {
+                click(middle(win::hwnd(main), OBJID_MENU, 0)).unwrap();
+                click(middle(win::hwnd(main), OBJID_MENU, menu)).unwrap();
+                click(middle(popup().expect("no menu opened"), OBJID_CLIENT, entry)).unwrap();
+                let t0 = Instant::now();
+                while COMMAND.load(std::sync::atomic::Ordering::SeqCst) != command && t0.elapsed() < Duration::from_secs(3) {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                assert_eq!(COMMAND.load(std::sync::atomic::Ordering::SeqCst), command);
+            }
+            click(middle(win::hwnd(main), OBJID_MENU, 0)).unwrap();
+            let e = click(middle(popup().unwrap(), OBJID_CLIENT, 1)).unwrap_err().to_string();
+            assert!(e.contains("greyed out"), "{e}");
+            run(&id, &json!({"action": "key", "key": "escape", "window_id": main}), &mut Ctx::default(), &Permissions::default()).unwrap();
+            let r = win::rect(win::hwnd(main));
+            click((r.right - 20, r.top + 15)).unwrap();
+            let t0 = Instant::now();
+            while win::is_window(win::hwnd(main)) && t0.elapsed() < Duration::from_secs(3) {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert!(!win::is_window(win::hwnd(main)), "the X did not close the window");
+        })
+        .unwrap();
     }
 
     #[test]

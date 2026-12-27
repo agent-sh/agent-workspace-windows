@@ -500,7 +500,7 @@ pub fn list_windows(d: &Desktop, include_hidden: bool) -> Vec<WinInfo> {
 /// Windows' own marks that float above everything (the input indicator of protected sign-in
 /// prompts, IME helpers). They are nobody's target and only hide what is under them.
 pub fn is_overlay(class: &str) -> bool {
-    matches!(class, "IME" | "MSCTFIME UI" | "UAC_InputIndicatorOverlayWnd" | "UAC Input Indicator") || class.starts_with("GDI+ Hook")
+    matches!(class, "IME" | "MSCTFIME UI" | "UAC_InputIndicatorOverlayWnd" | "UAC Input Indicator" | "SysShadow") || class.starts_with("GDI+ Hook")
 }
 
 /// Every child window, at any depth.
@@ -513,6 +513,32 @@ pub fn children(h: HWND) -> Vec<HWND> {
 /// Visible, with every parent visible too.
 pub fn shown(h: HWND) -> bool {
     unsafe { IsWindowVisible(h) != 0 }
+}
+
+/// Whether a window without a title bar belongs to this one: a menu or a drop-down list of its
+/// program, or of a program that draws a part of it, such as a web page inside the window.
+pub fn belongs_to(h: HWND, main: HWND) -> bool {
+    let pid = window_pid(h).0;
+    if pid == window_pid(main).0 {
+        return true;
+    }
+    let mut up = h;
+    for _ in 0..8 {
+        up = unsafe { GetWindow(up, GW_OWNER) };
+        if up.is_null() {
+            break;
+        }
+        if root_of(up) == main {
+            return true;
+        }
+    }
+    children(main).into_iter().any(|c| window_pid(c).0 == pid)
+}
+
+/// The dialog that a window waits for.
+pub fn enabled_popup(h: HWND) -> Option<HWND> {
+    let p = unsafe { GetWindow(h, GW_ENABLEDPOPUP) };
+    (!p.is_null() && p != h).then_some(p)
 }
 
 /// A window with a title bar: a main window or a dialog, not a menu or a drop-down list.
@@ -925,9 +951,146 @@ pub enum Button {
 }
 
 /// Post a click at a screen point of the hidden desktop to whatever window is there.
+/// A left click on the menus and the title bar of a window, which posted clicks do not reach: they
+/// belong to Windows, and its own loop for them asks where the real mouse is. False when the
+/// place is none of them.
+pub fn press_frame(target: HWND, sx: i32, sy: i32) -> Result<bool> {
+    if class(target) == "#32768" {
+        return pick_entry(target, sx, sy);
+    }
+    let hit = unsafe { ask(target, WM_NCHITTEST, 0, make_lparam(sx, sy)) }.unwrap_or(HTCLIENT as usize) as u32;
+    let command = match title_button(target, hit, sx, sy)? {
+        HTMENU => return open_menu(target, sx, sy),
+        HTCLOSE => SC_CLOSE,
+        HTMINBUTTON => SC_MINIMIZE,
+        HTMAXBUTTON if unsafe { IsZoomed(target) } != 0 => SC_RESTORE,
+        HTMAXBUTTON => SC_MAXIMIZE,
+        _ => return Ok(false),
+    };
+    unsafe { PostMessageW(target, WM_SYSCOMMAND, command as WPARAM, make_lparam(sx, sy)) };
+    Ok(true)
+}
+
+/// What lies at a place of the window's frame. The answer to WM_NCHITTEST counts with the narrow
+/// buttons of older Windows, and takes Maximize as it is drawn today for Minimize.
+fn title_button(h: HWND, hit: u32, sx: i32, sy: i32) -> Result<u32> {
+    if !matches!(hit, HTCAPTION | HTMINBUTTON | HTMAXBUTTON | HTHELP | HTCLOSE | HTTOP | HTTOPRIGHT) {
+        return Ok(hit);
+    }
+    let mut t: TITLEBARINFOEX = unsafe { std::mem::zeroed() };
+    t.cbSize = std::mem::size_of::<TITLEBARINFOEX>() as u32;
+    unsafe { ask(h, WM_GETTITLEBARINFOEX, 0, &mut t as *mut _ as LPARAM) };
+    let buttons = [(2, HTMINBUTTON), (3, HTMAXBUTTON), (4, HTHELP), (5, HTCLOSE)];
+    // A program that draws its own title bar has none of these, and answers for itself.
+    if buttons.iter().all(|(i, _)| t.rgrect[*i].right <= t.rgrect[*i].left) {
+        return Ok(hit);
+    }
+    let holds = |x: i32, y: i32| buttons.iter().find(|(i, _)| x >= t.rgrect[*i].left && x < t.rgrect[*i].right && y >= t.rgrect[*i].top && y < t.rgrect[*i].bottom);
+    let own = own_place(h, sx, sy);
+    match holds(sx, sy).or_else(|| holds(own.0, own.1)) {
+        // Off, or not there.
+        Some((i, _)) if t.rgstate[*i] & 0x8001 != 0 => bail!("that button of the title bar is switched off, so nothing was pressed"),
+        Some((_, button)) => Ok(*button),
+        None => Ok(HTCAPTION),
+    }
+}
+
+/// A place on the screen as a window counts that knows nothing of display scaling.
+fn own_place(h: HWND, sx: i32, sy: i32) -> (i32, i32) {
+    let (r, s) = (rect(h), drawn_scale(h));
+    (r.left + (f64::from(sx - r.left) * s) as i32, r.top + (f64::from(sy - r.top) * s) as i32)
+}
+
+/// Where an entry of a menu is; see entry_at.
+pub fn entry_area(h: HWND, part: OBJECT_IDENTIFIER, i: i32) -> Option<RECT> {
+    let mut b: MENUBARINFO = unsafe { std::mem::zeroed() };
+    b.cbSize = std::mem::size_of::<MENUBARINFO>() as u32;
+    (unsafe { GetMenuBarInfo(h, part, i + 1, &mut b) } != 0).then_some(b.rcBar)
+}
+
+/// The entry of a menu at a place on the screen; the menu is the bar of its window (OBJID_MENU) or
+/// the window itself (OBJID_CLIENT). A program that knows nothing of display scaling may give the
+/// places in its own, smaller pixels.
+fn entry_at(h: HWND, menu: HMENU, part: OBJECT_IDENTIFIER, (sx, sy): (i32, i32)) -> Result<Option<i32>> {
+    let own = own_place(h, sx, sy);
+    let all: Vec<Option<RECT>> = (0..unsafe { GetMenuItemCount(menu) }).map(|i| entry_area(h, part, i)).collect();
+    let holds = |(x, y): (i32, i32)| all.iter().position(|a| a.is_some_and(|a| x >= a.left && x < a.right && y >= a.top && y < a.bottom));
+    let Some(i) = holds((sx, sy)).or_else(|| holds(own)) else { return Ok(None) };
+    if unsafe { GetMenuState(menu, i as u32, MF_BYPOSITION) } & (MF_GRAYED | MF_DISABLED) != 0 {
+        bail!("this entry of the menu is greyed out, so nothing was pressed");
+    }
+    Ok(Some(i as i32))
+}
+
+fn menu_key(h: HWND, key: VIRTUAL_KEY) {
+    unsafe {
+        PostMessageW(h, WM_KEYDOWN, key as WPARAM, 1);
+        PostMessageW(h, WM_KEYUP, key as WPARAM, 0xC000_0001u32 as i32 as LPARAM);
+    }
+}
+
+fn in_menu(h: HWND) -> bool {
+    let mut gi: GUITHREADINFO = unsafe { std::mem::zeroed() };
+    gi.cbSize = std::mem::size_of::<GUITHREADINFO>() as u32;
+    unsafe { GetGUIThreadInfo(window_pid(h).1, &mut gi) != 0 && gi.flags & GUI_INMENUMODE != 0 }
+}
+
+/// Open the menu of a menu bar that lies at this place, as F10 and the arrow keys do.
+fn open_menu(h: HWND, sx: i32, sy: i32) -> Result<bool> {
+    let bar = unsafe { GetMenu(h) };
+    if bar.is_null() {
+        return Ok(false);
+    }
+    let Some(i) = entry_at(h, bar, OBJID_MENU, (sx, sy))? else { return Ok(true) };
+    let until = |open: bool, ms: u64| {
+        let t0 = Instant::now();
+        while in_menu(h) != open && t0.elapsed() < Duration::from_millis(ms) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        in_menu(h) == open
+    };
+    // Another menu may still be open, with a menu in it.
+    for _ in 0..4 {
+        if !in_menu(h) {
+            break;
+        }
+        menu_key(h, VK_ESCAPE);
+        until(false, 200);
+    }
+    unsafe { PostMessageW(h, WM_SYSCOMMAND, SC_KEYMENU as WPARAM, 0) };
+    if !until(true, 2000) {
+        bail!("the menu did not open; open it with its Alt key instead, such as key alt+f");
+    }
+    let on = if unsafe { GetWindowLongW(h, GWL_EXSTYLE) as u32 } & WS_EX_LAYOUTRTL != 0 { VK_LEFT } else { VK_RIGHT };
+    for _ in 0..i {
+        menu_key(h, on);
+    }
+    menu_key(h, if unsafe { GetSubMenu(bar, i) }.is_null() { VK_RETURN } else { VK_DOWN });
+    std::thread::sleep(Duration::from_millis(150));
+    Ok(true)
+}
+
+/// Press the entry of an open menu at this place. One with a menu of its own opens that.
+fn pick_entry(popup: HWND, sx: i32, sy: i32) -> Result<bool> {
+    const MN_GETHMENU: u32 = 0x01E1;
+    const MN_SELECTITEM: u32 = 0x01E5;
+    let menu = unsafe { ask(popup, MN_GETHMENU, 0, 0) }.unwrap_or(0) as HMENU;
+    if menu.is_null() {
+        return Ok(false);
+    }
+    let Some(i) = entry_at(popup, menu, OBJID_CLIENT, (sx, sy))? else { return Ok(false) };
+    unsafe { ask(popup, MN_SELECTITEM, i as WPARAM, 0) };
+    menu_key(popup, VK_RETURN);
+    std::thread::sleep(Duration::from_millis(100));
+    Ok(true)
+}
+
 pub fn post_click(d: &Desktop, sx: i32, sy: i32, button: Button, count: u32) -> Result<HWND> {
     let top = top_window_at(d, sx, sy).ok_or_else(|| anyhow!("no window at {sx},{sy} in the workspace"))?;
     let target = target_at(top, sx, sy);
+    if matches!(button, Button::Left) && count <= 1 && press_frame(target, sx, sy)? {
+        return Ok(target);
+    }
     let mut p = POINT { x: sx, y: sy };
     unsafe { ScreenToClient(target, &mut p) };
     let lp = make_lparam(p.x, p.y);
@@ -1086,11 +1249,14 @@ pub fn focus_control(h: HWND) -> bool {
     let me = unsafe { GetCurrentThreadId() };
     unsafe {
         let attached = AttachThreadInput(me, ttid, 1) != 0;
+        // No focus before is a null answer too, and only the error tells the two apart.
+        SetLastError(0);
         let prev = SetFocus(h);
+        let ok = !prev.is_null() || GetLastError() == 0;
         if attached {
             AttachThreadInput(me, ttid, 0);
         }
-        !prev.is_null() || GetLastError() == 0
+        ok
     }
 }
 

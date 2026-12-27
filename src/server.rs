@@ -123,11 +123,14 @@ fn check_arguments(tool: &str, schema: &Map<String, Value>, args: &mut Map<Strin
     for (other, own) in [("workspace_id", "id"), ("id", "workspace_id"), ("app", "app_id"), ("app_id", "app")] {
         let same = !has(other) && has(own) && (own != "id" || tool.starts_with("workspace_") || tool.starts_with("recipe_"));
         let Some(v) = args.get(other).cloned().filter(|_| same) else { continue };
-        if args.get(own).is_some_and(|x| !x.is_null() && *x != v) {
+        if !v.is_null() && args.get(own).is_some_and(|x| !x.is_null() && *x != v) {
             return Err(format!("{tool}: {other} and {own} are the same field and have two values"));
         }
         args.shift_remove(other);
-        args.insert(own.into(), v);
+        // A field that is null is one that was not given.
+        if !v.is_null() {
+            args.insert(own.into(), v);
+        }
     }
     check_object(schema, tool, schema, args)
 }
@@ -665,8 +668,11 @@ pub struct BrowserTypeParams {
     /// Empty the field first.
     pub clear: Option<bool>,
     /// Press Enter afterwards (submits the form) and wait for the page. When a script of the page takes Enter,
-    /// a new page is waited for only if it begins within 2 s.
+    /// a new page is waited for only if it begins within wait_ms.
     pub submit: Option<bool>,
+    /// With submit, how long a new page may take to begin when a script of the page sends the form
+    /// (default 2000). Raise it for a slow login.
+    pub wait_ms: Option<u64>,
     /// Return a page snapshot (default: only when submit=true).
     pub snapshot: Option<bool>,
     pub max_text_chars: Option<usize>,
@@ -1274,7 +1280,9 @@ impl Server {
                 Err(e) => fail(e),
             };
         }
-        let before: Vec<i64> = ws::open(&id).map(|(_, d)| win::list_windows(&d, false).iter().map(|w| w.window_id).collect()).unwrap_or_default();
+        let (before, running): (Vec<i64>, Vec<u32>) = ws::open(&id)
+            .map(|(m, d)| (win::list_windows(&d, false).iter().map(|w| w.window_id).collect(), win::open_job(&m.job).map(|j| win::job_pids(&j)).unwrap_or_default()))
+            .unwrap_or_default();
         let app = match ws::launch(&id, &p.command, &p.args.unwrap_or_default(), p.cwd.as_deref(), p.name, p.software_render.unwrap_or(false), &self.perms, &env) {
             Ok(a) => a,
             Err(e) => return fail(e),
@@ -1282,7 +1290,7 @@ impl Server {
         let mut out = json!({"app": app, "window": null});
         let wait = p.wait_window_ms.unwrap_or(20_000);
         if wait > 0 {
-            match ws::first_window(&id, &app, &before, wait) {
+            match ws::first_window(&id, &app, (&before, &running), wait) {
                 Ok(Value::Object(found)) => out.as_object_mut().unwrap().extend(found),
                 Ok(_) => {}
                 // It was started, whatever came between.
@@ -2422,6 +2430,7 @@ mod tests {
             ("mcp_agent_context", json!({"id": "b"}), json!({"workspace_id": "b"})),
             ("workspace_read_app_log", json!({"app": "form"}), json!({"app_id": "form"})),
             ("workspace_kill_app", json!({"app_id": "app-1"}), json!({"app": "app-1"})),
+            ("workspace_kill_app", json!({"app": "app-1", "app_id": null}), json!({"app": "app-1"})),
             ("workspace_click", json!({"x": 1, "y": 2, "window": {"title": "a"}, "pid": null}), json!({"x": 1, "y": 2, "window": {"title": "a"}, "pid": null})),
             ("recipe_run", json!({"name": "r", "params": {"anything": 1}}), json!({"name": "r", "params": {"anything": 1}})),
         ] {

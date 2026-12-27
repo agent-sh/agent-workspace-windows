@@ -531,11 +531,11 @@ pub fn launch(id: &str, command: &str, args: &[String], cwd: Option<&str>, name:
 
 /// The first window of a program that was just started; `before` are the windows from before. One
 /// that ends without a window is told at once, and so is one that handed over to another program.
-pub fn first_window(id: &str, app: &App, before: &[i64], wait_ms: u64) -> Result<Value> {
+pub fn first_window(id: &str, app: &App, (before, running): (&[i64], &[u32]), wait_ms: u64) -> Result<Value> {
     let t0 = Instant::now();
     let mut ended: Option<Instant> = None;
     loop {
-        let (_m, d) = open(id)?;
+        let (m, d) = open(id)?;
         let windows = win::list_windows(&d, false);
         if let Some(w) = windows.iter().find(|w| w.pid == app.pid) {
             return Ok(json!({"window": w}));
@@ -547,12 +547,17 @@ pub fn first_window(id: &str, app: &App, before: &[i64], wait_ms: u64) -> Result
             if let Some(w) = windows.iter().find(|w| !before.contains(&w.window_id)) {
                 return Ok(json!({"window": w, "note": format!("{} ended after it had started another program, pid {}, which owns this window: name the window by window_id or title_contains, not by app", app.app_id, w.pid)}));
             }
-            if t.elapsed() > Duration::from_secs(3) {
+            // What it started may need its time to load.
+            let started: Vec<u32> = win::open_job(&m.job).map(|j| win::job_pids(&j)).unwrap_or_default().into_iter().filter(|p| *p != app.pid && !running.contains(p)).collect();
+            if !started.is_empty() && t0.elapsed() > Duration::from_millis(wait_ms) {
+                return Ok(json!({"window": null, "ended": true, "started_pids": started, "note": format!("{} ended and left another program running (started_pids), which has shown no window within {wait_ms} ms. If it is still loading, use workspace_wait_window with its pid", app.app_id)}));
+            }
+            if started.is_empty() && t.elapsed() > Duration::from_secs(3) {
                 let text = |p: &Option<PathBuf>| p.as_ref().map(|p| tail(p, 2000).0).unwrap_or_default();
                 return Ok(json!({"window": null, "ended": true, "stdout": text(&app.stdout_log), "stderr": text(&app.stderr_log), "note": "the program ended and showed no window. Check its arguments and cwd. A command that prints and ends belongs in workspace_run_app, a console program that stays in workspace_run_in_terminal"}));
             }
         }
-        if t0.elapsed() > Duration::from_millis(wait_ms) {
+        if ended.is_none() && t0.elapsed() > Duration::from_millis(wait_ms) {
             let others: Vec<&WinInfo> = windows.iter().filter(|w| !before.contains(&w.window_id)).collect();
             return Ok(json!({"window": null, "new_windows_of_others": others, "note": format!("{} runs and has shown no window within {wait_ms} ms. If it is still loading, use workspace_wait_window; workspace_read_app_log shows what it printed", app.app_id)}));
         }
@@ -678,10 +683,18 @@ pub fn fitting(m: &Manifest, wm: &WindowMatch, windows: Vec<WinInfo>) -> Result<
         .collect())
 }
 
+/// The window that a match means. A program's open menu or drop-down list lies on top of it, but
+/// who names the program means its window or its dialog, and counts places from there.
+fn meant(wm: &WindowMatch, mut found: Vec<WinInfo>) -> Option<WinInfo> {
+    if wm.window_id.is_none() && wm.class_contains.is_none() && (wm.app.is_some() || wm.pid.is_some()) {
+        found.sort_by_key(|w| !win::has_caption(win::hwnd(w.window_id)));
+    }
+    found.into_iter().next()
+}
+
 /// One window: the match, or the topmost window when the match is empty.
 pub fn resolve(m: &Manifest, d: &Desktop, wm: &WindowMatch) -> Result<WinInfo> {
-    let found = find_windows(m, d, wm)?;
-    found.into_iter().next().ok_or_else(|| {
+    meant(wm, find_windows(m, d, wm)?).ok_or_else(|| {
         if wm.is_empty() { anyhow!("the workspace has no visible window") } else { anyhow!("no window in the workspace matches {}; {}", serde_json::to_string(wm).unwrap_or_default(), there_are(d)) }
     })
 }
@@ -697,7 +710,7 @@ pub fn wait_window(id: &str, wm: &WindowMatch, timeout_ms: u64) -> Result<WinInf
     let t0 = Instant::now();
     loop {
         let (m, d) = open(id)?;
-        if let Some(w) = find_windows(&m, &d, wm)?.into_iter().next() {
+        if let Some(w) = meant(wm, find_windows(&m, &d, wm)?) {
             return Ok(w);
         }
         if t0.elapsed() > Duration::from_millis(timeout_ms) {
@@ -1328,7 +1341,7 @@ mod tests {
         fs::write(&log, "no such project").unwrap();
         let app = App { stderr_log: Some(log), ..crate::testkit::app("app-1", "form", 4_000_000_000) };
         let (id, t0) = (ws.id.clone(), Instant::now());
-        let r = win::on_desktop(&ws.desktop(), move || first_window(&id, &app, &[], 20_000)).unwrap().unwrap();
+        let r = win::on_desktop(&ws.desktop(), move || first_window(&id, &app, (&[], &[]), 20_000)).unwrap().unwrap();
         assert!(t0.elapsed() < Duration::from_secs(10), "waited {:?} for a window of a program that had ended", t0.elapsed());
         assert_eq!((&r["ended"], &r["stderr"]), (&json!(true), &json!("no such project")), "{r}");
     }

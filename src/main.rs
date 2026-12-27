@@ -199,6 +199,15 @@ impl Permissions {
 }
 
 #[cfg(windows)]
+const USAGE: &str = "use: agent-workspace-windows COMMAND
+  mcp [--permissions FILE]   the MCP server, on stdin and stdout; FILE is {\"apps\": [\"name.exe\"]}
+  install                    set up for this user and add the server to Claude Desktop (also a double click)
+  uninstall                  take the server out of Claude Desktop's settings
+  doctor                     check this PC
+  viewer [ID]                the small window that shows a workspace
+  version";
+
+#[cfg(windows)]
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
     // Work in real pixels. Without this, on a scaled display Windows shrinks every size and
@@ -206,7 +215,7 @@ async fn main() -> Result<()> {
     // and clicks land beside their target.
     unsafe { windows_sys::Win32::UI::HiDpi::SetProcessDpiAwarenessContext(windows_sys::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
     let args: Vec<String> = std::env::args().collect();
-    if matches!(args.get(1).map(String::as_str), Some("doctor") | Some("version") | Some("--version") | Some("install") | Some("uninstall")) {
+    if matches!(args.get(1).map(String::as_str), Some("doctor") | Some("version") | Some("--version") | Some("install") | Some("uninstall") | Some("help") | Some("--help") | Some("-h")) {
         unsafe { windows_sys::Win32::System::Console::AttachConsole(u32::MAX) };
     }
     match args.get(1).map(String::as_str) {
@@ -222,11 +231,14 @@ async fn main() -> Result<()> {
             Ok(())
         }
         Some("uninstall") => {
-            let (cfg, removed) = installer::uninstall()?;
-            if removed {
-                println!("removed agent-workspace from {}; the file as it was is next to it. Quit Claude and open it again.", cfg.display());
+            let u = installer::uninstall()?;
+            if u.removed {
+                println!("removed agent-workspace from {}; the file as it was is next to it. Quit Claude and open it again.", u.config.display());
             } else {
-                println!("agent-workspace is not in {}; nothing was changed", cfg.display());
+                println!("agent-workspace is not in {}; nothing was changed", u.config.display());
+            }
+            for other in u.others {
+                println!("agent-workspace is also in {}, which another copy of Claude may read; take it out there by hand", other.display());
             }
             Ok(())
         }
@@ -242,7 +254,11 @@ async fn main() -> Result<()> {
             println!("agent-workspace-windows {}", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
-        Some(other) => bail!("unknown command {other:?}; use: mcp [--permissions FILE] | install | uninstall | doctor | viewer [ID] | version"),
+        Some("help") | Some("--help") | Some("-h") => {
+            println!("{USAGE}");
+            Ok(())
+        }
+        Some(other) => bail!("unknown command {other:?}\n{USAGE}"),
     }
 }
 

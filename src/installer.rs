@@ -13,6 +13,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 /// The name of this server in Claude's settings.
 const ENTRY: &str = "agent-workspace";
 
+/// The variable that names the file with the limit on apps. Windows ignores case in such names.
+const LIMIT: &str = "AGENT_WORKSPACE_PERMISSIONS";
+
 /// What a build's setup says and sets up (AW_SETUP_PROFILE at build time; see build.rs).
 struct Profile {
     apps: Vec<String>,
@@ -117,6 +120,7 @@ fn write_config(cfg_path: &Path, exe: &Path, perm: &Path, recipes: &Path) -> Res
     let servers = servers.as_object_mut().ok_or_else(|| anyhow!("mcpServers is not an object"))?;
     let entry = servers.entry(ENTRY).or_insert_with(|| json!({}));
     set_up_entry(entry, exe, perm, recipes);
+    check_entry(entry).with_context(|| format!("the server {ENTRY} in {} would not start. Correct that entry, or take it out, and run setup again. Nothing in Claude's settings was changed", cfg_path.display()))?;
     save_config(cfg_path, &cfg)
 }
 
@@ -143,20 +147,38 @@ fn set_up_entry(entry: &mut Value, exe: &Path, perm: &Path, recipes: &Path) {
         entry["env"] = json!({});
     }
     let env = entry["env"].as_object_mut().unwrap();
-    env.entry("AGENT_WORKSPACE_RECIPES").or_insert_with(|| json!(recipes));
-    let limit_in_env = env.contains_key("AGENT_WORKSPACE_PERMISSIONS");
-    if !entry["args"].is_array() {
-        entry["args"] = json!([]);
+    // A variable with no value is one that is not set, and keeps the server from starting.
+    env.retain(|k, v| !k.eq_ignore_ascii_case(LIMIT) || v.as_str().is_some_and(|v| !v.trim().is_empty()));
+    if !env.keys().any(|k| k.eq_ignore_ascii_case("AGENT_WORKSPACE_RECIPES")) {
+        env.insert("AGENT_WORKSPACE_RECIPES".into(), json!(recipes));
     }
-    let args = entry["args"].as_array_mut().unwrap();
+    let limit_in_env = env.keys().any(|k| k.eq_ignore_ascii_case(LIMIT));
+    let is_limit = |a: &str| a == "--permissions" || a.starts_with("--permissions=");
+    let mut args: Vec<Value> = entry["args"].as_array().cloned().unwrap_or_default();
     if args.first() != Some(&json!("mcp")) {
-        args.insert(0, json!("mcp"));
+        // The arguments of another program that started the server, such as cmd /c. Only the limit is the server's.
+        let at = args.iter().position(|a| a.as_str().is_some_and(is_limit));
+        let limit = at.map_or(vec![], |at| args[at..].iter().take(if args[at] == "--permissions" { 2 } else { 1 }).cloned().collect());
+        args = [vec![json!("mcp")], limit].concat();
     }
     // --permissions wins over the variable, so it must not join a limit the user set there.
-    let limit = limit_in_env || args.iter().filter_map(|a| a.as_str()).any(|a| a == "--permissions" || a.starts_with("--permissions="));
-    if !limit {
+    if !limit_in_env && !args.iter().filter_map(|a| a.as_str()).any(is_limit) {
         args.extend([json!("--permissions"), json!(perm)]);
     }
+    entry["args"] = json!(args);
+}
+
+/// Would the server start with this entry? What the user set in it stays as it is, so a slip in it
+/// is told, not repaired: repaired wrong, the limit on apps would be gone without a word.
+fn check_entry(entry: &Value) -> Result<()> {
+    let args = entry["args"].as_array().into_iter().flatten().map(|a| a.as_str().map(String::from).ok_or_else(|| anyhow!("argument {a} is not text")));
+    let args: Vec<String> = std::iter::once(Ok("server".into())).chain(args).collect::<Result<_>>()?;
+    let in_env = entry["env"].as_object().into_iter().flatten().find(|(k, _)| k.eq_ignore_ascii_case(LIMIT)).and_then(|(_, v)| v.as_str());
+    let file = crate::permissions_arg(&args)?.or(in_env.map(String::from));
+    if file.is_some() {
+        crate::Permissions::load(file)?;
+    }
+    Ok(())
 }
 
 /// The app allowlist this build sets up (empty = no limit). A list already on this PC stays,
@@ -166,12 +188,12 @@ fn write_permissions(path: &Path, apps: &[String]) -> Result<bool> {
     let ours = json!({"apps": apps});
     match std::fs::read(path) {
         Ok(b) => {
-            let there: Option<Value> = serde_json::from_slice(b.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&b)).ok();
-            if there.as_ref() == Some(&ours) {
+            let there: Value = serde_json::from_slice(b.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&b)).unwrap_or_default();
+            if there["apps"] == ours["apps"] {
                 return Ok(false);
             }
             // One that cannot be read may hold a limit too.
-            if there != Some(json!({"apps": []})) {
+            if there["apps"].as_array().is_none_or(|a| !a.is_empty()) {
                 return Ok(true);
             }
         }
@@ -265,12 +287,32 @@ fn claude_config() -> Result<PathBuf> {
     Ok(env_path("APPDATA")?.join("Claude").join("claude_desktop_config.json"))
 }
 
-/// Undo what setup did to Claude: its settings no longer name this server. Returns the settings
-/// file, and whether it had the server in it.
-pub fn uninstall() -> Result<(PathBuf, bool)> {
-    let cfg = claude_config()?;
-    let removed = remove_from_config(&cfg)?;
-    Ok((cfg, removed))
+/// Settings of a Claude Desktop from the Windows package, which may read a copy in a folder of its
+/// own, that name this server.
+fn packaged_configs(local: &Path) -> Vec<PathBuf> {
+    let below = |dir: &str, rest: &str| -> Vec<PathBuf> {
+        let folders = std::fs::read_dir(local.join(dir)).into_iter().flatten().flatten();
+        folders.filter(|e| e.file_name().to_string_lossy().to_ascii_lowercase().contains("claude_")).map(|e| e.path().join(rest).join("claude_desktop_config.json")).collect()
+    };
+    let mut all = below("Packages", r"LocalCache\Roaming\Claude");
+    all.extend(below("Claude-Data", ""));
+    all.retain(|p| matches!(read_config(p), Ok(Some(c)) if !c["mcpServers"][ENTRY].is_null()));
+    all
+}
+
+pub struct Uninstalled {
+    pub config: PathBuf,
+    /// Whether it had the server in it.
+    pub removed: bool,
+    /// Other settings of Claude Desktop that name the server. They are left as they are.
+    pub others: Vec<PathBuf>,
+}
+
+/// Undo what setup did to Claude: its settings no longer name this server.
+pub fn uninstall() -> Result<Uninstalled> {
+    let config = claude_config()?;
+    let removed = remove_from_config(&config)?;
+    Ok(Uninstalled { config, removed, others: packaged_configs(&env_path("LOCALAPPDATA")?) })
 }
 
 pub struct Installed {
@@ -316,13 +358,20 @@ mod tests {
     use super::*;
     use crate::testkit::Folder;
 
+    /// PERM and MINE in the old settings are two files that hold a list of apps.
     fn install_over(old: &[u8]) -> (Result<()>, Vec<u8>) {
         static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let f = Folder::new(&format!("config{}", N.fetch_add(1, std::sync::atomic::Ordering::SeqCst)));
-        let cfg = f.0.join("claude_desktop_config.json");
-        std::fs::write(&cfg, old).unwrap();
-        let r = write_config(&cfg, Path::new(r"C:\new\aw.exe"), Path::new(r"C:\new\permissions.json"), Path::new(r"C:\new\recipes"));
-        (r, std::fs::read(&cfg).unwrap())
+        let (cfg, perm, mine) = (f.0.join("claude_desktop_config.json"), f.0.join("permissions.json"), f.0.join("mine.json"));
+        std::fs::write(&perm, r#"{"apps": ["revit.exe"]}"#).unwrap();
+        std::fs::write(&mine, r#"{"apps": ["excel.exe"]}"#).unwrap();
+        let as_json = |p: &Path| p.display().to_string().replace('\\', r"\\");
+        // Settings in another encoding stay byte for byte.
+        let old = std::str::from_utf8(old).map(|s| s.replace("MINE", &as_json(&mine)).into_bytes()).unwrap_or(old.to_vec());
+        std::fs::write(&cfg, &old).unwrap();
+        let r = write_config(&cfg, Path::new(r"C:\new\aw.exe"), &perm, Path::new(r"C:\new\recipes"));
+        let now = std::fs::read(&cfg).unwrap();
+        (r, std::str::from_utf8(&now).map(|s| s.replace(&as_json(&mine), "MINE").replace(&as_json(&perm), "PERM").into_bytes()).unwrap_or(now.clone()))
     }
 
     #[test]
@@ -352,21 +401,57 @@ mod tests {
         assert_eq!(entry["command"], r"C:\new\aw.exe");
         assert_eq!(entry["env"]["AGENT_WORKSPACE_NOTES"], r"D:\notes", "{entry}");
         // What this build needs and the entry did not have is added.
-        assert_eq!((&entry["args"], &entry["env"]["AGENT_WORKSPACE_RECIPES"]), (&json!(["mcp", "--permissions", r"C:\new\permissions.json"]), &json!(r"C:\new\recipes")));
+        assert_eq!((&entry["args"], &entry["env"]["AGENT_WORKSPACE_RECIPES"]), (&json!(["mcp", "--permissions", "PERM"]), &json!(r"C:\new\recipes")));
     }
 
     #[test]
     fn a_second_install_keeps_the_limit_and_the_folder_named_in_the_entry() {
         for (args, env) in [
-            (json!(["mcp", "--permissions", r"D:\mine.json"]), json!({"AGENT_WORKSPACE_RECIPES": r"D:\recipes"})),
-            (json!(["mcp", r"--permissions=D:\mine.json"]), json!({"AGENT_WORKSPACE_RECIPES": r"D:\recipes"})),
-            (json!(["mcp"]), json!({"AGENT_WORKSPACE_PERMISSIONS": r"D:\mine.json", "AGENT_WORKSPACE_RECIPES": r"D:\recipes"})),
+            (json!(["mcp", "--permissions", "MINE"]), json!({"AGENT_WORKSPACE_RECIPES": r"D:\recipes"})),
+            (json!(["mcp", "--permissions=MINE"]), json!({"AGENT_WORKSPACE_RECIPES": r"D:\recipes"})),
+            (json!(["mcp"]), json!({"AGENT_WORKSPACE_PERMISSIONS": "MINE", "AGENT_WORKSPACE_RECIPES": r"D:\recipes"})),
+            (json!(["mcp"]), json!({"agent_workspace_permissions": "MINE", "Agent_Workspace_Recipes": r"D:\recipes"})),
         ] {
             let old = json!({"mcpServers": {"agent-workspace": {"command": r"C:\old\aw.exe", "args": args, "env": env, "disabled": true}}});
             let (r, now) = install_over(old.to_string().as_bytes());
             r.unwrap();
             let now: Value = serde_json::from_slice(&now).unwrap();
             assert_eq!(now["mcpServers"]["agent-workspace"], json!({"command": r"C:\new\aw.exe", "args": args, "env": env, "disabled": true}));
+        }
+    }
+
+    #[test]
+    fn setup_never_leaves_an_entry_that_the_server_refuses() {
+        let install = |args: Value, env: Value| {
+            let old = json!({"mcpServers": {"agent-workspace": {"command": "old.exe", "args": args, "env": env}}}).to_string();
+            let (r, now) = install_over(old.as_bytes());
+            let now = String::from_utf8(now).unwrap();
+            let entry = serde_json::from_str::<Value>(&now).unwrap()["mcpServers"]["agent-workspace"].clone();
+            (r, now == old, entry)
+        };
+        // Started through cmd, with and without a limit; a variable that says nothing.
+        for (args, env, then) in [
+            (json!(["/c", "old.exe", "mcp"]), json!({}), json!(["mcp", "--permissions", "PERM"])),
+            (json!(["/c", "old.exe", "mcp", "--permissions", "MINE"]), json!({}), json!(["mcp", "--permissions", "MINE"])),
+            (json!(["/c", "old.exe", "mcp", "--permissions=MINE"]), json!({}), json!(["mcp", "--permissions=MINE"])),
+            (json!(["mcp"]), json!({"AGENT_WORKSPACE_PERMISSIONS": ""}), json!(["mcp", "--permissions", "PERM"])),
+            (json!(["mcp"]), json!({"AGENT_WORKSPACE_PERMISSIONS": null}), json!(["mcp", "--permissions", "PERM"])),
+        ] {
+            let (r, _, entry) = install(args.clone(), env);
+            assert!(r.is_ok(), "{args}: {r:?}");
+            assert_eq!(entry["args"], then, "from {args}");
+        }
+        // What only the user can put right is told, and their file stays as it was.
+        for (args, env, says) in [
+            (json!(["mcp", "--permissions", "MINE", "--permissions", "MINE"]), json!({}), "twice"),
+            (json!(["mcp", "--verbose"]), json!({}), "--verbose"),
+            (json!(["mcp", "--permissions"]), json!({}), "needs a file"),
+            (json!(["mcp", "--permissions", r"D:\gone.json"]), json!({}), "gone.json"),
+            (json!(["mcp"]), json!({"AGENT_WORKSPACE_PERMISSIONS": r"D:\gone.json"}), "gone.json"),
+        ] {
+            let (r, same, _) = install(args.clone(), env);
+            let e = format!("{:#}", r.expect_err(&args.to_string()));
+            assert!(e.contains(says) && e.contains("run setup again") && same, "{args}: {e}");
         }
     }
 
@@ -393,8 +478,11 @@ mod tests {
             (kept, std::fs::read_to_string(&path).unwrap())
         };
         // No limit yet: this build's list is set.
-        let (kept, now) = setup(r#"{"apps": []}"#);
-        assert!(!kept && now.contains("revit.exe"), "{now}");
+        for none in [r#"{"apps": []}"#, r#"{"apps": [], "note": "x"}"#] {
+            let (kept, now) = setup(none);
+            assert!(!kept && now.contains("revit.exe"), "{now}");
+        }
+        let (_, now) = setup(r#"{"apps": []}"#);
         assert!(!setup(&now).0, "the same list is nothing to report");
         for users in [r#"{"apps": ["excel.exe"]}"#, "\u{feff}{\"apps\": [\"excel.exe\"]}", r#"{"app": ["excel.exe"]}"#, r#"{"apps": ["excel.exe""#] {
             assert_eq!(setup(users), (true, users.to_string()));
@@ -428,6 +516,24 @@ mod tests {
         assert!(!is_desktop(r"C:\Users\dana\AppData\Local\Packages\Claude_pzs8sxrjxfjjc\LocalCache\Roaming\Claude\claude-code\2.1.0\claude.exe"));
         // What the Windows package brings besides its main program.
         assert!(!is_desktop(r"C:\Program Files\WindowsApps\Claude_1.2.3.0_x64__pzs8sxrjxfjjc\app\resources\claude-code\claude.exe"));
+    }
+
+    #[test]
+    fn uninstall_names_the_settings_of_a_packaged_claude() {
+        let f = Folder::new("packaged");
+        let put = |dir: &str, text: &str| {
+            let d = f.0.join(dir);
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(d.join("claude_desktop_config.json"), text).unwrap();
+            d.join("claude_desktop_config.json")
+        };
+        let ours = r#"{"mcpServers":{"agent-workspace":{"command":"aw.exe"}}}"#;
+        let a = put(r"Packages\Claude_x1\LocalCache\Roaming\Claude", ours);
+        let b = put(r"Claude-Data\claude_x1", ours);
+        put(r"Packages\Claude_x2\LocalCache\Roaming\Claude", r#"{"mcpServers":{}}"#);
+        put(r"Packages\Other_x1\LocalCache\Roaming\Claude", ours);
+        assert_eq!(packaged_configs(&f.0), [a, b]);
+        assert!(packaged_configs(&f.0.join("none")).is_empty());
     }
 
     #[test]

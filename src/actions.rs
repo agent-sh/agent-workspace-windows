@@ -393,8 +393,9 @@ fn in_first(windows: &[i64], own: i64, mut f: impl FnMut(i64) -> Result<Value>) 
     let mut not_there = None;
     for h in windows {
         match f(*h) {
-            // A menu or a tooltip may have closed in the meantime.
-            Err(e) if e.to_string().starts_with("no element matches") || (*h != own && !win::is_window(win::hwnd(*h))) => {
+            // A menu or a tooltip may have closed before the control was found. One that closed
+            // after that may have been pressed, and the next window must not be pressed too.
+            Err(e) if e.is::<uia::NotFound>() && (e.to_string().starts_with("no element matches") || (*h != own && !win::is_window(win::hwnd(*h)))) => {
                 if *h == own || not_there.is_none() {
                     not_there = Some(e);
                 }
@@ -1540,6 +1541,30 @@ mod tests {
         let gone = move || run(&id, &json!({"action": "wait_window_gone", "class_contains": "Below", "timeout_ms": 1}), &mut Ctx::default(), &Permissions::default());
         let e = win::on_desktop(&ws.desktop(), gone).unwrap().unwrap_err().to_string();
         assert!(e.contains("still there") && e.contains(r#""Above""#), "{e}");
+    }
+
+    #[test]
+    fn a_press_that_closed_its_popup_is_not_done_again_in_the_next_window() {
+        use crate::testkit::{Window, Workspace};
+        let ws = Workspace::start("closedpopup");
+        // What the popup answers, and whether the next window is tried after it.
+        for (answer, goes_on) in [
+            (anyhow!("\"Delete\" gave an error and may have been pressed all the same"), false),
+            (uia::NotFound("the window is gone".into()).into(), true),
+        ] {
+            let (popup, main) = (Window::open(&ws.desktop(), "Popup", true), Window::open(&ws.desktop(), "Main", true));
+            let (p, m) = (popup.hwnd as i64, main.hwnd as i64);
+            let (mut popup, mut answer, mut tried) = (Some(popup), Some(answer), vec![]);
+            let r = in_first(&[p, m], m, |h| {
+                tried.push(h);
+                if h == m {
+                    return Ok(json!("pressed"));
+                }
+                drop(popup.take());
+                Err(answer.take().unwrap())
+            });
+            assert_eq!((tried.len() == 2, r.is_ok()), (goes_on, goes_on), "{r:?}");
+        }
     }
 
     #[test]

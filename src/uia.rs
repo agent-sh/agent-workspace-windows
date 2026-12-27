@@ -358,7 +358,23 @@ fn remembered(auto: &UIAutomation, key: &str, hwnd: i64, sel: &Selector) -> Opti
     hit
 }
 
+/// No control was found, so nothing was done to one. Any other error may come after a press.
+#[derive(Debug)]
+pub struct NotFound(pub String);
+
+impl std::fmt::Display for NotFound {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for NotFound {}
+
 fn pick(auto: &UIAutomation, hwnd: i64, sel: &Selector, max_depth: usize) -> Result<(UIElement, Node)> {
+    pick_one(auto, hwnd, sel, max_depth).map_err(|e| NotFound(e.to_string()).into())
+}
+
+fn pick_one(auto: &UIAutomation, hwnd: i64, sel: &Selector, max_depth: usize) -> Result<(UIElement, Node)> {
     if sel.is_empty() {
         bail!("give at least one of name, name_contains, automation_id, control_type, class_name");
     }

@@ -37,7 +37,7 @@ fn profile() -> Profile {
         recipes: s("recipes", r"Documents\agent-recipes"),
         rtl: p["rtl"].as_bool().unwrap_or(false),
         title: s("title", "Claude"),
-        ask: s("ask", "Install the agent workspace for Claude on this PC?\n\nClaude will be able to work in apps in a hidden window of its own, without moving your mouse.\nClaude will close and reopen by itself."),
+        ask: s("ask", "Install the agent workspace for Claude on this PC?\n\nClaude will be able to work in apps in a hidden window of its own, without moving your mouse.\nClaude will close and reopen by itself. Workspaces that are open now lose their viewer and their terminals."),
         done: s("done", "Installed. Claude has reopened and is ready."),
         done_reopen: s("done_reopen", "Installed.\nIf Claude is open, quit it (also from the icon by the clock) and open it again."),
         apps_kept: s("apps_kept", "Setup kept the list of allowed apps that was already on this PC:"),
@@ -132,13 +132,25 @@ fn not_replaced(cfg_path: &Path, e: std::io::Error) -> anyhow::Error {
 
 fn write_config(cfg_path: &Path, exe: &Path, perm: &Path, recipes: &Path) -> Result<()> {
     std::fs::create_dir_all(cfg_path.parent().unwrap())?;
+    save_config(cfg_path, &new_config(cfg_path, exe, perm, recipes)?)
+}
+
+/// Claude's settings with the server in them, or why setup cannot write them.
+fn new_config(cfg_path: &Path, exe: &Path, perm: &Path, recipes: &Path) -> Result<Value> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const DELETE: u32 = 0x0001_0000;
     let mut cfg = read_config(cfg_path)?.unwrap_or_else(|| json!({}));
     let servers = cfg.as_object_mut().unwrap().entry("mcpServers").or_insert_with(|| Value::Object(Map::new()));
     let servers = servers.as_object_mut().ok_or_else(|| anyhow!("mcpServers is not an object"))?;
     let entry = servers.entry(ENTRY).or_insert_with(|| json!({}));
     set_up_entry(entry, exe, perm, recipes);
     check_entry(entry).with_context(|| format!("the server {ENTRY} in {} would not start. Correct that entry, or take it out, and run setup again. Nothing in Claude's settings was changed", cfg_path.display()))?;
-    save_config(cfg_path, &cfg)
+    // To replace a file is to delete the old one, which a program that has it open may not allow.
+    let file = linked_file(cfg_path)?;
+    match std::fs::OpenOptions::new().access_mode(DELETE).open(&file) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(not_replaced(&file, e)),
+        _ => Ok(cfg),
+    }
 }
 
 /// Take the server's entry out of Claude's settings and leave the rest as it is. Returns false
@@ -341,33 +353,46 @@ pub struct Installed {
 
 pub fn install() -> Result<Installed> {
     let dir = env_path("LOCALAPPDATA")?.join("AgentWorkspace");
-    std::fs::create_dir_all(&dir)?;
     let target = dir.join("agent-workspace-windows.exe");
-    let me = std::env::current_exe()?;
-    // Old copies started by Claude hold the file open; end them before replacing it.
-    for p in processes("agent-workspace-windows.exe") {
-        if p.pid != std::process::id() && Path::new(&p.exe) == target.as_path() {
-            win::kill_pid(p.pid);
-        }
-    }
-    std::thread::sleep(std::time::Duration::from_millis(500));
-    if me != target {
-        std::fs::copy(&me, &target).with_context(|| format!("could not copy to {}", target.display()))?;
-    }
     let p = profile();
-    let perm = dir.join("permissions.json");
-    let apps_kept = write_permissions(&perm, &p.apps)?.then(|| perm.clone());
     let mut recipes = env_path("USERPROFILE")?;
     for part in p.recipes.split(['\\', '/']).filter(|x| !x.is_empty()) {
         recipes.push(part);
     }
-    std::fs::create_dir_all(&recipes)?;
-    let guides = crate::guides::install_bundled()?;
     let cfg = claude_config()?;
-    write_config(&cfg, &target, &perm, &recipes)?;
+    let mut guides = 0;
+    let apps_kept = set_up(&std::env::current_exe()?, &target, &cfg, &recipes, &p.apps, || {
+        guides = crate::guides::install_bundled()?;
+        // Old copies started by Claude hold the file open; end them before replacing it.
+        for p in processes("agent-workspace-windows.exe") {
+            if p.pid != std::process::id() && Path::new(&p.exe) == target.as_path() {
+                win::kill_pid(p.pid);
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        Ok(())
+    })?;
     let log = format!("installed {} at {}; config {}; skill files {} in {}\n", env!("CARGO_PKG_VERSION"), target.display(), cfg.display(), guides, crate::guides::skills_dir().display());
     let _ = std::fs::write(dir.join("install.log"), log);
     Ok(Installed { restarted: restart_claude(), apps_kept })
+}
+
+/// Put the program and its files in place and the server in Claude's settings. What can refuse comes
+/// before `end_old`, which ends the copies that run: with them go open workspaces.
+/// Returns the list of allowed apps when another one than this build's was kept.
+fn set_up(me: &Path, target: &Path, cfg: &Path, recipes: &Path, apps: &[String], end_old: impl FnOnce() -> Result<()>) -> Result<Option<PathBuf>> {
+    let dir = target.parent().unwrap();
+    std::fs::create_dir_all(dir)?;
+    std::fs::create_dir_all(recipes)?;
+    let perm = dir.join("permissions.json");
+    let kept = write_permissions(&perm, apps)?.then(|| perm.clone());
+    new_config(cfg, target, &perm, recipes)?;
+    end_old()?;
+    if me != target {
+        std::fs::copy(me, target).with_context(|| format!("could not copy to {}", target.display()))?;
+    }
+    write_config(cfg, target, &perm, recipes)?;
+    Ok(kept)
 }
 
 #[cfg(test)]
@@ -560,6 +585,33 @@ mod tests {
         std::fs::write(&cfg, r#"{"mcpServers":{"agent-workspace":{"command":"aw.exe"},"b":{"command":"b.exe","env":{"TOKEN":"secret"}}}}"#).unwrap();
         let held = std::fs::OpenOptions::new().read(true).share_mode(1).open(&cfg).unwrap();
         (cfg, held)
+    }
+
+    #[test]
+    fn setup_ends_nothing_when_it_cannot_finish() {
+        let f = Folder::new("cannotfinish");
+        let (me, target, recipes) = (f.0.join("new.exe"), f.0.join(r"AgentWorkspace\aw.exe"), f.0.join("recipes"));
+        std::fs::write(&me, "new").unwrap();
+        let go = |cfg: &Path| {
+            let mut ended = false;
+            let r = set_up(&me, &target, cfg, &recipes, &[], || {
+                ended = true;
+                Ok(())
+            });
+            (r.map_err(|e| format!("{e:#}")), ended, target.exists())
+        };
+        let cfg = f.0.join("claude_desktop_config.json");
+        for (settings, why) in [("{", "not valid JSON"), (r#"{"mcpServers":{"agent-workspace":{"command":"aw.exe","args":["mcp","--verbose"]}}}"#, "would not start")] {
+            std::fs::write(&cfg, settings).unwrap();
+            let (r, ended, copied) = go(&cfg);
+            assert!(r.as_ref().is_err_and(|e| e.contains(why)) && !ended && !copied, "{settings}: {r:?}, ended the old copies: {ended}");
+        }
+        let (cfg, held) = held_config(&f);
+        let (r, ended, copied) = go(&cfg);
+        assert!(r.as_ref().is_err_and(|e| e.contains("quit Claude")) && !ended && !copied, "held open: {r:?}, ended the old copies: {ended}");
+        drop(held);
+        assert_eq!(go(&cfg), (Ok(None), true, true));
+        assert_eq!(go(&f.0.join(r"new\claude_desktop_config.json")), (Ok(None), true, true), "a first setup");
     }
 
     #[test]

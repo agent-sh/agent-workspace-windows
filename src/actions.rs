@@ -1662,6 +1662,26 @@ mod tests {
     }
 
     #[test]
+    fn keys_for_a_window_at_work_do_not_go_to_another_window_of_its_program() {
+        use crate::testkit::{Window, Workspace};
+        let ws = Workspace::start("atwork");
+        // Both of this program; the second has a title bar and is no dialog of the first.
+        let (busy, other) = (Window::open(&ws.desktop(), "Busy", true), Window::open(&ws.desktop(), "Menus", true));
+        let (id, busy, other) = (ws.id.clone(), busy.hwnd as i64, (other.hwnd as i64, other, busy));
+        win::on_desktop(&ws.desktop(), move || {
+            unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow(win::hwnd(busy), 0) };
+            assert_eq!(win::enabled_popup(win::hwnd(busy)), None);
+            let go = |s: Value| run(&id, &s, &mut Ctx { last_window: Some(busy), ..Default::default() }, &Permissions::default());
+            for step in [json!({"action": "key", "key": "a"}), json!({"action": "keys", "keys": "ab"}), json!({"action": "type", "text": "x"}), json!({"action": "set_text", "text": "x"}), json!({"action": "paste", "text": "x"})] {
+                let r = go(step.clone());
+                assert!(r.as_ref().is_err_and(|e| e.to_string().contains("its program is at work")), "{step} answered {r:?}");
+            }
+            go(json!({"action": "key", "key": "a", "window_id": other.0})).unwrap();
+        })
+        .unwrap();
+    }
+
+    #[test]
     fn a_press_that_closed_its_popup_is_not_done_again_in_the_next_window() {
         use crate::testkit::{Window, Workspace};
         let ws = Workspace::start("closedpopup");

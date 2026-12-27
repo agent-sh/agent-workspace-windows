@@ -543,6 +543,12 @@ pub fn shown(h: HWND) -> bool {
     unsafe { IsWindowVisible(h) != 0 }
 }
 
+/// Whether the owner of this window, or an owner of that one, is `main`.
+fn owned_by(h: HWND, main: HWND) -> bool {
+    let owner = |h: HWND| Some(unsafe { GetWindow(h, GW_OWNER) }).filter(|o| !o.is_null());
+    std::iter::successors(owner(h), |up| owner(*up)).take(8).any(|up| root_of(up) == main)
+}
+
 /// Whether a window without a title bar belongs to this one: a menu or a drop-down list of its
 /// program, or of a program that draws a part of it, such as a web page inside the window.
 pub fn belongs_to(h: HWND, main: HWND) -> bool {
@@ -550,17 +556,7 @@ pub fn belongs_to(h: HWND, main: HWND) -> bool {
     if pid == window_pid(main).0 {
         return true;
     }
-    let mut up = h;
-    for _ in 0..8 {
-        up = unsafe { GetWindow(up, GW_OWNER) };
-        if up.is_null() {
-            break;
-        }
-        if root_of(up) == main {
-            return true;
-        }
-    }
-    children(main).into_iter().any(|c| window_pid(c).0 == pid)
+    owned_by(h, main) || children(main).into_iter().any(|c| window_pid(c).0 == pid)
 }
 
 /// A menu, a drop-down list or a tooltip: a window that comes and goes over the one it belongs to.
@@ -572,21 +568,13 @@ pub fn is_popup(h: HWND) -> bool {
     matches!(class(h).as_str(), "#32768" | "ComboLBox" | "tooltips_class32") || style & CS_DROPSHADOW != 0 || ex & (WS_EX_NOACTIVATE | WS_EX_TRANSPARENT) != 0
 }
 
-/// The dialog that a window waits for. One that its program opened without an owner is the first
-/// other window of the program with a title bar.
+/// The dialog that a window waits for: one that it owns. Another window of a program that is at
+/// work and has switched this one off is no dialog of it.
 pub fn enabled_popup(h: HWND) -> Option<HWND> {
-    let p = unsafe { GetWindow(h, GW_ENABLEDPOPUP) };
-    if !p.is_null() && p != h {
-        return Some(p);
-    }
-    let mut next = unsafe { GetWindow(h, GW_HWNDFIRST) };
-    while !next.is_null() {
-        if next != h && window_pid(next).0 == window_pid(h).0 && unsafe { IsWindowVisible(next) } != 0 && enabled(next) && has_caption(next) {
-            return Some(next);
-        }
-        next = unsafe { GetWindow(next, GW_HWNDNEXT) };
-    }
-    None
+    let after = |h: HWND, which| Some(unsafe { GetWindow(h, which) }).filter(|n| !n.is_null());
+    let all = std::iter::successors(after(h, GW_HWNDFIRST), |n| after(*n, GW_HWNDNEXT)).take(5000);
+    let own: Vec<HWND> = all.filter(|n| shown(*n) && enabled(*n) && !is_popup(*n) && owned_by(*n, h)).collect();
+    own.iter().find(|n| has_caption(**n)).or(own.first()).copied()
 }
 
 /// A window with a title bar: a main window or a dialog, not a menu or a drop-down list.
@@ -607,7 +595,7 @@ pub fn held(h: HWND) -> Option<String> {
     }
     Some(match enabled_popup(top).map(title) {
         Some(dialog) => format!("{:?} takes no input while its dialog {dialog:?} is open, so nothing was done; answer the dialog first", title(top)),
-        None => format!("{:?} was switched off by its program, so nothing was done; take a screenshot to see what it waits for", title(top)),
+        None => format!("{:?} takes no input now, as its program is at work, so nothing was done; use wait_ready or take a screenshot. If another window of the program asks something, name that window", title(top)),
     })
 }
 

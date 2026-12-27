@@ -87,17 +87,44 @@ pub fn serve(id: &str) -> Result<()> {
     }
 }
 
-fn connect(id: &str, wait: Duration) -> Result<std::fs::File> {
+/// How long a step waits for its turn while the daemon runs the step of another client (a second
+/// server on the same workspace). Longer than a step that waits for a window, and well below what
+/// a client waits for a tool.
+const TURN: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 15 });
+
+/// The daemon runs, and is at work for another client.
+#[derive(Debug)]
+struct Busy;
+
+impl std::fmt::Display for Busy {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "the workspace is still busy with a step of another client (a second agent or server), so nothing was sent; try again when that step is done")
+    }
+}
+
+impl std::error::Error for Busy {}
+
+/// Nothing has been sent before this returns, so to try again does no step twice.
+fn connect(id: &str, wait: Duration, turn: Duration) -> Result<std::fs::File> {
     let t0 = Instant::now();
+    // Between two clients there is no pipe for a moment, also after a long wait for the turn.
+    let mut seen = t0;
     loop {
-        match std::fs::OpenOptions::new().read(true).write(true).open(pipe_name(id)) {
+        let e = match std::fs::OpenOptions::new().read(true).write(true).open(pipe_name(id)) {
             Ok(f) => return Ok(f),
-            Err(e) => {
-                if t0.elapsed() > wait {
-                    return Err(anyhow!("workspace daemon not reachable: {e}"));
-                }
-                std::thread::sleep(Duration::from_millis(40));
+            Err(e) => e,
+        };
+        if e.raw_os_error() != Some(ERROR_PIPE_BUSY as i32) {
+            if seen.elapsed() > wait {
+                bail!("workspace daemon not reachable: {e}");
             }
+            std::thread::sleep(Duration::from_millis(40));
+        } else if t0.elapsed() > turn.max(wait) {
+            return Err(Busy.into());
+        } else {
+            // Ends as soon as the daemon is free. Not longer, so that a stop is seen.
+            unsafe { WaitNamedPipeW(win::wide(&pipe_name(id)).as_ptr(), 40) };
+            seen = Instant::now();
         }
     }
 }
@@ -118,7 +145,12 @@ pub fn call(id: &str, req: &Value, wait: Duration) -> Result<Value> {
 }
 
 fn call_within(id: &str, req: &Value, wait: Duration, patience: Duration) -> Result<Value> {
-    let f = connect(id, wait)?;
+    let step = req.get("step").is_some();
+    let f = connect(id, wait, if step { TURN } else { wait })?;
+    // The user may have paused or stopped the workspace while the step waited for its turn.
+    if let Some(why) = crate::recipes::halted(id).filter(|_| step) {
+        bail!("nothing was done: {why}");
+    }
     let mut w = f.try_clone()?;
     writeln!(w, "{req}")?;
     w.flush()?;
@@ -137,8 +169,11 @@ fn call_within(id: &str, req: &Value, wait: Duration, patience: Duration) -> Res
 pub fn ensure(m: &ws::Manifest) -> Result<()> {
     // The daemon has no pipe instance listening for a moment between clients: wait a little
     // before deciding it is not there.
-    if call(&m.id, &json!({"ping": 1}), Duration::from_millis(400)).is_ok() {
-        return Ok(());
+    match call(&m.id, &json!({"ping": 1}), Duration::from_millis(400)) {
+        Ok(_) => return Ok(()),
+        // It is there: a second one would end at once.
+        Err(e) if e.is::<Busy>() => return Ok(()),
+        Err(_) => {}
     }
     let job = win::open_job(&m.job).ok_or_else(|| anyhow!("workspace job is gone"))?;
     let pid = win::start_apart("daemon", &m.id, Some((&m.desktop, &job)), &[])?;
@@ -162,6 +197,47 @@ mod tests {
         let r = within(Duration::from_secs(5), move || call_within(&id, &req, Duration::from_secs(1), Duration::from_millis(300)));
         unsafe { CloseHandle(pipe) };
         assert!(r.as_ref().is_some_and(|r| r.as_ref().is_err_and(|e| e.to_string().contains("did not answer"))), "{r:?}");
+    }
+
+    #[test]
+    fn a_step_waits_for_its_turn_and_is_sent_once() {
+        let ws = crate::testkit::Workspace::on_paper("turn", false, vec![]);
+        let name = win::wide(&pipe_name(&ws.id));
+        let listen = move || {
+            let pipe = unsafe { CreateNamedPipeW(name.as_ptr(), PIPE_ACCESS_DUPLEX, PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT, 1, 1 << 16, 1 << 16, 0, std::ptr::null()) };
+            assert_ne!(pipe, INVALID_HANDLE_VALUE);
+            pipe
+        };
+        let pipe = listen();
+        let other = std::fs::OpenOptions::new().read(true).write(true).open(pipe_name(&ws.id)).unwrap();
+        // A daemon at work for another client is there: no second one is started.
+        assert!(ensure(&ws::load(&ws.id).unwrap()).is_ok());
+
+        let send = |id: String| std::thread::spawn(move || call_within(&id, &json!({"step": {"action": "key", "key": "a"}}), Duration::from_millis(500), Duration::from_secs(5)));
+        let late = send(ws.id.clone()).join().unwrap().unwrap_err().to_string();
+        assert!(late.contains("another client") && late.contains("nothing was sent"), "{late}");
+
+        let step = send(ws.id.clone());
+        std::thread::sleep(Duration::from_millis(900));
+        // The daemon closes the pipe of one client before it makes the next.
+        drop(other);
+        unsafe { CloseHandle(pipe) };
+        let seen = within(Duration::from_secs(5), move || {
+            std::thread::sleep(Duration::from_millis(100));
+            let pipe = listen();
+            assert!(unsafe { ConnectNamedPipe(pipe, std::ptr::null_mut()) } != 0 || unsafe { GetLastError() } == ERROR_PIPE_CONNECTED);
+            let mut f = unsafe { std::fs::File::from_raw_handle(pipe as _) };
+            let mut reader = BufReader::new(f.try_clone().unwrap());
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            writeln!(f, "{{\"ok\": true}}").unwrap();
+            // The client is done and goes: nothing more came.
+            let mut more = String::new();
+            let _ = reader.read_line(&mut more);
+            (line.contains("\"key\""), more)
+        });
+        assert_eq!(seen, Some((true, String::new())));
+        assert_eq!(step.join().unwrap().unwrap()["ok"], true);
     }
 
     #[test]

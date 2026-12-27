@@ -710,6 +710,7 @@ fn takes_bm_click(control_type: &str, class_name: &str) -> bool {
 fn invoke_and_wait(desktop: &str, hwnd: i64, sel: Selector, max_depth: usize, pressing: impl Fn(&Node) + Send + 'static) -> Result<Value> {
     let d = win::open_desktop(desktop)?;
     on_desktop(desktop, move |auto| {
+        win::wait_free(win::hwnd(hwnd), crate::actions::BUSY);
         let t0 = Instant::now();
         let (e, n) = pick(auto, hwnd, &sel, max_depth)?;
         let find_ms = t0.elapsed().as_millis() as u64;
@@ -772,6 +773,7 @@ fn invoke_and_wait(desktop: &str, hwnd: i64, sel: Selector, max_depth: usize, pr
 
 pub fn set_value(desktop: &str, hwnd: i64, sel: Selector, value: String, max_depth: usize) -> Result<Value> {
     on_desktop(desktop, move |auto| {
+        win::wait_free(win::hwnd(hwnd), crate::actions::BUSY);
         let (e, n) = pick(auto, hwnd, &sel, max_depth)?;
         takes_input(hwnd, &n)?;
         // Classic Win32 edit boxes: window messages are instant; UIA SetValue waits on the dialog.

@@ -177,7 +177,7 @@ fn reach(d: &win::Desktop, named: Option<&win::WinInfo>, x: i32, y: i32) -> Resu
 }
 
 /// How long a step waits for a program that is busy.
-const BUSY: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 30 });
+pub const BUSY: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 30 });
 
 /// Wait until the window's program takes input. What is sent to one that hangs is lost, or comes
 /// late and in the wrong place.
@@ -192,6 +192,7 @@ fn awake(h: windows_sys::Win32::Foundation::HWND) -> Result<()> {
 /// reach that too, and would do what no user can.
 fn ready(h: windows_sys::Win32::Foundation::HWND) -> Result<()> {
     awake(h)?;
+    win::wait_free(h, BUSY);
     win::held(h).map_or(Ok(()), |why| Err(anyhow!(why)))
 }
 
@@ -1082,8 +1083,11 @@ pub fn clipboard_chord(key: &str, mods: &[u16]) -> Option<&'static str> {
 /// other control through UI Automation's TextPattern. With cut, the selection is also deleted.
 /// Returns the text and the route taken.
 fn read_selection(id: &str, ctx: &mut Ctx, m: &ws::Manifest, w: &win::WinInfo, cut: bool) -> Result<(String, &'static str, Option<String>)> {
-    if let Some(why) = win::held(win::hwnd(w.window_id)).filter(|_| cut) {
-        bail!("{why}");
+    if cut {
+        win::wait_free(win::hwnd(w.window_id), BUSY);
+        if let Some(why) = win::held(win::hwnd(w.window_id)) {
+            bail!("{why}");
+        }
     }
     // A cut deletes only a selection the private clipboard can hold: not empty, at most 64 KiB.
     let fits = |t: &str| !t.is_empty() && t.len() <= ws::CLIPBOARD_MAX;
@@ -1171,6 +1175,7 @@ fn paste(id: &str, step: &Value, ctx: &mut Ctx) -> Result<Value> {
     }
     let (m, _d, w) = keyboard_window(id, step, ctx)?;
     ctx.last_window = Some(w.window_id);
+    win::wait_free(win::hwnd(w.window_id), BUSY);
     if let Some(why) = win::held(win::hwnd(w.window_id)) {
         bail!("{why}");
     }
@@ -1677,6 +1682,16 @@ mod tests {
                 assert!(r.as_ref().is_err_and(|e| e.to_string().contains("its program is at work")), "{step} answered {r:?}");
             }
             go(json!({"action": "key", "key": "a", "window_id": other.0})).unwrap();
+            // One that is done in a moment gets the keys then.
+            for step in [json!({"action": "type", "text": "x"}), json!({"action": "paste", "text": "x"})] {
+                let done = std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(300));
+                    unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow(win::hwnd(busy), 1) };
+                });
+                go(step).unwrap();
+                done.join().unwrap();
+                unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow(win::hwnd(busy), 0) };
+            }
         })
         .unwrap();
     }

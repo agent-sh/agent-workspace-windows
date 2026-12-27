@@ -587,6 +587,15 @@ pub fn enabled(h: HWND) -> bool {
     unsafe { IsWindowEnabled(h) != 0 }
 }
 
+/// Wait while a window is switched off with no dialog to answer: its program is at work, and gives
+/// it back when it is done.
+pub fn wait_free(h: HWND, time: Duration) {
+    let (top, t0) = (root_of(h), Instant::now());
+    while !enabled(top) && enabled_popup(top).is_none() && t0.elapsed() < time {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 /// Why a window takes no input from a user now: a dialog holds it, or its program switched it off.
 pub fn held(h: HWND) -> Option<String> {
     let top = root_of(h);

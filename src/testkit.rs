@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{mpsc, Arc, Mutex, Once};
 use std::time::Duration;
 use windows_sys::Win32::Foundation::HWND;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 /// All tests of this process share one state folder below the temp folder, so none of them reads
@@ -97,9 +98,15 @@ pub fn app(app_id: &str, name: &str, pid: u32) -> App {
 /// The command of a menu that a Window with a menu was given last.
 pub static COMMAND: AtomicU32 = AtomicU32::new(0);
 
+/// How often the button of a Window of the class "Holds" was pressed.
+pub static PRESSED: AtomicU32 = AtomicU32::new(0);
+
 unsafe extern "system" fn takes_commands(h: HWND, m: u32, w: usize, l: isize) -> isize {
-    if m == WM_COMMAND {
+    // A menu sends no control with it.
+    if m == WM_COMMAND && l == 0 {
         COMMAND.store(w as u32, Ordering::SeqCst);
+    } else if m == WM_COMMAND && w == 7 {
+        PRESSED.fetch_add(1, Ordering::SeqCst);
     }
     DefWindowProcW(h, m, w, l)
 }
@@ -114,7 +121,8 @@ pub struct Window {
 impl Window {
     /// With answers=false its program has stopped answering: no message is ever taken. One of the
     /// class "Menus" has a title bar and two menus: File with New (1), the grey Save (2) and Recent,
-    /// which has One (4), and Help with About (3).
+    /// which has One (4), and Help with About (3). One of the class "Holds" has a button (7) and a
+    /// field with "old" (8), and waits for its dialog "Really?", which has a field too.
     pub fn open(desktop: &str, class: &str, answers: bool) -> Window {
         let (tx, rx) = mpsc::channel();
         let stop = Arc::new(AtomicBool::new(false));
@@ -142,6 +150,14 @@ impl Window {
                     AppendMenuW(bar, MF_POPUP, help as usize, win::wide("Help").as_ptr());
                 }
                 let h = CreateWindowExW(0, class.as_ptr(), class.as_ptr(), style, 10, 10, 300, 200, null, bar, null, std::ptr::null());
+                if class == win::wide("Holds") {
+                    let child = |kind: &str, text: &str, y, id: usize, parent| CreateWindowExW(0, win::wide(kind).as_ptr(), win::wide(text).as_ptr(), WS_CHILD | WS_VISIBLE, 20, y, 100, 30, parent, id as _, null, std::ptr::null());
+                    child("BUTTON", "Delete", 20, 7, h);
+                    child("EDIT", "old", 80, 8, h);
+                    let dialog = CreateWindowExW(0, class.as_ptr(), win::wide("Really?").as_ptr(), WS_POPUP | WS_CAPTION | WS_VISIBLE, 400, 10, 200, 150, h, null, null, std::ptr::null());
+                    EnableWindow(h, 0);
+                    child("EDIT", "", 20, 9, dialog);
+                }
                 tx.send(h as isize).unwrap();
                 while !done.load(Ordering::SeqCst) {
                     let mut m: MSG = std::mem::zeroed();

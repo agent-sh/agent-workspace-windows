@@ -544,10 +544,21 @@ pub fn is_popup(h: HWND) -> bool {
     matches!(class(h).as_str(), "#32768" | "ComboLBox" | "tooltips_class32") || style & CS_DROPSHADOW != 0 || ex & (WS_EX_NOACTIVATE | WS_EX_TRANSPARENT) != 0
 }
 
-/// The dialog that a window waits for.
+/// The dialog that a window waits for. One that its program opened without an owner is the first
+/// other window of the program with a title bar.
 pub fn enabled_popup(h: HWND) -> Option<HWND> {
     let p = unsafe { GetWindow(h, GW_ENABLEDPOPUP) };
-    (!p.is_null() && p != h).then_some(p)
+    if !p.is_null() && p != h {
+        return Some(p);
+    }
+    let mut next = unsafe { GetWindow(h, GW_HWNDFIRST) };
+    while !next.is_null() {
+        if next != h && window_pid(next).0 == window_pid(h).0 && unsafe { IsWindowVisible(next) } != 0 && enabled(next) && has_caption(next) {
+            return Some(next);
+        }
+        next = unsafe { GetWindow(next, GW_HWNDNEXT) };
+    }
+    None
 }
 
 /// A window with a title bar: a main window or a dialog, not a menu or a drop-down list.
@@ -558,6 +569,18 @@ pub fn has_caption(h: HWND) -> bool {
 /// False while a modal dialog holds the window.
 pub fn enabled(h: HWND) -> bool {
     unsafe { IsWindowEnabled(h) != 0 }
+}
+
+/// Why a window takes no input from a user now: a dialog holds it, or its program switched it off.
+pub fn held(h: HWND) -> Option<String> {
+    let top = root_of(h);
+    if enabled(top) {
+        return None;
+    }
+    Some(match enabled_popup(top).map(title) {
+        Some(dialog) => format!("{:?} takes no input while its dialog {dialog:?} is open, so nothing was done; answer the dialog first", title(top)),
+        None => format!("{:?} was switched off by its program, so nothing was done; take a screenshot to see what it waits for", title(top)),
+    })
 }
 
 /// Client area as (x, y, width, height), x and y in workspace pixels.

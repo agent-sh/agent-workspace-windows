@@ -54,7 +54,7 @@ Never put deleting, overwriting files, or anything the user must approve into a 
 
 Do not press a program's Help buttons and web links: Windows may open them in the user's own browser on the user's desktop. Open pages with `workspace_open_browser`.
 
-Every window filter takes `title_contains`, `class_contains`, `window_id`, `pid` or `app` (the name or app_id from launch), which is the program's window or dialog even while a menu of it is open. An `app` the workspace did not start is an error that lists the apps it did.
+Every window filter takes `title_contains`, `class_contains`, `window_id`, `pid` or `app` (the name or app_id from launch), which is the program's window or dialog even while a menu of it is open. A window that waits for a dialog takes no clicks, keys, text or values: the error names the dialog, so answer that first. An `app` the workspace did not start is an error that lists the apps it did.
 
 `workspace_active_window` says where keys go. `workspace_click_window`, `_drag_window`, `_scroll_window` (direction + amount), `_key_window` (chords such as `ctrl+s`), `_type_window`, `_paste_window` and `_move_pointer_window` take coordinates relative to the window's top-left corner. `workspace_raise_window`, `workspace_minimize_window`, `workspace_show_window` (also finds minimized windows), `workspace_focus_matching_window` and `workspace_close_matching_window` (`dry_run=true` first) wait for a matching window when given `timeout_ms`.
 

@@ -154,7 +154,7 @@ fn named_window(id: &str, step: &Value, ctx: &mut Ctx) -> Result<Option<win::Win
 /// now. Another program's window may lie over the place, and would get the click.
 fn reach(d: &win::Desktop, named: Option<&win::WinInfo>, x: i32, y: i32) -> Result<()> {
     let Some(w) = named else {
-        return win::top_window_at(d, x, y).map_or(Ok(()), awake);
+        return win::top_window_at(d, x, y).map_or(Ok(()), ready);
     };
     let own = win::hwnd(w.window_id);
     // Its menus and drop-down lists are windows of their own, and may reach beyond it.
@@ -168,11 +168,7 @@ fn reach(d: &win::Desktop, named: Option<&win::WinInfo>, x: i32, y: i32) -> Resu
         win::raise(own);
     }
     match takes() {
-        Some(top) if !win::enabled(win::root_of(top)) => {
-            let dialog = win::enabled_popup(top).map(win::title).unwrap_or_default();
-            bail!("{:?} takes no input while its dialog {dialog:?} is open, so nothing was sent; answer the dialog first", win::title(top))
-        }
-        Some(top) => awake(top),
+        Some(top) => ready(top),
         None => {
             let over = win::top_window_at(d, x, y).map(win::title).unwrap_or_default();
             bail!("{over:?} covers {:?} at {}, {}, so nothing was sent; answer, move or close it first", w.title, x - w.x, y - w.y)
@@ -190,6 +186,13 @@ fn awake(h: windows_sys::Win32::Foundation::HWND) -> Result<()> {
         return Ok(());
     }
     bail!("{:?} does not answer, so nothing was sent. If it is working, use wait_ready with a long timeout_ms and try again; if it hangs, workspace_kill_app ends it", win::title(win::root_of(h)))
+}
+
+/// Wait until the window's program takes input, and refuse a window that a dialog holds: messages
+/// reach that too, and would do what no user can.
+fn ready(h: windows_sys::Win32::Foundation::HWND) -> Result<()> {
+    awake(h)?;
+    win::held(h).map_or(Ok(()), |why| Err(anyhow!(why)))
 }
 
 /// Give a control that was clicked the keyboard, or say that it did not take it: the next keys
@@ -375,6 +378,19 @@ fn target(id: &str, step: &Value, ctx: &Ctx) -> Result<(ws::Manifest, win::Deskt
     Ok((m, d, w))
 }
 
+/// The window that keys and text are for. When the step names none and the last one waits for a
+/// dialog, that is the dialog, as it is for a user.
+fn keyboard_window(id: &str, step: &Value, ctx: &Ctx) -> Result<(ws::Manifest, win::Desktop, win::WinInfo)> {
+    let (m, d, mut w) = target(id, step, ctx)?;
+    let h = win::hwnd(w.window_id);
+    if !win::enabled(h) && window_match(step)?.is_empty() {
+        if let Some(dialog) = win::enabled_popup(h) {
+            w = win::info(dialog, 0);
+        }
+    }
+    Ok((m, d, w))
+}
+
 /// The windows to look for a control in, best first: an open menu, the window that the step means,
 /// then the program's other windows without a title bar (drop-downs and pop-ups). One that the
 /// step names by its id or class is the only one.
@@ -543,7 +559,7 @@ pub fn run(id: &str, step: &Value, ctx: &mut Ctx, perms: &Permissions) -> Result
         "terminal_input" => crate::term::input(id, step)?,
         // "keys" with a chord such as "ctrl+w" is one key press, not a run of letters.
         act @ ("key" | "keys") if act == "key" || s(step, "keys").is_some_and(is_chord) => {
-            let (_m, _d, w) = target(id, step, ctx)?;
+            let (_m, _d, w) = keyboard_window(id, step, ctx)?;
             let raw = s(step, act).ok_or_else(|| anyhow!("key needs \"key\""))?;
             let (key, code, mut mods) = chord(raw)?;
             mods.extend(modifiers(step)?);
@@ -551,7 +567,7 @@ pub fn run(id: &str, step: &Value, ctx: &mut Ctx, perms: &Permissions) -> Result
             if let Some(op) = clipboard_chord(key, &mods) {
                 return clipboard_shortcut(id, step, ctx, op, &_m, &w);
             }
-            awake(win::hwnd(w.window_id))?;
+            ready(win::hwnd(w.window_id))?;
             let mut tgt = keyboard_target(&_m, &w, ctx)? as isize;
             // A chord such as Ctrl+S is lost without a word when nothing inside Revit's main window
             // has the keyboard, or its "export complete" notice has it: give it to the drawing.
@@ -559,7 +575,7 @@ pub fn run(id: &str, step: &Value, ctx: &mut Ctx, perms: &Permissions) -> Result
             // keys and the chords of text editing stay where they are.
             let top = win::hwnd(w.window_id);
             let outside = tgt == top as isize || (win::root_of(tgt as _) != top && !win::is_text_input(tgt as _));
-            if outside && program_chord(key, &mods) && crate::look::is_revit(&w) && win::enabled(top) {
+            if outside && program_chord(key, &mods) && crate::look::is_revit(&w) {
                 // a schedule takes chords as well as a drawing does
                 if let Some(raw) = drawing_of(top).or_else(|| crate::look::canvases(top).first().map(|h| *h as isize)) {
                     win::on_desktop(&_m.desktop, move || win::focus_control(raw as _))?;
@@ -574,13 +590,13 @@ pub fn run(id: &str, step: &Value, ctx: &mut Ctx, perms: &Permissions) -> Result
         }
         "keys" => {
             // A run of plain keys, such as a Revit shortcut "VG" or "ZF".
-            let (_m, _d, mut w) = target(id, step, ctx)?;
+            let (_m, _d, mut w) = keyboard_window(id, step, ctx)?;
             let seq = s(step, "keys").ok_or_else(|| anyhow!("keys needs \"keys\""))?;
             plain_run(step)?;
             if seq.chars().all(|c| c.is_ascii_alphabetic()) {
                 w = main_of_panel(step, &_d, w);
             }
-            awake(win::hwnd(w.window_id))?;
+            ready(win::hwnd(w.window_id))?;
             let mut tgt = keyboard_target(&_m, &w, ctx)?;
             let revit = crate::look::is_revit(&w);
             // One to three letters for Revit's main window are a command: they go to the drawing,
@@ -603,9 +619,9 @@ pub fn run(id: &str, step: &Value, ctx: &mut Ctx, perms: &Permissions) -> Result
             json!({"keys": seq, "window": w.title, "shortcut": shortcut})
         }
         "type" | "type_text" => {
-            let (_m, _d, w) = target(id, step, ctx)?;
+            let (_m, _d, w) = keyboard_window(id, step, ctx)?;
             let text = s(step, "text").ok_or_else(|| anyhow!("type needs \"text\""))?;
-            awake(win::hwnd(w.window_id))?;
+            ready(win::hwnd(w.window_id))?;
             let t = win::focus_of(keyboard_target(&_m, &w, ctx)?);
             // The first digit typed over Revit's drawing opens a small box for the length, and the
             // rest belongs in that box.
@@ -624,9 +640,9 @@ pub fn run(id: &str, step: &Value, ctx: &mut Ctx, perms: &Permissions) -> Result
             json!({"typed_chars": text.chars().count(), "to_class": win::class(t)})
         }
         "set_text" => {
-            let (_m, _d, w) = target(id, step, ctx)?;
+            let (_m, _d, w) = keyboard_window(id, step, ctx)?;
             let text = s(step, "text").ok_or_else(|| anyhow!("set_text needs \"text\""))?;
-            awake(win::hwnd(w.window_id))?;
+            ready(win::hwnd(w.window_id))?;
             let t = win::focus_of(keyboard_target(&_m, &w, ctx)?);
             if !win::enter_text(t, text) {
                 bail!("the focused control ({}) did not take WM_SETTEXT; use ui_set_value or type", win::class(t));
@@ -1066,6 +1082,9 @@ pub fn clipboard_chord(key: &str, mods: &[u16]) -> Option<&'static str> {
 /// other control through UI Automation's TextPattern. With cut, the selection is also deleted.
 /// Returns the text and the route taken.
 fn read_selection(id: &str, ctx: &mut Ctx, m: &ws::Manifest, w: &win::WinInfo, cut: bool) -> Result<(String, &'static str, Option<String>)> {
+    if let Some(why) = win::held(win::hwnd(w.window_id)).filter(|_| cut) {
+        bail!("{why}");
+    }
     // A cut deletes only a selection the private clipboard can hold: not empty, at most 64 KiB.
     let fits = |t: &str| !t.is_empty() && t.len() <= ws::CLIPBOARD_MAX;
     if let Some(browser) = browser_of(m, w) {
@@ -1150,8 +1169,11 @@ fn paste(id: &str, step: &Value, ctx: &mut Ctx) -> Result<Value> {
     if given.is_some() {
         std::fs::write(ws::clipboard_path(id), &text)?;
     }
-    let (m, _d, w) = target(id, step, ctx)?;
+    let (m, _d, w) = keyboard_window(id, step, ctx)?;
     ctx.last_window = Some(w.window_id);
+    if let Some(why) = win::held(win::hwnd(w.window_id)) {
+        bail!("{why}");
+    }
     let wanted = s(step, "method").unwrap_or("auto");
     let browser = browser_of(&m, &w);
     if wanted == "browser" && browser.is_none() {
@@ -1541,6 +1563,66 @@ mod tests {
         let gone = move || run(&id, &json!({"action": "wait_window_gone", "class_contains": "Below", "timeout_ms": 1}), &mut Ctx::default(), &Permissions::default());
         let e = win::on_desktop(&ws.desktop(), gone).unwrap().unwrap_err().to_string();
         assert!(e.contains("still there") && e.contains(r#""Above""#), "{e}");
+    }
+
+    #[test]
+    fn no_step_reaches_a_window_that_a_dialog_holds() {
+        use crate::testkit::{Window, Workspace, PRESSED};
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
+        let ws = Workspace::start("held");
+        let window = Window::open(&ws.desktop(), "Holds", true);
+        let (id, owner) = (ws.id.clone(), window.hwnd as i64);
+        win::on_desktop(&ws.desktop(), move || {
+            let go = |s: Value, last: Option<i64>| run(&id, &s, &mut Ctx { last_window: last, ..Default::default() }, &Permissions::default());
+            let (h, soon) = (win::hwnd(owner), || std::thread::sleep(Duration::from_millis(200)));
+            let part = |class: &str| win::children(h).into_iter().find(|c| win::class(*c).eq_ignore_ascii_case(class)).unwrap();
+            let (button, field) = (part("BUTTON"), part("EDIT"));
+            let dialog = win::enabled_popup(h).expect("no dialog");
+            let answer = win::children(dialog)[0];
+            let r = win::rect(button);
+            let (x, y) = ((r.left + r.right) / 2, (r.top + r.bottom) / 2);
+            let mut steps = vec![
+                json!({"action": "click", "x": x, "y": y}),
+                json!({"action": "scroll", "x": x, "y": y}),
+                json!({"action": "key", "key": "a", "window_id": owner}),
+                json!({"action": "keys", "keys": "ab", "window_id": owner}),
+                json!({"action": "type", "text": "new", "window_id": owner}),
+                json!({"action": "set_text", "text": "new", "window_id": owner}),
+                json!({"action": "paste", "text": "new", "window_id": owner}),
+                json!({"action": "key", "key": "ctrl+x", "window_id": owner}),
+            ];
+            if crate::testkit::on_wine() {
+                println!("skipped: ui_set_value, as Wine's UI Automation finds no control");
+            } else {
+                steps.push(json!({"action": "ui_set_value", "automation_id": "8", "value": "new", "window_id": owner}));
+            }
+            let mut wrong = vec![];
+            for step in steps {
+                let r = go(step.clone(), None);
+                soon();
+                if !r.as_ref().is_err_and(|e| e.to_string().contains(r#"its dialog "Really?" is open"#)) {
+                    wrong.push(format!("{step} answered {r:?}"));
+                }
+            }
+            let state = || (PRESSED.load(std::sync::atomic::Ordering::SeqCst), win::get_text(field), win::get_text(answer));
+            assert_eq!((wrong, state()), (vec![], (0, "old".into(), String::new())));
+
+            // Keys that name no window go where a user's would.
+            win::focus_control(answer);
+            go(json!({"action": "type", "text": "yes"}), Some(owner)).unwrap();
+            soon();
+            assert_eq!(state(), (0, "old".into(), "yes".into()));
+
+            unsafe { (EnableWindow(h, 1), EnableWindow(field, 0)) };
+            if !crate::testkit::on_wine() {
+                let e = go(json!({"action": "ui_set_value", "automation_id": "8", "value": "new", "window_id": owner}), None).unwrap_err().to_string();
+                assert!(e.contains("switched off"), "{e}");
+            }
+            go(json!({"action": "click", "x": x, "y": y}), None).unwrap();
+            soon();
+            assert_eq!(state(), (1, "old".into(), "yes".into()), "the same click works once the window is free");
+        })
+        .unwrap();
     }
 
     #[test]

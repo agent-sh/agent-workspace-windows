@@ -654,6 +654,17 @@ fn open_to(auto: &UIAutomation, d: &win::Desktop, own: windows_sys::Win32::Found
     Ok(None)
 }
 
+/// UI Automation and window messages also change a control that is out of a user's reach.
+fn takes_input(hwnd: i64, n: &Node) -> Result<()> {
+    if let Some(why) = win::held(win::hwnd(hwnd)) {
+        bail!("{why}");
+    }
+    if !n.enabled {
+        bail!("{:?} ({}) is switched off now, so nothing was done", n.name, n.control_type);
+    }
+    Ok(())
+}
+
 /// Press an element the way its control expects: Invoke, Toggle, Select or Expand. Some programs
 /// answer only when the dialog that the press opened has closed again, so a dialog is an answer too.
 pub fn invoke(desktop: &str, hwnd: i64, sel: Selector, max_depth: usize) -> Result<Value> {
@@ -697,13 +708,7 @@ fn invoke_and_wait(desktop: &str, hwnd: i64, sel: Selector, max_depth: usize, pr
         let (e, n) = pick(auto, hwnd, &sel, max_depth)?;
         let find_ms = t0.elapsed().as_millis() as u64;
         let top = win::root_of(win::hwnd(hwnd));
-        if !win::enabled(top) {
-            let dialog = win::enabled_popup(top).map(win::title).unwrap_or_default();
-            bail!("{:?} was not pressed: its window waits for the dialog {dialog:?}; answer that first", n.name);
-        }
-        if !n.enabled {
-            bail!("{:?} ({}) is switched off now, so nothing was pressed", n.name, n.control_type);
-        }
+        takes_input(hwnd, &n)?;
         pressing(&n);
         // Classic Win32 buttons: a posted BM_CLICK is instant; UIA Invoke waits on the dialog.
         // The same goes for the buttons of Windows Forms.
@@ -763,6 +768,7 @@ fn invoke_and_wait(desktop: &str, hwnd: i64, sel: Selector, max_depth: usize, pr
 pub fn set_value(desktop: &str, hwnd: i64, sel: Selector, value: String, max_depth: usize) -> Result<Value> {
     on_desktop(desktop, move |auto| {
         let (e, n) = pick(auto, hwnd, &sel, max_depth)?;
+        takes_input(hwnd, &n)?;
         // Classic Win32 edit boxes: window messages are instant; UIA SetValue waits on the dialog.
         if n.class_name.to_ascii_lowercase().contains("edit") {
             if let Ok(h) = e.get_native_window_handle() {

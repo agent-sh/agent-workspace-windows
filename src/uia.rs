@@ -380,17 +380,26 @@ fn pick(auto: &UIAutomation, hwnd: i64, sel: &Selector, max_depth: usize) -> Res
         }
     }
     let root = root_of(auto, hwnd)?;
-    let found = if max_depth <= SHALLOW && sel.control_type.as_deref().is_none_or(|t| control_type_id(t).is_some()) {
+    let mut found = if max_depth <= SHALLOW && sel.control_type.as_deref().is_none_or(|t| control_type_id(t).is_some()) {
         walk_find(auto, &root, sel, max_depth, 6000, 1)?
     } else {
         find_in(auto, &root, sel, max_depth, 6000)?.0
     };
+    if sel.index.is_none() && sel.control_type.is_none() {
+        labels_last(&mut found);
+    }
     let n = found.len();
     let hit = found.into_iter().nth(i).ok_or_else(|| anyhow!("no element matches {what} (found {n})"))?;
     if place_tells {
         keep_place(auto, key, &hit);
     }
     Ok(hit)
+}
+
+/// A label often has the name of the field beside it, and is not what a step wants to press, fill
+/// or read when there is a control too. The order stays otherwise.
+fn labels_last<E>(found: &mut [(E, Node)]) {
+    found.sort_by_key(|(_, n)| n.control_type == "Text");
 }
 
 fn keep_place(auto: &UIAutomation, key: String, (e, n): &(UIElement, Node)) {
@@ -628,6 +637,9 @@ pub fn set_value(desktop: &str, hwnd: i64, sel: Selector, value: String, max_dep
             let now = p.get_value().unwrap_or_default();
             return Ok(json!({"done": "value", "element": n, "value_now": now}));
         }
+        if n.control_type == "Text" {
+            bail!("{:?} is a label, and no control has that name; workspace_ui_tree shows the field beside it (control_type Edit) and its automation_id", n.name);
+        }
         if let Ok(h) = e.get_native_window_handle() {
             let raw: isize = h.into();
             if raw != 0 && win::enter_text(raw as _, &value) {
@@ -650,6 +662,9 @@ pub fn read(desktop: &str, hwnd: i64, sel: Selector, max_depth: usize) -> Result
 pub fn focus(desktop: &str, hwnd: i64, sel: Selector, max_depth: usize) -> Result<Value> {
     on_desktop(desktop, move |auto| {
         let (e, n) = pick(auto, hwnd, &sel, max_depth)?;
+        if n.control_type == "Text" && !e.is_keyboard_focusable().unwrap_or(false) {
+            bail!("{:?} is a label, which takes no keys, and no control has that name; workspace_ui_tree shows the field beside it (control_type Edit) and its automation_id", n.name);
+        }
         let asked = e.set_focus();
         // On a desktop that nobody looks at, UI Automation reports success and the focus stays where
         // it was. A control with a window of its own can be given the keyboard, and asked for it.
@@ -743,12 +758,6 @@ mod tests {
         }
     }
 
-    /// Wine 9 has neither string property conditions nor a tree walker.
-    fn on_wine() -> bool {
-        use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
-        unsafe { GetProcAddress(GetModuleHandleA(c"ntdll.dll".as_ptr().cast()), c"wine_get_version".as_ptr().cast()).is_some() }
-    }
-
     fn sel(name: Option<&str>, contains: Option<&str>, id: Option<&str>, kind: Option<&str>) -> Selector {
         Selector { name: name.map(Into::into), name_contains: contains.map(Into::into), automation_id: id.map(Into::into), control_type: kind.map(Into::into), ..Default::default() }
     }
@@ -771,9 +780,26 @@ mod tests {
     }
 
     #[test]
+    fn a_field_is_taken_before_the_label_of_the_same_name() {
+        let n = |kind: &str, depth| ((), Node { name: "Notes".into(), control_type: kind.into(), automation_id: String::new(), class_name: String::new(), x: 0, y: 0, width: 1, height: 1, enabled: true, depth });
+        let mut found = [n("Text", 1), n("Edit", 1), n("Button", 2), n("Text", 3)];
+        labels_last(&mut found);
+        assert_eq!(found.each_ref().map(|(_, n)| (n.control_type.as_str(), n.depth)), [("Edit", 1), ("Button", 2), ("Text", 1), ("Text", 3)]);
+    }
+
+    #[test]
     fn search_agrees_with_the_walk() {
-        if on_wine() {
+        const ALONE: &str = "AGENT_WORKSPACE_TEST_ALONE";
+        // Wine has neither string property conditions nor a tree walker.
+        if crate::testkit::on_wine() {
             println!("skipped: Wine's UI Automation cannot search or walk");
+            return;
+        }
+        // UI Automation finds windows only on the desktop where the process first used it, and
+        // other tests use desktops of their own.
+        if std::env::var_os(ALONE).is_none() {
+            let out = std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact", "uia::tests::search_agrees_with_the_walk"]).env(ALONE, "1").output().unwrap();
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stdout));
             return;
         }
         let win = Win::open();

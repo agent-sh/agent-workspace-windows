@@ -701,6 +701,12 @@ pub fn invoke(desktop: &str, hwnd: i64, sel: Selector, max_depth: usize) -> Resu
     }
 }
 
+/// Classic buttons and those of Windows Forms, check boxes and radio buttons too. UIA's own press
+/// of a Windows Forms check box takes 2 s on this desktop, and no menu of the window opens after it.
+fn takes_bm_click(control_type: &str, class_name: &str) -> bool {
+    class_name == "Button" || (class_name.contains(".BUTTON.") && matches!(control_type, "Button" | "CheckBox" | "RadioButton"))
+}
+
 fn invoke_and_wait(desktop: &str, hwnd: i64, sel: Selector, max_depth: usize, pressing: impl Fn(&Node) + Send + 'static) -> Result<Value> {
     let d = win::open_desktop(desktop)?;
     on_desktop(desktop, move |auto| {
@@ -711,8 +717,7 @@ fn invoke_and_wait(desktop: &str, hwnd: i64, sel: Selector, max_depth: usize, pr
         takes_input(hwnd, &n)?;
         pressing(&n);
         // Classic Win32 buttons: a posted BM_CLICK is instant; UIA Invoke waits on the dialog.
-        // The same goes for the buttons of Windows Forms.
-        if n.class_name == "Button" || (n.control_type == "Button" && n.class_name.contains(".BUTTON.")) {
+        if takes_bm_click(&n.control_type, &n.class_name) {
             if let Ok(h) = e.get_native_window_handle() {
                 let raw: isize = h.into();
                 if raw != 0 && win::press_button(raw as _) {
@@ -906,6 +911,14 @@ mod tests {
 
     fn sel(name: Option<&str>, contains: Option<&str>, id: Option<&str>, kind: Option<&str>) -> Selector {
         Selector { name: name.map(Into::into), name_contains: contains.map(Into::into), automation_id: id.map(Into::into), control_type: kind.map(Into::into), ..Default::default() }
+    }
+
+    #[test]
+    fn a_check_box_of_windows_forms_is_pressed_by_message() {
+        let forms = "WindowsForms10.BUTTON.app.0.34f5582_r6_ad1";
+        for (control_type, class_name, by_message) in [("CheckBox", forms, true), ("RadioButton", forms, true), ("Button", forms, true), ("CheckBox", "Button", true), ("Group", forms, false), ("CheckBox", "CheckBox", false)] {
+            assert_eq!(takes_bm_click(control_type, class_name), by_message, "{control_type} {class_name}");
+        }
     }
 
     #[test]

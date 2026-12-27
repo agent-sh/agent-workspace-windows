@@ -72,12 +72,56 @@ pub fn http_json(port: u16, method: &str, path: &str, timeout: Duration) -> Resu
     Ok(serde_json::from_slice(&body)?)
 }
 
+/// The page did not answer a command in time.
+#[derive(Debug)]
+pub struct NoAnswer(String);
+
+impl std::fmt::Display for NoAnswer {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl std::error::Error for NoAnswer {}
+
+/// A box of the page's script (alert, confirm, prompt, or "leave this page?") that waits for an
+/// answer. Until it has one the page stands still and answers no command.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Dialog {
+    pub kind: String,
+    pub message: String,
+}
+
+impl std::fmt::Display for Dialog {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "the page shows a box ({}) that says {:?} and waits for an answer. {}", self.kind, self.message, self.how())
+    }
+}
+
+impl std::error::Error for Dialog {}
+
+impl Dialog {
+    /// How an agent answers it.
+    pub fn how(&self) -> &'static str {
+        match self.kind.as_str() {
+            "alert" => "Press its button with workspace_ui_invoke name=OK class_contains=Chrome_WidgetWin, then go on",
+            "beforeunload" => "Press Leave or Cancel with workspace_ui_invoke name=... class_contains=Chrome_WidgetWin, then go on",
+            "prompt" => "Type into it with workspace_ui_set_value control_type=Edit, press OK or Cancel with workspace_ui_invoke name=... class_contains=Chrome_WidgetWin, then go on",
+            _ => "Press OK or Cancel with workspace_ui_invoke name=... class_contains=Chrome_WidgetWin, then go on",
+        }
+    }
+}
+
 pub struct Ws {
     s: TcpStream,
     r: BufReader<TcpStream>,
     next_id: u64,
     /// How long one command may take before it fails.
     pub deadline: Duration,
+    /// The box that the page opened since watch_dialogs.
+    pub dialog: Option<Dialog>,
+    /// Where to keep it for the next call, with the id of the page.
+    pub keep: Option<(std::path::PathBuf, String)>,
 }
 
 impl Ws {
@@ -105,7 +149,30 @@ impl Ws {
                 break;
             }
         }
-        Ok(Ws { s, r, next_id: 1, deadline: timeout })
+        Ok(Ws { s, r, next_id: 1, deadline: timeout, dialog: None, keep: None })
+    }
+
+    /// Hear of the boxes the page opens from now on. Not waited for: a page that shows one already
+    /// does not answer.
+    pub fn watch_dialogs(&mut self) -> Result<()> {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.send_text(&json!({"id": id, "method": "Page.enable", "params": {}}).to_string())
+    }
+
+    fn note_event(&mut self, v: &Value) {
+        let text = |k: &str| v["params"][k].as_str().unwrap_or("").to_string();
+        match v["method"].as_str() {
+            Some("Page.javascriptDialogOpening") => self.dialog = Some(Dialog { kind: text("type"), message: text("message") }),
+            Some("Page.javascriptDialogClosed") => self.dialog = None,
+            _ => return,
+        }
+        if let Some((file, page)) = &self.keep {
+            let _ = match &self.dialog {
+                Some(d) => std::fs::write(file, json!({"target_id": page, "dialog": d}).to_string()),
+                None => std::fs::remove_file(file),
+            };
+        }
     }
 
     fn send_text(&mut self, text: &str) -> Result<()> {
@@ -178,17 +245,28 @@ impl Ws {
         }
     }
 
-    /// Send a command and wait for its answer (events in between are dropped).
+    /// Send a command and wait for its answer. When the page opens a box in the meantime there will
+    /// be none, and the error is the Dialog.
     pub fn call(&mut self, method: &str, params: Value) -> Result<Value> {
+        if let Some(d) = &self.dialog {
+            return Err(d.clone().into());
+        }
         let id = self.next_id;
         self.next_id += 1;
         self.send_text(&json!({"id": id, "method": method, "params": params}).to_string())?;
         let t0 = Instant::now();
         loop {
-            if t0.elapsed() > self.deadline {
-                bail!("DevTools {method} did not answer within {} ms", self.deadline.as_millis());
+            let left = self.deadline.saturating_sub(t0.elapsed());
+            let ms = self.deadline.as_millis();
+            let late = || NoAnswer(format!("the page did not answer within {ms} ms ({method}). It is busy, or it shows a box that waits for an answer: look with workspace_screenshot, and press the box's button with workspace_ui_invoke"));
+            if left.is_zero() {
+                return Err(late().into());
             }
-            let m = self.read_msg().map_err(|e| anyhow!("DevTools {method}: {e}"))?;
+            self.s.set_read_timeout(Some(left))?;
+            let m = self.read_msg().map_err(|e| match e.downcast_ref::<std::io::Error>().map(|e| e.kind()) {
+                Some(std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => late().into(),
+                _ => anyhow!("DevTools {method}: {e}"),
+            })?;
             let v: Value = match serde_json::from_slice(&m) {
                 Ok(v) => v,
                 Err(_) => continue,
@@ -198,6 +276,10 @@ impl Ws {
                     bail!("DevTools {method} failed: {}", e.get("message").and_then(|m| m.as_str()).unwrap_or(&e.to_string()));
                 }
                 return Ok(v.get("result").cloned().unwrap_or(Value::Null));
+            }
+            self.note_event(&v);
+            if let Some(d) = &self.dialog {
+                return Err(d.clone().into());
             }
         }
     }

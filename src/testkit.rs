@@ -287,7 +287,12 @@ fn serve(mut s: TcpStream, port: u16, log: &Mutex<Vec<(String, Value)>>, answer:
         let Ok(req) = serde_json::from_slice::<Value>(&data) else { return Ok(()) };
         let method = req["method"].as_str().unwrap_or("").to_string();
         log.lock().unwrap().push((method.clone(), req["params"].clone()));
-        let out = json!({"id": req["id"], "result": answer(&method, &req["params"])}).to_string();
+        // {"silent": true} is no answer at all, and {"event": ...} an event in place of one.
+        let result = answer(&method, &req["params"]);
+        if result["silent"] == true {
+            continue;
+        }
+        let out = if result["event"].is_object() { result["event"].to_string() } else { json!({"id": req["id"], "result": result}).to_string() };
         let mut f = vec![0x81u8, 127];
         f.extend((out.len() as u64).to_be_bytes());
         f.extend(out.as_bytes());
@@ -314,6 +319,7 @@ impl FormPage {
                 "Input.dispatchKeyEvent" if p["type"] == "char" && enter_sends => {
                     n.fetch_add(1, Ordering::SeqCst);
                 }
+                "Runtime.evaluate" if js.contains("takes no text") => return value(json!("text")),
                 "Runtime.evaluate" if js.contains("requestSubmit") => {
                     n.fetch_add(1, Ordering::SeqCst);
                     return value(json!(true));

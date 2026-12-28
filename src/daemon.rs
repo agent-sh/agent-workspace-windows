@@ -72,6 +72,10 @@ pub fn serve(id: &str) -> Result<()> {
                 Ok(req) if req.get("ping").is_some() => json!({"ok": true, "pid": std::process::id(), "desktop": win::input_desktop_name()}),
                 // A panic in one step must not end the daemon (it owns the workspace's terminals).
                 Ok(req) => {
+                    // The daemon before this one may have been ended in the middle of a search.
+                    if crate::recipes::halted(id).is_none() {
+                        let _ = win::open_desktop(&m.desktop).map(|d| win::close_left_menus(&d));
+                    }
                     ctx.forget_after_launch(id);
                     if let Some(w) = req.get("last_window") {
                         ctx.last_window = w.as_i64();
@@ -251,6 +255,54 @@ mod tests {
         });
         assert_eq!(seen, Some((true, String::new())));
         assert_eq!(step.join().unwrap().unwrap()["ok"], true);
+    }
+
+    #[test]
+    fn the_menu_of_a_search_whose_daemon_was_ended_takes_nothing() {
+        use crate::testkit::{alone, on_wine, Window, Workspace, MENUS, WPF};
+        use std::sync::atomic::Ordering;
+        if on_wine() || !alone("daemon::tests::the_menu_of_a_search_whose_daemon_was_ended_takes_nothing") {
+            return;
+        }
+        let ws = Workspace::start("ended");
+        let (window, own) = (Window::open(&ws.desktop(), WPF, true), Window::open(&ws.desktop(), "Menus", true));
+        let (id, raw, own) = (ws.id.clone(), window.hwnd, own.hwnd);
+        win::on_desktop(&ws.desktop(), move || {
+            let h = raw as windows_sys::Win32::Foundation::HWND;
+            let step = |s: Value| call(&id, &json!({"step": s}), Duration::from_secs(5)).unwrap();
+            // A menu that a step opened is not touched.
+            step_menu(own);
+            win::SystemMenu::open(h).unwrap().leave_open();
+            assert!(win::in_menu(h));
+            let daemon = std::thread::spawn({
+                let id = id.clone();
+                move || serve(&id)
+            });
+            // Move is only in that menu.
+            let r = step(json!({"action": "ui_invoke", "name": "Move", "window_id": raw}));
+            assert!(r["error"].as_str().is_some_and(|e| e.contains("no element matches")), "{r}");
+            assert!(!win::in_menu(h) && win::is_window(h));
+            assert_eq!(MENUS.load(Ordering::SeqCst), 2);
+            assert!(win::in_menu(own as _), "the menu of a step was closed");
+
+            let mut m = ws::load(&id).unwrap();
+            m.stopped = true;
+            ws::save(&m).unwrap();
+            let _ = call(&id, &json!({"ping": 1}), Duration::from_secs(1));
+            daemon.join().unwrap().unwrap();
+        })
+        .unwrap();
+    }
+
+    /// Open the system menu of a window as a step does, with Alt and the space bar.
+    fn step_menu(raw: isize) {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, SC_KEYMENU, WM_SYSCOMMAND};
+        unsafe { PostMessageW(raw as _, WM_SYSCOMMAND, SC_KEYMENU as _, ' ' as _) };
+        let t0 = Instant::now();
+        while !win::in_menu(raw as _) {
+            assert!(t0.elapsed() < Duration::from_secs(5), "no menu");
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     #[test]

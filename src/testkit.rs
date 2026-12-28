@@ -103,6 +103,10 @@ pub static COMMAND: AtomicU32 = AtomicU32::new(0);
 /// How often the button of a Window of the class "Holds" was pressed.
 pub static PRESSED: AtomicU32 = AtomicU32::new(0);
 
+/// How many letters the windows of testkit got, and how often one of them opened a menu.
+pub static TYPED: AtomicU32 = AtomicU32::new(0);
+pub static MENUS: AtomicU32 = AtomicU32::new(0);
+
 /// The class of a Window that UI Automation takes for one of WPF, as Revit's main window is.
 pub const WPF: &str = "HwndWrapper[Test.exe;;1]";
 
@@ -129,6 +133,15 @@ unsafe extern "system" fn takes_commands(h: HWND, m: u32, w: usize, l: isize) ->
     if m == WM_GETOBJECT && l as i32 == UiaRootObjectId && win::class(h) == WPF {
         let drawn: IRawElementProviderSimple = Drawn(h as isize).into();
         return UiaReturnRawElementProvider(windows::Win32::Foundation::HWND(h), windows::Win32::Foundation::WPARAM(w), windows::Win32::Foundation::LPARAM(l), &drawn).0;
+    }
+    // Those of WPF do not keep it.
+    if m == WM_UPDATEUISTATE && win::class(h).starts_with("HwndWrapper[") {
+        return 0;
+    }
+    match m {
+        WM_CHAR => drop(TYPED.fetch_add(1, Ordering::SeqCst)),
+        WM_ENTERMENULOOP => drop(MENUS.fetch_add(1, Ordering::SeqCst)),
+        _ => {}
     }
     // A command that opens a dialog once it gets to it, as those of Revit's ribbon do.
     if m == WM_COMMAND && w == 6 {
@@ -160,8 +173,8 @@ impl Window {
     /// class "Menus" has a title bar and two menus: File with New (1), the grey Save (2) and Recent,
     /// which has One (4), and Help with About (3). One of the class "Holds" has a button (7) and a
     /// field with "old" (8), and waits for its dialog "Really?", which has a field too. One of a WPF
-    /// class has a title bar with a system menu, and one of the class "Slow" too; the first does
-    /// 20 ms of other work between two messages, the second 40 ms.
+    /// class has a title bar with a system menu and a line "Ready", and one of the class "Slow" too, and both
+    /// make letters of keys; the first does 20 ms of other work between two messages, the second 40 ms.
     pub fn open(desktop: &str, class: &str, answers: bool) -> Window {
         Self::with(desktop, class, answers, |_| {})
     }
@@ -206,11 +219,17 @@ impl Window {
                     EnableWindow(h, 0);
                     child("EDIT", "", 20, 9, dialog);
                 }
+                if class.starts_with(&win::wide("HwndWrapper[")[..12]) {
+                    CreateWindowExW(0, win::wide("Static").as_ptr(), win::wide("Ready").as_ptr(), WS_CHILD | WS_VISIBLE, 0, 140, 90, 20, h, null, null, std::ptr::null());
+                }
                 more(h);
                 tx.send(h as isize).unwrap();
                 while !done.load(Ordering::SeqCst) {
                     let mut m: MSG = std::mem::zeroed();
                     while answers && PeekMessageW(&mut m, null, 0, 0, PM_REMOVE) != 0 {
+                        if idle > 5 {
+                            TranslateMessage(&m);
+                        }
                         DispatchMessageW(&m);
                     }
                     std::thread::sleep(Duration::from_millis(idle));

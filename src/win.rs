@@ -690,7 +690,7 @@ fn place(h: HWND, after: HWND, (x, y, w, hh): (i32, i32, i32, i32), flags: SET_W
 }
 
 /// Processor time a process has used, in milliseconds.
-fn cpu_ms(pid: u32) -> Option<u64> {
+pub fn cpu_ms(pid: u32) -> Option<u64> {
     unsafe {
         let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
         if h.is_null() {
@@ -1139,21 +1139,119 @@ fn input_of(h: HWND) -> Option<GUITHREADINFO> {
     (unsafe { GetGUIThreadInfo(window_pid(h).1, &mut gi) } != 0).then_some(gi)
 }
 
-/// The system menu of a window, open until this is dropped.
+/// Wait until the thread of a window has taken every message posted to it so far, and the letters
+/// that it made of the keys among them. An answer to a sent message does not tell, as those are taken
+/// first. So a posted one follows the others, which turns a flag that nothing looks at, and a second
+/// one, behind the letters, turns it back.
+fn caught_up(h: HWND, wait: Duration) -> bool {
+    let (t0, thread) = (Instant::now(), window_pid(h).1);
+    let flag = |w| unsafe { ask(w, WM_QUERYUISTATE, 0, 0) }.map(|s| s as u32 & UISF_ACTIVE != 0);
+    let mut turned = 0;
+    while turned < 2 {
+        // Windows of WPF have no such flag. Any other one of the thread will do.
+        let plain = |w: &HWND| window_pid(*w).1 == thread && !class(*w).starts_with("HwndWrapper[") && children(*w).is_empty();
+        let Some(w) = std::iter::once(h).chain(children(h)).find(plain) else { return false };
+        let Some(on) = flag(w) else { return false };
+        let turn = (UISF_ACTIVE << 16 | if on { UIS_CLEAR } else { UIS_SET }) as WPARAM;
+        unsafe { PostMessageW(w, WM_UPDATEUISTATE, turn, 0) };
+        while is_window(w) && flag(w) == Some(on) {
+            if t0.elapsed() > wait {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // One that has closed meanwhile tells nothing.
+        turned += u32::from(is_window(w));
+        if t0.elapsed() > wait {
+            return false;
+        }
+    }
+    true
+}
+
+/// The keys of a window, for one process at a time: a menu that a search holds open would take the
+/// letters that another one posts. It is a named object, so it ends with its process.
+pub struct Turn(isize);
+
+impl Turn {
+    /// None when another has it for all of the wait, or when a menu that a search left open there
+    /// does not close.
+    pub fn take(h: HWND, wait: Duration) -> Option<Turn> {
+        let (name, t0) = (wide(&format!("Local\\agentws-keys-{}", h as isize)), Instant::now());
+        let turn = loop {
+            let mutex = unsafe { CreateMutexW(null(), 0, name.as_ptr()) };
+            if mutex.is_null() {
+                return None;
+            }
+            let theirs = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
+            let turn = Turn(mutex as isize);
+            if !theirs {
+                break turn;
+            }
+            drop(turn);
+            if t0.elapsed() >= wait {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        if search_menu(h) {
+            // Behind the message that opens the menu, if that has not been taken yet.
+            unsafe { PostMessageW(h, WM_CANCELMODE, 0, 0) };
+            if !caught_up(h, Duration::from_secs(2)) || in_menu(h) {
+                return None;
+            }
+            unsafe { RemovePropW(h, SEARCH_MENU) };
+        }
+        Some(turn)
+    }
+}
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        unsafe { CloseHandle(self.0 as HANDLE) };
+    }
+}
+
+/// Marks a window whose system menu a search has opened, or is about to. The mark is on the window,
+/// so it outlives a process that was ended before it closed the menu.
+const SEARCH_MENU: *const u16 = windows_sys::w!("AgentWorkspaceSearchMenu");
+
+/// Whether a menu of this window may be one that a search opened. Never one that a step opened.
+pub fn search_menu(h: HWND) -> bool {
+    !unsafe { GetPropW(h, SEARCH_MENU) }.is_null()
+}
+
+/// Close the menus that a search left open when its process was ended.
+pub fn close_left_menus(d: &Desktop) {
+    top_windows(d).into_iter().filter(|h| search_menu(*h)).for_each(|h| drop(Turn::take(h, Duration::ZERO)));
+}
+
+/// The system menu of a window, open until this is dropped. When it does not close then, the window
+/// keeps its mark (see search_menu).
 ///
 /// Revit does idle work after every message of its main window, and each call of UI Automation into
 /// WPF is a message: a search made of thousands of them took 20 seconds in a sample project, and
 /// minutes in others. While a menu is open Windows takes the messages, without that work, and the
 /// same search takes one or two seconds. The selection, the running command and the focus stay.
 /// Keys would go to the menu, so nothing else may be sent meanwhile.
-pub struct SystemMenu(isize);
+pub struct SystemMenu {
+    window: isize,
+    opened: bool,
+    _turn: Turn,
+}
 
 impl SystemMenu {
     /// None when the window has none, or is in the middle of something that a menu would end: a
-    /// drag, an open list, another menu.
+    /// drag, an open list, another menu. Also when it has not taken all its keys yet: the menu would
+    /// get the rest, and its letters move, size and close the window.
     pub fn open(h: HWND) -> Option<SystemMenu> {
+        let turn = Turn::take(h, Duration::from_secs(1))?;
         let has_mouse = |who: HWND| input_of(h).is_some_and(|gi| gi.hwndCapture == who && gi.flags & (GUI_INMENUMODE | GUI_INMOVESIZE) == 0);
         let nobody = std::ptr::null_mut();
+        let fit = || enabled(h) && unsafe { GetWindowLongW(h, GWL_STYLE) } as u32 & WS_SYSMENU != 0;
+        if !fit() || !caught_up(h, Duration::from_secs(3)) {
+            return None;
+        }
         // After a list of WPF is closed with a key, its main window keeps the mouse, and no menu opens.
         let mut popups: Vec<HWND> = vec![];
         unsafe { EnumThreadWindows(window_pid(h).1, Some(collect), &mut popups as *mut _ as LPARAM) };
@@ -1164,20 +1262,33 @@ impl SystemMenu {
                 std::thread::sleep(Duration::from_millis(10));
             }
         }
-        if !has_mouse(nobody) || !enabled(h) || unsafe { GetWindowLongW(h, GWL_STYLE) } as u32 & WS_SYSMENU == 0 {
+        // The keys may have opened a dialog.
+        if !has_mouse(nobody) || !fit() || unsafe { SetPropW(h, SEARCH_MENU, 1 as HANDLE) } == 0 {
             return None;
         }
         unsafe { PostMessageW(h, WM_SYSCOMMAND, SC_KEYMENU as WPARAM, ' ' as LPARAM) };
-        // Dropped also when it did not open in time: messages keep their order, so it closes then.
-        let menu = SystemMenu(h as isize);
-        menu_is(h, true, 3000).then_some(menu)
+        let mut menu = SystemMenu { window: h as isize, opened: false, _turn: turn };
+        menu.opened = menu_is(h, true, 3000);
+        menu.opened.then_some(menu)
+    }
+}
+
+#[cfg(test)]
+impl SystemMenu {
+    /// As when the process of the search is ended.
+    pub fn leave_open(self) {
+        unsafe { CloseHandle(std::mem::ManuallyDrop::new(self)._turn.0 as HANDLE) };
     }
 }
 
 impl Drop for SystemMenu {
     fn drop(&mut self) {
-        unsafe { PostMessageW(self.0 as HWND, WM_CANCELMODE, 0, 0) };
-        menu_is(self.0 as HWND, false, 2000);
+        let h = self.window as HWND;
+        unsafe { PostMessageW(h, WM_CANCELMODE, 0, 0) };
+        // One that did not open in time may still do so.
+        if (self.opened || caught_up(h, Duration::from_secs(2))) && menu_is(h, false, 2000) {
+            unsafe { RemovePropW(h, SEARCH_MENU) };
+        }
     }
 }
 
@@ -2080,7 +2191,12 @@ mod tests {
             assert!(in_menu(free));
             assert!(SystemMenu::open(free).is_none(), "another menu is open");
             assert!(in_menu(free), "and stays open");
+            assert!(Turn::take(free, Duration::ZERO).is_none(), "keys would go to the menu");
             drop(menu);
+            assert!(!search_menu(free));
+            let keys = Turn::take(free, Duration::ZERO).expect("the keys are free again");
+            assert!(SystemMenu::open(free).is_none(), "another process sends keys");
+            drop(keys);
             assert!(!in_menu(free));
             assert!(CAUGHT.load(Ordering::SeqCst));
             for busy in [drags, lists] {
@@ -2090,6 +2206,32 @@ mod tests {
             assert!(SystemMenu::open(listed).is_some(), "the list is closed");
             unsafe { EnableWindow(free, 0) };
             assert!(SystemMenu::open(free).is_none(), "a dialog holds it");
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn the_menu_of_a_search_gets_no_letter_that_was_typed_before() {
+        use crate::testkit::{alone, Window, Workspace, TYPED, WPF};
+        if !alone("win::tests::the_menu_of_a_search_gets_no_letter_that_was_typed_before") {
+            return;
+        }
+        let ws = Workspace::start("letters");
+        let window = Window::open(&ws.desktop(), WPF, true);
+        let raw = window.hwnd;
+        on_desktop(&ws.desktop(), move || {
+            let h = raw as HWND;
+            for n in 1..=5 {
+                // In an English menu: Move, Size, Close.
+                for key in ["m", "s", "c"] {
+                    post_key(h, vk(key).unwrap(), &[], 1).unwrap();
+                }
+                let menu = SystemMenu::open(h).expect("no menu");
+                assert_eq!(TYPED.load(std::sync::atomic::Ordering::SeqCst), 3 * n, "the menu got the rest");
+                assert!(in_menu(h));
+                drop(menu);
+                assert!(is_window(h) && !in_menu(h));
+            }
         })
         .unwrap();
     }

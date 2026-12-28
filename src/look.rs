@@ -299,9 +299,12 @@ fn export(id: &str, d: &win::Desktop, w: &WinInfo, canvas: HWND, width: i32) -> 
     std::fs::create_dir_all(&dir)?;
     let stem = format!("look-{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|t| t.as_millis()).unwrap_or(0));
     let before: Vec<i64> = dialogs(d, w.pid).iter().map(|x| x.window_id).collect();
+    let turn = wait_for(5_000, || win::Turn::take(top, Duration::ZERO).filter(|_| !win::in_menu(top)))
+        .ok_or_else(|| anyhow!("a menu of Revit is open and would take the shortcut {keys}, so nothing was sent. It may be open for a search of another client: look again in a moment; else close it with Escape first"))?;
     win::post_chars(canvas, &keys);
     let dlg = wait_for(8_000, || dialogs(d, w.pid).into_iter().find(|x| !before.contains(&x.window_id)))
         .ok_or_else(|| anyhow!("Revit did not open its Export Image dialog for the shortcut {keys}. A half-drawn element or an open menu can hold the keys: press Escape once, then look again. If nothing is open, the shortcut was added after this Revit started: restart it"))?;
+    drop(turn);
     let h = win::hwnd(dlg.window_id);
     if win::dlg_item(h, VISIBLE_PART).is_none() || win::dlg_item(h, NAME).is_none() {
         bail!("Revit opened {:?} instead of the Export Image dialog; read it with a screenshot", dlg.title);

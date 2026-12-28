@@ -567,7 +567,9 @@ fn ui_windows(d: &win::Desktop, step: &Value, w: &win::WinInfo) -> Result<Vec<i6
     if wm.window_id.is_some() || wm.class_contains.is_some() {
         return Ok(vec![w.window_id]);
     }
-    let popups = win::list_windows(d, false).into_iter().filter(|p| p.pid == w.pid && p.window_id != w.window_id && !win::has_caption(win::hwnd(p.window_id)));
+    // A menu that a search opened is no part of the program, and one that is stuck may still show.
+    let ours = win::search_menu(win::hwnd(w.window_id));
+    let popups = win::list_windows(d, false).into_iter().filter(|p| p.pid == w.pid && p.window_id != w.window_id && !win::has_caption(win::hwnd(p.window_id)) && !(ours && p.class == "#32768"));
     let (menus, others): (Vec<_>, Vec<_>) = popups.map(|p| (p.class == "#32768", p.window_id)).partition(|(menu, _)| *menu);
     Ok(menus.into_iter().map(|(_, h)| h).chain([w.window_id]).chain(others.into_iter().map(|(_, h)| h)).collect())
 }
@@ -591,10 +593,10 @@ fn in_first(windows: &[i64], own: i64, mut f: impl FnMut(i64) -> Result<Value>) 
 }
 
 /// find in the first of these windows that has a match.
-fn find_first(desktop: &str, windows: &[i64], own: i64, step: &Value, max_nodes: usize) -> Result<Value> {
-    let (mut none, search) = (Value::Null, uia::Search::new());
+fn find_first(desktop: &str, windows: &[i64], own: i64, step: &Value, max_nodes: usize, search: &uia::Search) -> Result<Value> {
+    let mut none = Value::Null;
     for h in windows {
-        let r = match uia::find(desktop, *h, selector(step), i(step, "max_depth").unwrap_or(30) as usize, max_nodes, &search) {
+        let r = match uia::find(desktop, *h, selector(step), i(step, "max_depth").unwrap_or(30) as usize, max_nodes, search) {
             Err(_) if *h != own && !win::is_window(win::hwnd(*h)) => continue,
             r => r?,
         };
@@ -1044,7 +1046,7 @@ pub fn run(id: &str, step: &Value, ctx: &mut Ctx, perms: &Permissions) -> Result
                     return run_command(&m, &w, c, true, ctx);
                 }
             }
-            let search = uia::Search::new();
+            let search = uia::Search::new(id);
             match action.as_str() {
                 "ui_invoke" => in_first(&windows, w.window_id, |h| uia::invoke(&m.desktop, h, selector(step), depth, &search)).map_err(|e| match known {
                     Some(Err(hint)) => anyhow!("{e}. {hint}"),
@@ -1057,7 +1059,7 @@ pub fn run(id: &str, step: &Value, ctx: &mut Ctx, perms: &Permissions) -> Result
                     ctx.last_control = out["control_id"].as_i64();
                     out
                 }
-                _ => find_first(&m.desktop, &windows, w.window_id, step, i(step, "max_nodes").unwrap_or(4000) as usize)?,
+                _ => find_first(&m.desktop, &windows, w.window_id, step, i(step, "max_nodes").unwrap_or(4000) as usize, &search)?,
             }
         }
         "ui_wait" => {
@@ -1065,7 +1067,8 @@ pub fn run(id: &str, step: &Value, ctx: &mut Ctx, perms: &Permissions) -> Result
             let t0 = Instant::now();
             loop {
                 let (m, d, w) = target(id, step, ctx)?;
-                let (r, busy) = match find_first(&m.desktop, &ui_windows(&d, step, &w)?, w.window_id, step, 4000) {
+                let search = uia::Search::within(id, Duration::from_millis(timeout).saturating_sub(t0.elapsed()));
+                let (r, busy) = match find_first(&m.desktop, &ui_windows(&d, step, &w)?, w.window_id, step, 4000, &search) {
                     // Its program is at work, which this waits for too.
                     Err(e) if e.is::<uia::NotFound>() => (Value::Null, format!(": {e}")),
                     r => (r?, String::new()),
@@ -1909,15 +1912,34 @@ mod tests {
     }
 
     #[test]
+    fn a_wait_for_a_control_ends_near_its_own_time() {
+        search_in("a_wait_for_a_control_ends_near_its_own_time", "Slow", "Slow", 200, |go, _| {
+            for timeout in [500, 2500] {
+                let (r, took) = go(json!({"action": "ui_wait", "control_type": "ComboBox", "timeout_ms": timeout}));
+                let e = r.unwrap_err().to_string();
+                assert!(e.contains(&format!("did not appear within {timeout} ms")), "{e}");
+                // The least a search gets, and what it needs to end.
+                assert!(took < Duration::from_millis(timeout) + Duration::from_secs(3), "{took:?}");
+            }
+        });
+    }
+
+    #[test]
     fn a_control_is_not_called_missing_when_the_window_does_not_show_its_own() {
         // Without what WPF answers itself, as when its program is busy.
         search_in("a_control_is_not_called_missing_when_the_window_does_not_show_its_own", "HwndWrapper[Busy.exe;;1]", "Busy", 1, |go, _| {
+            // One that shows no more and has nothing to do will not show it later.
+            let e = go(json!({"action": "ui_find", "name": "Not here"})).0.unwrap_err().to_string();
+            assert!(e.contains("cannot be read") && !e.contains("busy"), "{e}");
+            std::thread::spawn(|| loop {
+                std::hint::spin_loop();
+            });
             for action in ["ui_find", "ui_invoke"] {
                 let e = go(json!({"action": action, "name": "Not here"})).0.unwrap_err().to_string();
                 assert!(e.contains("is busy") && !e.contains("no element matches"), "{e}");
             }
             let e = go(json!({"action": "ui_wait", "name": "Not here", "timeout_ms": 1000})).0.unwrap_err().to_string();
-            assert!(e.contains("did not appear within 1000 ms") && e.contains("is busy"), "{e}");
+            assert!(e.contains("did not appear within 1000 ms") && e.contains("busy"), "{e}");
         });
     }
 

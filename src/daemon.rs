@@ -76,7 +76,10 @@ pub fn serve(id: &str) -> Result<()> {
                     if let Some(w) = req.get("last_window") {
                         ctx.last_window = w.as_i64();
                     }
-                    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| actions::run(id, &req["step"], &mut ctx, &perms))) {
+                    // A look apart from the job neither uses nor changes what its steps used last.
+                    let mut apart = Ctx::default();
+                    let ctx = if req["apart"] == true { &mut apart } else { &mut ctx };
+                    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| actions::run(id, &req["step"], ctx, &perms))) {
                         Ok(Ok(v)) => json!({"ok": true, "detail": v}),
                         Ok(Err(e)) => json!({"ok": false, "error": e.to_string()}),
                         Err(_) => json!({"ok": false, "error": "the step failed inside the workspace daemon (panic); the daemon keeps running"}),

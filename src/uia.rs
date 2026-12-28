@@ -6,7 +6,7 @@ use anyhow::{anyhow, bail, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
-use std::sync::Mutex;
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 use uiautomation::patterns::{UIExpandCollapsePattern, UIInvokePattern, UISelectionItemPattern, UITextPattern, UITogglePattern, UIValuePattern};
 use uiautomation::controls::ControlType;
@@ -88,9 +88,115 @@ fn tune(auto: &UIAutomation) {
     if let Ok(a2) = a.cast::<IUIAutomation2>() {
         unsafe {
             let _ = a2.SetConnectionTimeout(ms);
-            // One search now covers the whole window in a single call; Revit's is large.
-            let _ = a2.SetTransactionTimeout(30_000);
         }
+    }
+    answer_within(auto, SEARCH);
+}
+
+/// Run a search on a thread like that, no longer than its time and what it needs to say so. One call
+/// into a program with many windows can take that time for each of them.
+fn searching<R: Send + 'static>(desktop: &str, search: &Search, f: impl FnOnce(&UIAutomation) -> Result<R> + Send + 'static) -> Result<R> {
+    let (tell, answer) = mpsc::channel();
+    let name = desktop.to_string();
+    std::thread::spawn(move || tell.send(on_desktop(&name, f)));
+    loop {
+        match answer.recv_timeout(Duration::from_millis(50)) {
+            Ok(r) => return r,
+            Err(mpsc::RecvTimeoutError::Disconnected) => bail!("UI Automation thread panicked"),
+            Err(_) => search.give_up()?,
+        }
+    }
+}
+
+/// How long the search of one step may take, over all windows. A whole Revit window takes 1 to 2 s
+/// with its system menu open (see win::SystemMenu), and 20 to 40 s or more when that cannot be.
+pub const SEARCH: Duration = Duration::from_secs(if cfg!(test) { 6 } else { 30 });
+
+/// How long one call into the program may take. The program goes on with a call that was given up,
+/// and until it is done its WPF windows look empty.
+fn answer_within(auto: &UIAutomation, time: Duration) {
+    use windows::core::Interface;
+    use windows::Win32::UI::Accessibility::{IUIAutomation, IUIAutomation2};
+    let a: &IUIAutomation = auto.as_ref();
+    if let Ok(a2) = a.cast::<IUIAutomation2>() {
+        let _ = unsafe { a2.SetTransactionTimeout(time.as_millis().max(1) as u32) };
+    }
+}
+
+/// The search of one step, over all the windows it looks in.
+#[derive(Clone)]
+pub struct Search {
+    until: Instant,
+    state: Arc<Mutex<State>>,
+}
+
+#[derive(Default)]
+struct State {
+    /// The control was found, and what follows may press it.
+    found: bool,
+    /// The step was answered without it, and a thread that still searches may press nothing.
+    ended: bool,
+    menu: Option<win::SystemMenu>,
+}
+
+impl Search {
+    pub fn new() -> Search {
+        Search { until: Instant::now() + SEARCH, state: Default::default() }
+    }
+
+    fn state(&self) -> std::sync::MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn out_of_time(&self) -> anyhow::Error {
+        NotFound(format!("the search took more than {} s and was ended, so nothing was pressed or changed. The program may be busy with it for a while: use wait_ready first. Then name the window that holds the control by its window_id (an open list, a palette or a dialog is a window of its own), use the step command with the id of a Revit command, or click the control by its place in a screenshot", SEARCH.as_secs())).into()
+    }
+
+    /// Give the next call what is left of the time, or end the search.
+    fn go_on(&self, auto: &UIAutomation) -> Result<()> {
+        let left = self.until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(self.out_of_time());
+        }
+        answer_within(auto, left);
+        Ok(())
+    }
+
+    fn found(&self) -> Result<()> {
+        let mut s = self.state();
+        if s.ended {
+            return Err(self.out_of_time());
+        }
+        s.found = true;
+        Ok(())
+    }
+
+    /// For the one who waits: an error when the time is over and nothing was found.
+    fn give_up(&self) -> Result<()> {
+        if Instant::now() < self.until + Duration::from_secs(1) {
+            return Ok(());
+        }
+        let mut s = self.state();
+        if s.found {
+            return Ok(());
+        }
+        s.ended = true;
+        s.menu = None;
+        Err(self.out_of_time())
+    }
+
+    /// Open the system menu of Revit's window, in which a search is quick. False for other windows.
+    fn quicken(&self, hwnd: i64) -> bool {
+        let h = win::hwnd(hwnd);
+        let mut s = self.state();
+        if !s.ended && crate::look::is_revit(&win::info(h, 0)) {
+            s.menu = win::SystemMenu::open(h);
+        }
+        s.menu.is_some()
+    }
+
+    fn slow_down(&self) {
+        self.state().menu = None;
     }
 }
 
@@ -148,7 +254,7 @@ fn matches(n: &Node, s: &Selector) -> bool {
 }
 
 /// Breadth-first walk of the control view under a window, bounded by depth and node count.
-fn walk(auto: &UIAutomation, root: &UIElement, max_depth: usize, max_nodes: usize, mut visit: impl FnMut(&UIElement, &Node) -> bool) -> Result<usize> {
+fn walk(auto: &UIAutomation, root: &UIElement, max_depth: usize, max_nodes: usize, search: Option<&Search>, mut visit: impl FnMut(&UIElement, &Node) -> bool) -> Result<usize> {
     let walker: UITreeWalker = auto.get_control_view_walker().map_err(|e| anyhow!("{e}"))?;
     let cache = node_cache(auto)?;
     let mut q: VecDeque<(UIElement, usize)> = VecDeque::new();
@@ -157,6 +263,7 @@ fn walk(auto: &UIAutomation, root: &UIElement, max_depth: usize, max_nodes: usiz
     while let Some((e, depth)) = q.pop_front() {
         let n = if depth == 0 { node(&e, 0) } else { cached_node(&e, depth) };
         seen += 1;
+        search.map_or(Ok(()), |s| s.go_on(auto))?;
         if !visit(&e, &n) || seen >= max_nodes {
             break;
         }
@@ -191,14 +298,33 @@ fn while_busy<R, E>(wait: Duration, mut f: impl FnMut() -> std::result::Result<R
 
 fn root_of(auto: &UIAutomation, hwnd: i64) -> Result<UIElement> {
     let wait = if win::is_window(win::hwnd(hwnd)) { BUSY_WAIT } else { Duration::ZERO };
-    while_busy(wait, || auto.element_from_handle(Handle::from(hwnd as isize))).map_err(|e| anyhow!("window {hwnd} not reachable by UI Automation: {e}"))
+    let root = while_busy(wait, || auto.element_from_handle(Handle::from(hwnd as isize)).map_err(|e| e.to_string()).and_then(|e| if hollow(hwnd, &e) { Err("its program is busy, so nothing was pressed or changed; use wait_ready and try again".into()) } else { Ok(e) }));
+    root.map_err(|e: String| NotFound(format!("window {hwnd} not reachable by UI Automation: {e}")).into())
+}
+
+/// A WPF window whose program does not answer in time comes as a plain window, without all that it
+/// draws itself. A search there would say that a control is missing which is on the screen.
+fn hollow(hwnd: i64, root: &UIElement) -> bool {
+    let h = win::hwnd(hwnd);
+    win::has_caption(h) && win::class(h).starts_with("HwndWrapper[") && root.get_framework_id().is_ok_and(|f| f != "WPF")
+}
+
+/// Whether an element belongs to the menu that Search::quicken opened, which is no part of what was
+/// searched.
+fn of_menu(auto: &UIAutomation, e: &UIElement, n: &Node) -> bool {
+    let menu = |e: &UIElement| e.get_native_window_handle().is_ok_and(|h| {
+        let h = Into::<isize>::into(h) as _;
+        // Revit also has a control of that class.
+        win::is_menu(h) && win::root_of(h) == h
+    });
+    matches!(n.control_type.as_str(), "Menu" | "MenuItem" | "Separator") && (menu(e) || auto.get_control_view_walker().and_then(|w| w.get_parent(e)).is_ok_and(|p| menu(&p)))
 }
 
 pub fn tree(desktop: &str, hwnd: i64, max_depth: usize, max_nodes: usize, interactive_only: bool) -> Result<Value> {
     on_desktop(desktop, move |auto| {
         let root = root_of(auto, hwnd)?;
         let mut out = vec![];
-        let seen = walk(auto, &root, max_depth, max_nodes, |_, n| {
+        let seen = walk(auto, &root, max_depth, max_nodes, None, |_, n| {
             let interesting = !interactive_only
                 || matches!(n.control_type.as_str(), "Button" | "Edit" | "MenuItem" | "TabItem" | "ComboBox" | "ListItem" | "CheckBox" | "RadioButton" | "Hyperlink" | "TreeItem" | "SplitButton" | "MenuBar" | "Menu" | "DataItem" | "Document")
                 || n.depth == 0;
@@ -262,11 +388,22 @@ fn depth_of(auto: &UIAutomation, walker: &UITreeWalker, root: &UIElement, e: &UI
     Some(DEPTH_LIMIT)
 }
 
+/// How far a search goes.
+#[derive(Clone, Copy)]
+struct Reach<'a> {
+    max_depth: usize,
+    max_nodes: usize,
+    search: &'a Search,
+    /// The window's system menu is open for the search.
+    menu: bool,
+}
+
 /// Every match in the window with one call into the app, shallowest first: the order the
 /// breadth-first walk gives.
-fn search(auto: &UIAutomation, root: &UIElement, sel: &Selector, max_depth: usize) -> Result<Vec<(UIElement, Node)>> {
+fn search(auto: &UIAutomation, root: &UIElement, sel: &Selector, reach: Reach) -> Result<Vec<(UIElement, Node)>> {
     let cond = condition_of(auto, sel)?;
     let cache = node_cache(auto)?;
+    reach.search.go_on(auto)?;
     let all = root.find_all_build_cache(TreeScope::Subtree, &cond, &cache).map_err(|e| anyhow!("{e}"))?;
     let mut out: Vec<(UIElement, Node)> = all
         .into_iter()
@@ -274,14 +411,15 @@ fn search(auto: &UIAutomation, root: &UIElement, sel: &Selector, max_depth: usiz
             let n = cached_node(&e, 0);
             (e, n)
         })
-        .filter(|(_, n)| matches(n, sel))
+        .filter(|(e, n)| matches(n, sel) && !(reach.menu && of_menu(auto, e, n)))
         .collect();
     if out.len() <= MAX_DEPTH_SORT {
         let walker = auto.get_control_view_walker().map_err(|e| anyhow!("{e}"))?;
-        out.retain_mut(|(e, n)| match depth_of(auto, &walker, root, e) {
+        let depth = |e: &UIElement| if Instant::now() < reach.search.until { depth_of(auto, &walker, root, e) } else { None };
+        out.retain_mut(|(e, n)| match depth(e) {
             Some(d) => {
                 n.depth = d;
-                d <= max_depth
+                d <= reach.max_depth
             }
             // It matched, but its place is unknown: keep it behind every match that is placed.
             None => {
@@ -289,32 +427,36 @@ fn search(auto: &UIAutomation, root: &UIElement, sel: &Selector, max_depth: usiz
                 true
             }
         });
+        // Without all the depths the first one may be another control.
+        reach.search.go_on(auto)?;
         out.sort_by_key(|(_, n)| n.depth);
     }
     Ok(out)
 }
 
 /// The matches, and whether they are all of them (the walk stops early).
-fn find_in(auto: &UIAutomation, root: &UIElement, sel: &Selector, max_depth: usize, max_nodes: usize) -> Result<(Vec<(UIElement, Node)>, bool)> {
+fn find_in(auto: &UIAutomation, root: &UIElement, sel: &Selector, reach: Reach) -> Result<(Vec<(UIElement, Node)>, bool)> {
     if let Some(t) = sel.control_type.as_deref().filter(|t| control_type_id(t).is_none()) {
         bail!("unknown control type {t:?}; use a UI Automation name such as Button, Edit, TabItem or ListItem");
     }
     if !sel.is_empty() {
         // An empty answer is an answer: walking the tree again would only take longer.
-        if let Ok(found) = search(auto, root, sel, max_depth) {
+        if let Ok(found) = search(auto, root, sel, reach) {
             return Ok((found, true));
         }
+        // Out of time: the same search one element at a time would take many times longer.
+        reach.search.go_on(auto)?;
     }
-    Ok((walk_find(auto, root, sel, max_depth, max_nodes, 25)?, false))
+    Ok((walk_find(auto, root, sel, reach, 25)?, false))
 }
 
 /// The search done from here, one element at a time: for providers that refuse FindAll, and
 /// for a pick limited to the top levels, where it stops long before a full search would.
-fn walk_find(auto: &UIAutomation, root: &UIElement, sel: &Selector, max_depth: usize, max_nodes: usize, at_least: usize) -> Result<Vec<(UIElement, Node)>> {
+fn walk_find(auto: &UIAutomation, root: &UIElement, sel: &Selector, reach: Reach, at_least: usize) -> Result<Vec<(UIElement, Node)>> {
     let mut found = vec![];
     let want = sel.index.unwrap_or(0) + 1;
-    walk(auto, root, max_depth, max_nodes, |e, n| {
-        if matches(n, sel) {
+    walk(auto, root, reach.max_depth, reach.max_nodes, Some(reach.search), |e, n| {
+        if matches(n, sel) && !(reach.menu && of_menu(auto, e, n)) {
             found.push((e.clone(), n.clone()));
         }
         found.len() < want.max(at_least)
@@ -322,10 +464,13 @@ fn walk_find(auto: &UIAutomation, root: &UIElement, sel: &Selector, max_depth: u
     Ok(found)
 }
 
-pub fn find(desktop: &str, hwnd: i64, sel: Selector, max_depth: usize, max_nodes: usize) -> Result<Value> {
-    on_desktop(desktop, move |auto| {
-        let root = root_of(auto, hwnd)?;
-        let (found, complete) = find_in(auto, &root, &sel, max_depth, max_nodes)?;
+pub fn find(desktop: &str, hwnd: i64, sel: Selector, max_depth: usize, max_nodes: usize, search: &Search) -> Result<Value> {
+    let s = search.clone();
+    searching(desktop, search, move |auto| {
+        let menu = s.quicken(hwnd);
+        let found = root_of(auto, hwnd).and_then(|root| find_in(auto, &root, &sel, Reach { max_depth, max_nodes, search: &s, menu }));
+        s.slow_down();
+        let (found, complete) = found?;
         let shown = sel.index.unwrap_or(0).saturating_add(1).max(25);
         let mut out = json!({"matches": found.iter().take(shown).map(|(_, n)| n.clone()).collect::<Vec<_>>()});
         if complete {
@@ -370,14 +515,21 @@ impl std::fmt::Display for NotFound {
 
 impl std::error::Error for NotFound {}
 
-fn pick(auto: &UIAutomation, hwnd: i64, sel: &Selector, max_depth: usize) -> Result<(UIElement, Node)> {
-    pick_one(auto, hwnd, sel, max_depth).map_err(|e| NotFound(e.to_string()).into())
+fn pick(auto: &UIAutomation, hwnd: i64, sel: &Selector, max_depth: usize, search: &Search) -> Result<(UIElement, Node)> {
+    let hit = pick_one(auto, hwnd, sel, max_depth, search).map_err(|e| NotFound(e.to_string()));
+    search.slow_down();
+    let hit = hit?;
+    search.found()?;
+    // What comes next, such as the press, has its own time.
+    answer_within(auto, SEARCH);
+    Ok(hit)
 }
 
-fn pick_one(auto: &UIAutomation, hwnd: i64, sel: &Selector, max_depth: usize) -> Result<(UIElement, Node)> {
+fn pick_one(auto: &UIAutomation, hwnd: i64, sel: &Selector, max_depth: usize, search: &Search) -> Result<(UIElement, Node)> {
     if sel.is_empty() {
         bail!("give at least one of name, name_contains, automation_id, control_type, class_name");
     }
+    search.go_on(auto)?;
     let i = sel.index.unwrap_or(0);
     let what = serde_json::to_string(sel).unwrap_or_default();
     let key = format!("{hwnd} {max_depth} {what}");
@@ -388,24 +540,28 @@ fn pick_one(auto: &UIAutomation, hwnd: i64, sel: &Selector, max_depth: usize) ->
             return Ok(hit);
         }
     }
+    let menu = search.quicken(hwnd);
     // The panes are searched whole, so a pick with a depth of its own goes the long way.
     if i == 0 && sel.automation_id.is_some() && max_depth >= WHOLE {
-        if let Some(hit) = in_panes(auto, hwnd, sel) {
+        if let Some(hit) = in_panes(auto, hwnd, sel, search) {
             keep_place(auto, key, &hit);
             return Ok(hit);
         }
     }
     let root = root_of(auto, hwnd)?;
+    let reach = Reach { max_depth, max_nodes: 6000, search, menu };
     let mut found = if max_depth <= SHALLOW && sel.control_type.as_deref().is_none_or(|t| control_type_id(t).is_some()) {
-        walk_find(auto, &root, sel, max_depth, 6000, 1)?
+        walk_find(auto, &root, sel, reach, 1)?
     } else {
-        find_in(auto, &root, sel, max_depth, 6000)?.0
+        find_in(auto, &root, sel, reach)?.0
     };
     if sel.index.is_none() && sel.control_type.is_none() {
         labels_last(&mut found);
     }
     let n = found.len();
-    let hit = found.into_iter().nth(i).ok_or_else(|| anyhow!("no element matches {what} (found {n})"))?;
+    // WPF shows no buttons of a tab that is first opened after a search has read the ribbon.
+    let hint = if n == 0 && crate::look::is_revit(&win::info(win::hwnd(hwnd), 0)) { ". A button that is on the screen, in a ribbon tab opened a moment ago, may not be found: use the step command or a shortcut" } else { "" };
+    let hit = found.into_iter().nth(i).ok_or_else(|| anyhow!("no element matches {what} (found {n}){hint}"))?;
     if place_tells {
         keep_place(auto, key, &hit);
     }
@@ -452,7 +608,7 @@ fn in_row(auto: &UIAutomation, e: &UIElement, n: &Node) -> bool {
 /// An automation id looked up in the docked panes only. A docked WPF pane has a window of its
 /// own, and searching it takes a moment where the whole of a large window can take minutes.
 /// Only an id found exactly once counts; for anything else the whole window is searched.
-fn in_panes(auto: &UIAutomation, hwnd: i64, sel: &Selector) -> Option<(UIElement, Node)> {
+fn in_panes(auto: &UIAutomation, hwnd: i64, sel: &Selector, search: &Search) -> Option<(UIElement, Node)> {
     let area = |h: &_| {
         let r = win::rect(*h);
         i64::from((r.right - r.left).max(0)) * i64::from((r.bottom - r.top).max(0))
@@ -465,6 +621,7 @@ fn in_panes(auto: &UIAutomation, hwnd: i64, sel: &Selector) -> Option<(UIElement
     let cache = node_cache(auto).ok()?;
     let mut hits: Vec<(UIElement, Node)> = vec![];
     for h in panes {
+        search.go_on(auto).ok()?;
         let pane = auto.element_from_handle(Handle::from(h as isize)).ok()?;
         for e in pane.find_all_build_cache(TreeScope::Subtree, &cond, &cache).ok()? {
             let n = cached_node(&e, 0);
@@ -667,24 +824,42 @@ fn takes_input(hwnd: i64, n: &Node) -> Result<()> {
 
 /// Press an element the way its control expects: Invoke, Toggle, Select or Expand. Some programs
 /// answer only when the dialog that the press opened has closed again, so a dialog is an answer too.
-pub fn invoke(desktop: &str, hwnd: i64, sel: Selector, max_depth: usize) -> Result<Value> {
+pub fn invoke(desktop: &str, hwnd: i64, sel: Selector, max_depth: usize, search: &Search) -> Result<Value> {
     let d = win::open_desktop(desktop)?;
     let pid = win::window_pid(win::hwnd(hwnd)).0;
     let own = win::root_of(win::hwnd(hwnd));
     let free: Vec<_> = win::top_windows(&d).into_iter().filter(|h| win::window_pid(*h).0 == pid && (*h == own || win::has_caption(*h)) && win::enabled(*h)).collect();
-    let (tell, answer) = std::sync::mpsc::channel();
-    let (name, found) = (desktop.to_string(), tell.clone());
+    let (tell, answer) = mpsc::channel();
+    let (name, found, s) = (desktop.to_string(), tell.clone(), search.clone());
     std::thread::spawn(move || {
-        let r = invoke_and_wait(&name, hwnd, sel, max_depth, move |n| drop(found.send(Err(n.clone()))));
+        let r = invoke_and_wait(&name, hwnd, sel, max_depth, s, move |n| drop(found.send(Err(n.clone()))));
         let _ = tell.send(Ok(r));
     });
     let (mut pressed, mut held) = (None, None);
     loop {
         match answer.recv_timeout(Duration::from_millis(50)) {
-            Ok(Ok(r)) => return r,
+            Ok(Ok(r)) => {
+                let mut r = r?;
+                let off = || free.iter().copied().filter(|h| win::is_window(*h) && !win::enabled(*h));
+                let open = || off().find_map(win::dialog_of);
+                // Revit starts the command of a press up to a second after it answered, and first
+                // switches its window off, then opens the dialog.
+                let (t0, mut quiet, revit) = (Instant::now(), Instant::now(), crate::look::is_revit(&win::info(own, 0)));
+                while revit && open().is_none() && quiet.elapsed() < Duration::from_secs(1) && t0.elapsed() < Duration::from_secs(3) {
+                    let asked = Instant::now();
+                    if off().next().is_some() || !win::answers(own) || asked.elapsed() > Duration::from_millis(50) {
+                        quiet = Instant::now();
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                if let Some(dialog) = open() {
+                    r["dialog"] = json!(win::title(dialog));
+                }
+                return Ok(r);
+            }
             Ok(Err(n)) => pressed = Some(n),
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => bail!("UI Automation thread panicked"),
-            Err(_) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => bail!("UI Automation thread panicked"),
+            Err(_) => search.give_up()?,
         }
         let Some(n) = &pressed else { continue };
         let Some(h) = free.iter().find(|h| win::is_window(**h) && !win::enabled(**h)) else {
@@ -707,11 +882,11 @@ fn takes_bm_click(control_type: &str, class_name: &str) -> bool {
     class_name == "Button" || (class_name.contains(".BUTTON.") && matches!(control_type, "Button" | "CheckBox" | "RadioButton"))
 }
 
-fn invoke_and_wait(desktop: &str, hwnd: i64, sel: Selector, max_depth: usize, pressing: impl Fn(&Node) + Send + 'static) -> Result<Value> {
+fn invoke_and_wait(desktop: &str, hwnd: i64, sel: Selector, max_depth: usize, s: Search, pressing: impl Fn(&Node) + Send + 'static) -> Result<Value> {
     let d = win::open_desktop(desktop)?;
     on_desktop(desktop, move |auto| {
         let t0 = Instant::now();
-        let (e, n) = pick(auto, hwnd, &sel, max_depth)?;
+        let (e, n) = pick(auto, hwnd, &sel, max_depth, &s)?;
         let find_ms = t0.elapsed().as_millis() as u64;
         let top = win::root_of(win::hwnd(hwnd));
         takes_input(hwnd, &n)?;
@@ -770,9 +945,10 @@ fn invoke_and_wait(desktop: &str, hwnd: i64, sel: Selector, max_depth: usize, pr
     })
 }
 
-pub fn set_value(desktop: &str, hwnd: i64, sel: Selector, value: String, max_depth: usize) -> Result<Value> {
-    on_desktop(desktop, move |auto| {
-        let (e, n) = pick(auto, hwnd, &sel, max_depth)?;
+pub fn set_value(desktop: &str, hwnd: i64, sel: Selector, value: String, max_depth: usize, search: &Search) -> Result<Value> {
+    let s = search.clone();
+    searching(desktop, search, move |auto| {
+        let (e, n) = pick(auto, hwnd, &sel, max_depth, &s)?;
         takes_input(hwnd, &n)?;
         // Classic Win32 edit boxes: window messages are instant; UIA SetValue waits on the dialog.
         if n.class_name.to_ascii_lowercase().contains("edit") {
@@ -801,18 +977,20 @@ pub fn set_value(desktop: &str, hwnd: i64, sel: Selector, value: String, max_dep
     })
 }
 
-pub fn read(desktop: &str, hwnd: i64, sel: Selector, max_depth: usize) -> Result<Value> {
-    on_desktop(desktop, move |auto| {
-        let (e, n) = pick(auto, hwnd, &sel, max_depth)?;
+pub fn read(desktop: &str, hwnd: i64, sel: Selector, max_depth: usize, search: &Search) -> Result<Value> {
+    let s = search.clone();
+    searching(desktop, search, move |auto| {
+        let (e, n) = pick(auto, hwnd, &sel, max_depth, &s)?;
         let value = e.get_pattern::<UIValuePattern>().ok().and_then(|p| p.get_value().ok());
         let toggled = e.get_pattern::<UITogglePattern>().ok().and_then(|p| p.get_toggle_state().ok()).map(|s| format!("{s:?}"));
         Ok(json!({"element": n, "value": value, "toggle_state": toggled, "help": e.get_help_text().unwrap_or_default()}))
     })
 }
 
-pub fn focus(desktop: &str, hwnd: i64, sel: Selector, max_depth: usize) -> Result<Value> {
-    on_desktop(desktop, move |auto| {
-        let (e, n) = pick(auto, hwnd, &sel, max_depth)?;
+pub fn focus(desktop: &str, hwnd: i64, sel: Selector, max_depth: usize, search: &Search) -> Result<Value> {
+    let s = search.clone();
+    searching(desktop, search, move |auto| {
+        let (e, n) = pick(auto, hwnd, &sel, max_depth, &s)?;
         if n.control_type == "Text" && !e.is_keyboard_focusable().unwrap_or(false) {
             bail!("{:?} is a label, which takes no keys, and no control has that name; workspace_ui_tree shows the field beside it (control_type Edit) and its automation_id", n.name);
         }
@@ -872,7 +1050,7 @@ mod tests {
 
     impl Win {
         fn open() -> Win {
-            let (tx, rx) = std::sync::mpsc::channel();
+            let (tx, rx) = mpsc::channel();
             let t = std::thread::spawn(move || unsafe {
                 let w = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
                 let child = |class: &str, text: &str, x: i32, y: i32, id: usize, parent| CreateWindowExW(0, w(class).as_ptr(), w(text).as_ptr(), WS_CHILD | WS_VISIBLE, x, y, 60, 18, parent, id as _, std::ptr::null_mut(), std::ptr::null());
@@ -948,17 +1126,12 @@ mod tests {
 
     #[test]
     fn search_agrees_with_the_walk() {
-        const ALONE: &str = "AGENT_WORKSPACE_TEST_ALONE";
         // Wine has neither string property conditions nor a tree walker.
         if crate::testkit::on_wine() {
             println!("skipped: Wine's UI Automation cannot search or walk");
             return;
         }
-        // UI Automation finds windows only on the desktop where the process first used it, and
-        // other tests use desktops of their own.
-        if std::env::var_os(ALONE).is_none() {
-            let out = std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact", "uia::tests::search_agrees_with_the_walk"]).env(ALONE, "1").output().unwrap();
-            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stdout));
+        if !crate::testkit::alone("uia::tests::search_agrees_with_the_walk") {
             return;
         }
         let win = Win::open();
@@ -970,6 +1143,8 @@ mod tests {
             let auto = UIAutomation::new_direct().unwrap();
             tune(&auto);
             let root = root_of(&auto, h).unwrap();
+            let time = Search { until: Instant::now() + Duration::from_secs(60), state: Default::default() };
+            let reach = Reach { max_depth: 30, max_nodes: 6000, search: &time, menu: false };
             let key = |v: &[(UIElement, Node)]| v.iter().map(|(_, n)| (n.name.clone(), n.automation_id.clone(), n.control_type.clone(), n.depth)).collect::<Vec<_>>();
             let cases = [
                 ("last button", sel(Some("button 11-29"), None, None, None), 1),
@@ -979,18 +1154,18 @@ mod tests {
             ];
             for (what, s, count) in cases {
                 let t = Instant::now();
-                let fast = search(&auto, &root, &s, 30).unwrap();
+                let fast = search(&auto, &root, &s, reach).unwrap();
                 let fast_ms = t.elapsed().as_secs_f64() * 1000.0;
                 let t = Instant::now();
-                let slow = walk_find(&auto, &root, &s, 30, 6000, 25).unwrap();
+                let slow = walk_find(&auto, &root, &s, reach, 25).unwrap();
                 let slow_ms = t.elapsed().as_secs_f64() * 1000.0;
                 println!("{what}: {} matches, search {fast_ms:.1} ms, walk {slow_ms:.1} ms", fast.len());
                 assert_eq!(fast.len(), count, "{what}");
                 assert_eq!(key(&fast), key(&slow), "{what}");
             }
-            let shared = search(&auto, &root, &sel(Some("Shared"), None, None, None), 30).unwrap();
+            let shared = search(&auto, &root, &sel(Some("Shared"), None, None, None), reach).unwrap();
             assert!(shared[0].1.depth < shared[1].1.depth, "the shallowest match comes first");
-            assert_eq!(search(&auto, &root, &sel(Some("Shared"), None, None, None), shared[0].1.depth).unwrap().len(), 1, "max_depth limits the search");
+            assert_eq!(search(&auto, &root, &sel(Some("Shared"), None, None, None), Reach { max_depth: shared[0].1.depth, ..reach }).unwrap().len(), 1, "max_depth limits the search");
         })
         .join()
         .unwrap();

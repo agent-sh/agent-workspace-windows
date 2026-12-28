@@ -11,6 +11,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{mpsc, Arc, Mutex, Once};
 use std::time::Duration;
+use windows::Win32::System::Variant::VARIANT;
+use windows::Win32::UI::Accessibility::*;
 use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
@@ -101,7 +103,42 @@ pub static COMMAND: AtomicU32 = AtomicU32::new(0);
 /// How often the button of a Window of the class "Holds" was pressed.
 pub static PRESSED: AtomicU32 = AtomicU32::new(0);
 
+/// The class of a Window that UI Automation takes for one of WPF, as Revit's main window is.
+pub const WPF: &str = "HwndWrapper[Test.exe;;1]";
+
+/// What such a window answers UI Automation itself. Its controls are windows, found without it.
+#[windows::core::implement(IRawElementProviderSimple)]
+struct Drawn(isize);
+
+impl IRawElementProviderSimple_Impl for Drawn_Impl {
+    fn ProviderOptions(&self) -> windows::core::Result<ProviderOptions> {
+        Ok(ProviderOptions_ServerSideProvider)
+    }
+    fn GetPatternProvider(&self, _: UIA_PATTERN_ID) -> windows::core::Result<windows::core::IUnknown> {
+        Err(windows::core::Error::empty())
+    }
+    fn GetPropertyValue(&self, id: UIA_PROPERTY_ID) -> windows::core::Result<VARIANT> {
+        Ok(if id == UIA_FrameworkIdPropertyId { VARIANT::from("WPF") } else { VARIANT::default() })
+    }
+    fn HostRawElementProvider(&self) -> windows::core::Result<IRawElementProviderSimple> {
+        unsafe { UiaHostProviderFromHwnd(windows::Win32::Foundation::HWND(self.0 as _)) }
+    }
+}
+
 unsafe extern "system" fn takes_commands(h: HWND, m: u32, w: usize, l: isize) -> isize {
+    if m == WM_GETOBJECT && l as i32 == UiaRootObjectId && win::class(h) == WPF {
+        let drawn: IRawElementProviderSimple = Drawn(h as isize).into();
+        return UiaReturnRawElementProvider(windows::Win32::Foundation::HWND(h), windows::Win32::Foundation::WPARAM(w), windows::Win32::Foundation::LPARAM(l), &drawn).0;
+    }
+    // A command that opens a dialog once it gets to it, as those of Revit's ribbon do.
+    if m == WM_COMMAND && w == 6 {
+        SetTimer(h, 1, 700, None);
+    } else if m == WM_TIMER {
+        KillTimer(h, 1);
+        EnableWindow(h, 0);
+        let null = std::ptr::null_mut();
+        CreateWindowExW(0, win::wide("Static").as_ptr(), win::wide("Really?").as_ptr(), WS_POPUP | WS_CAPTION | WS_VISIBLE, 400, 10, 200, 150, h, null, null, std::ptr::null());
+    }
     // A menu sends no control with it.
     if m == WM_COMMAND && l == 0 {
         COMMAND.store(w as u32, Ordering::SeqCst);
@@ -122,7 +159,9 @@ impl Window {
     /// With answers=false its program has stopped answering: no message is ever taken. One of the
     /// class "Menus" has a title bar and two menus: File with New (1), the grey Save (2) and Recent,
     /// which has One (4), and Help with About (3). One of the class "Holds" has a button (7) and a
-    /// field with "old" (8), and waits for its dialog "Really?", which has a field too.
+    /// field with "old" (8), and waits for its dialog "Really?", which has a field too. One of a WPF
+    /// class has a title bar with a system menu, and one of the class "Slow" too; the first does
+    /// 20 ms of other work between two messages, the second 40 ms.
     pub fn open(desktop: &str, class: &str, answers: bool) -> Window {
         Self::with(desktop, class, answers, |_| {})
     }
@@ -142,6 +181,10 @@ impl Window {
                 RegisterClassW(&c);
                 let null = std::ptr::null_mut();
                 let (mut style, mut bar) = (WS_POPUP | WS_VISIBLE | if class == win::wide("Holds") { WS_CAPTION } else { 0 }, null);
+                let idle = if class == win::wide("Slow") { 40 } else if class.starts_with(&win::wide("HwndWrapper[")[..12]) { 20 } else { 5 };
+                if idle > 5 {
+                    style = WS_OVERLAPPEDWINDOW | WS_VISIBLE;
+                }
                 if class == win::wide("Menus") {
                     (style, bar) = (WS_OVERLAPPEDWINDOW | WS_VISIBLE, CreateMenu());
                     let (file, help) = (CreatePopupMenu(), CreatePopupMenu());
@@ -170,7 +213,7 @@ impl Window {
                     while answers && PeekMessageW(&mut m, null, 0, 0, PM_REMOVE) != 0 {
                         DispatchMessageW(&m);
                     }
-                    std::thread::sleep(Duration::from_millis(5));
+                    std::thread::sleep(Duration::from_millis(idle));
                 }
                 DestroyWindow(h);
             }
@@ -218,6 +261,36 @@ impl Drop for Window {
             let _ = t.join();
         }
     }
+}
+
+/// Buttons for a window, in panes: "Button 0" to the last, with the ids from 1000 on, and last,
+/// one level up, "Deep down" with the id 7, which counts in PRESSED, and "Load" with the id 6, which
+/// opens the dialog "Really?" after a while.
+pub fn buttons(h: HWND, count: i32) {
+    let null = std::ptr::null_mut();
+    let child = |class: &str, text: &str, y, id: usize, parent| unsafe { CreateWindowExW(0, win::wide(class).as_ptr(), win::wide(text).as_ptr(), WS_CHILD | WS_VISIBLE, 0, y, 90, 20, parent, id as _, null, std::ptr::null()) };
+    let mut pane = null;
+    for i in 0..count {
+        if i % 20 == 0 {
+            pane = child("Static", "pane", i / 20 * 20, 900 + i as usize, h);
+        }
+        child("Button", &format!("Button {i}"), i % 20, 1000 + i as usize, pane);
+    }
+    child("Button", "Deep down", 0, 7, h);
+    child("Button", "Load", 0, 6, h);
+}
+
+/// UI Automation finds windows only on the desktop where the process first used it, and every test
+/// has a desktop of its own: run this test again, by itself. True in that second run.
+pub fn alone(test: &str) -> bool {
+    const ALONE: &str = "AGENT_WORKSPACE_TEST_ALONE";
+    if std::env::var_os(ALONE).is_some() {
+        return true;
+    }
+    let out = std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact", test, "--nocapture"]).env(ALONE, "1").output().unwrap();
+    let said = String::from_utf8_lossy(&out.stdout) + String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success() && said.contains("1 passed"), "{said}");
+    false
 }
 
 const HANGS: &str = "AGENT_WORKSPACE_TEST_HANGS";

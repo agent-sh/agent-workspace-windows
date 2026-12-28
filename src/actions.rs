@@ -592,9 +592,9 @@ fn in_first(windows: &[i64], own: i64, mut f: impl FnMut(i64) -> Result<Value>) 
 
 /// find in the first of these windows that has a match.
 fn find_first(desktop: &str, windows: &[i64], own: i64, step: &Value, max_nodes: usize) -> Result<Value> {
-    let mut none = Value::Null;
+    let (mut none, search) = (Value::Null, uia::Search::new());
     for h in windows {
-        let r = match uia::find(desktop, *h, selector(step), i(step, "max_depth").unwrap_or(30) as usize, max_nodes) {
+        let r = match uia::find(desktop, *h, selector(step), i(step, "max_depth").unwrap_or(30) as usize, max_nodes, &search) {
             Err(_) if *h != own && !win::is_window(win::hwnd(*h)) => continue,
             r => r?,
         };
@@ -1034,8 +1034,8 @@ pub fn run(id: &str, step: &Value, ctx: &mut Ctx, perms: &Permissions) -> Result
                 windows = ui_windows(&d, step, &w)?;
             }
             ctx.last_window = Some(w.window_id);
-            // Finding a ribbon button by its id takes a minute or two in a large project. The
-            // same command by the user's own shortcut takes none. Shortcuts need a drawing view.
+            // Finding a ribbon button by its id takes seconds, or half a minute, in a large project.
+            // The same command by the user's own shortcut takes none. Shortcuts need a drawing view.
             let cmd = s(step, "automation_id").filter(|a| action == "ui_invoke" && a.starts_with("ID_") && crate::look::is_revit(&w));
             let known = cmd.map(|c| crate::look::command(&w.title, c, true));
             if let (Some(c), Some(Ok(k))) = (cmd, &known) {
@@ -1044,15 +1044,16 @@ pub fn run(id: &str, step: &Value, ctx: &mut Ctx, perms: &Permissions) -> Result
                     return run_command(&m, &w, c, true, ctx);
                 }
             }
+            let search = uia::Search::new();
             match action.as_str() {
-                "ui_invoke" => in_first(&windows, w.window_id, |h| uia::invoke(&m.desktop, h, selector(step), depth)).map_err(|e| match known {
+                "ui_invoke" => in_first(&windows, w.window_id, |h| uia::invoke(&m.desktop, h, selector(step), depth, &search)).map_err(|e| match known {
                     Some(Err(hint)) => anyhow!("{e}. {hint}"),
                     _ => e,
                 })?,
-                "ui_set_value" => in_first(&windows, w.window_id, |h| uia::set_value(&m.desktop, h, selector(step), s(step, "value").unwrap_or("").to_string(), depth))?,
-                "ui_read" => in_first(&windows, w.window_id, |h| uia::read(&m.desktop, h, selector(step), depth))?,
+                "ui_set_value" => in_first(&windows, w.window_id, |h| uia::set_value(&m.desktop, h, selector(step), s(step, "value").unwrap_or("").to_string(), depth, &search))?,
+                "ui_read" => in_first(&windows, w.window_id, |h| uia::read(&m.desktop, h, selector(step), depth, &search))?,
                 "ui_focus" => {
-                    let out = in_first(&windows, w.window_id, |h| uia::focus(&m.desktop, h, selector(step), depth))?;
+                    let out = in_first(&windows, w.window_id, |h| uia::focus(&m.desktop, h, selector(step), depth, &search))?;
                     ctx.last_control = out["control_id"].as_i64();
                     out
                 }
@@ -1064,12 +1065,16 @@ pub fn run(id: &str, step: &Value, ctx: &mut Ctx, perms: &Permissions) -> Result
             let t0 = Instant::now();
             loop {
                 let (m, d, w) = target(id, step, ctx)?;
-                let r = find_first(&m.desktop, &ui_windows(&d, step, &w)?, w.window_id, step, 4000)?;
+                let (r, busy) = match find_first(&m.desktop, &ui_windows(&d, step, &w)?, w.window_id, step, 4000) {
+                    // Its program is at work, which this waits for too.
+                    Err(e) if e.is::<uia::NotFound>() => (Value::Null, format!(": {e}")),
+                    r => (r?, String::new()),
+                };
                 if r["matches"].as_array().map(|a| !a.is_empty()).unwrap_or(false) {
                     break r;
                 }
                 if t0.elapsed() > Duration::from_millis(timeout) {
-                    bail!("element did not appear within {timeout} ms");
+                    bail!("element did not appear within {timeout} ms{busy}");
                 }
                 std::thread::sleep(Duration::from_millis(300));
             }
@@ -1440,6 +1445,21 @@ fn in_daemon(id: &str, step: &Value, ctx: &mut Ctx) -> Result<Value> {
         ctx.last_window = w.as_i64();
         ctx.window_known = true;
     }
+    detail(r)
+}
+
+/// Look with a tool that is no step of a job, in turn with the steps: a search can hold a menu open,
+/// which would take the keys of a step (see win::SystemMenu).
+pub fn look_in_daemon(id: &str, step: &Value) -> Result<Value> {
+    if std::env::var("AGENT_WORKSPACE_NO_DAEMON").is_ok() {
+        return run(id, step, &mut Ctx::default(), &Permissions::default());
+    }
+    let (m, _d) = ws::open(id)?;
+    crate::daemon::ensure(&m)?;
+    detail(crate::daemon::call(id, &json!({"step": step, "apart": true}), Duration::from_secs(2))?)
+}
+
+fn detail(r: Value) -> Result<Value> {
     if r["ok"] == true {
         Ok(r["detail"].clone())
     } else {
@@ -1818,6 +1838,87 @@ mod tests {
         assert!(error.contains("no (the text) here") && !error.contains("4111"), "{error}");
         let keys = check_values(&json!({"action": "keys", "keys": "hunter", "repeat": 2})).unwrap_err().to_string();
         assert!(!keys.contains("hunter"), "{keys}");
+    }
+
+    /// Run steps on a window that a test program of its own shows, and hand on what they say.
+    fn search_in(test: &str, class: &'static str, title: &'static str, buttons: i32, f: impl FnOnce(&dyn Fn(Value) -> (Result<Value>, Duration), HWND) + Send + 'static) {
+        use crate::testkit::{alone, on_wine, Window, Workspace};
+        if on_wine() {
+            println!("skipped: Wine's UI Automation cannot search or walk");
+            return;
+        }
+        if !alone(&format!("actions::tests::{test}")) {
+            return;
+        }
+        let ws = Workspace::start("search");
+        let window = Window::with(&ws.desktop(), class, true, move |h| {
+            unsafe { windows_sys::Win32::UI::WindowsAndMessaging::SetWindowTextW(h, win::wide(title).as_ptr()) };
+            crate::testkit::buttons(h, buttons);
+        });
+        let (id, owner) = (ws.id.clone(), window.hwnd as i64);
+        win::on_desktop(&ws.desktop(), move || {
+            let go = |mut s: Value| {
+                s["window_id"] = json!(owner);
+                let t0 = Instant::now();
+                let r = run(&id, &s, &mut Ctx::default(), &Permissions::default());
+                println!("{s}: {} ms, {r:?}", t0.elapsed().as_millis());
+                (r, t0.elapsed())
+            };
+            f(&go, win::hwnd(owner));
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn a_search_in_revit_does_not_wait_for_its_other_work() {
+        search_in("a_search_in_revit_does_not_wait_for_its_other_work", crate::testkit::WPF, "Autodesk Revit 2027 - test", 200, |go, h| {
+            let (r, took) = go(json!({"action": "ui_find", "name": "Button 199"}));
+            let r = r.unwrap();
+            assert_eq!((r["total"].as_u64(), r["matches"][0]["automation_id"].as_str()), (Some(1), Some("1199")), "{r}");
+            assert!(took < Duration::from_secs(4), "{took:?}");
+            // The menu that made it quick is not part of the window.
+            let menus = go(json!({"action": "ui_find", "control_type": "MenuItem"})).0.unwrap();
+            assert!(menus["total"].as_u64().unwrap() <= 1, "{menus}");
+            assert!(!win::in_menu(h), "the menu is still open");
+            let (r, took) = go(json!({"action": "ui_invoke", "control_type": "Button", "name_contains": "down"}));
+            r.unwrap();
+            assert!(took < Duration::from_secs(4), "{took:?}");
+            std::thread::sleep(Duration::from_millis(300));
+            assert_eq!(crate::testkit::PRESSED.load(std::sync::atomic::Ordering::SeqCst), 1);
+            assert!(!win::in_menu(h), "the menu is still open");
+            // Its answer is there before the dialog is.
+            let r = go(json!({"action": "ui_invoke", "name": "Load"})).0.unwrap();
+            assert_eq!(r["dialog"], "Really?", "{r}");
+        });
+    }
+
+    #[test]
+    fn a_search_that_takes_too_long_ends_and_presses_nothing() {
+        search_in("a_search_that_takes_too_long_ends_and_presses_nothing", "Slow", "Slow", 200, |go, h| {
+            for step in [json!({"action": "ui_invoke", "name": "Deep down"}), json!({"action": "ui_find", "control_type": "ComboBox"})] {
+                let (r, took) = go(step);
+                let e = r.unwrap_err().to_string();
+                assert!(e.contains("nothing was pressed") && !e.contains("no element matches"), "{e}");
+                assert!(took < uia::SEARCH + Duration::from_secs(4), "{took:?}");
+            }
+            // Nor is it pressed later, when the program has caught up.
+            std::thread::sleep(Duration::from_secs(5));
+            assert!(win::answers(h));
+            assert_eq!(crate::testkit::PRESSED.load(std::sync::atomic::Ordering::SeqCst), 0);
+        });
+    }
+
+    #[test]
+    fn a_control_is_not_called_missing_when_the_window_does_not_show_its_own() {
+        // Without what WPF answers itself, as when its program is busy.
+        search_in("a_control_is_not_called_missing_when_the_window_does_not_show_its_own", "HwndWrapper[Busy.exe;;1]", "Busy", 1, |go, _| {
+            for action in ["ui_find", "ui_invoke"] {
+                let e = go(json!({"action": action, "name": "Not here"})).0.unwrap_err().to_string();
+                assert!(e.contains("is busy") && !e.contains("no element matches"), "{e}");
+            }
+            let e = go(json!({"action": "ui_wait", "name": "Not here", "timeout_ms": 1000})).0.unwrap_err().to_string();
+            assert!(e.contains("did not appear within 1000 ms") && e.contains("is busy"), "{e}");
+        });
     }
 
     #[test]

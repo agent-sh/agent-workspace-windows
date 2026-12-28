@@ -562,7 +562,7 @@ pub fn belongs_to(h: HWND, main: HWND) -> bool {
     owned_by(h, main) || children(main).into_iter().any(|c| window_pid(c).0 == pid)
 }
 
-fn is_menu(h: HWND) -> bool {
+pub fn is_menu(h: HWND) -> bool {
     matches!(class(h).as_str(), "#32768" | "ComboLBox" | "tooltips_class32")
 }
 
@@ -665,7 +665,7 @@ unsafe fn ask(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<usize> {
 const ANSWER_MS: u32 = 5_000;
 
 /// For calls that wait for the program without a limit of their own.
-fn answers(h: HWND) -> bool {
+pub fn answers(h: HWND) -> bool {
     unsafe { ask(h, WM_NULL, 0, 0) }.is_some()
 }
 
@@ -1128,10 +1128,57 @@ fn menu_key(h: HWND, key: VIRTUAL_KEY) {
     }
 }
 
-fn in_menu(h: HWND) -> bool {
+pub fn in_menu(h: HWND) -> bool {
+    input_of(h).is_some_and(|gi| gi.flags & GUI_INMENUMODE != 0)
+}
+
+/// What the thread of a window does with the mouse and the keyboard.
+fn input_of(h: HWND) -> Option<GUITHREADINFO> {
     let mut gi: GUITHREADINFO = unsafe { std::mem::zeroed() };
     gi.cbSize = std::mem::size_of::<GUITHREADINFO>() as u32;
-    unsafe { GetGUIThreadInfo(window_pid(h).1, &mut gi) != 0 && gi.flags & GUI_INMENUMODE != 0 }
+    (unsafe { GetGUIThreadInfo(window_pid(h).1, &mut gi) } != 0).then_some(gi)
+}
+
+/// The system menu of a window, open until this is dropped.
+///
+/// Revit does idle work after every message of its main window, and each call of UI Automation into
+/// WPF is a message: a search made of thousands of them took 20 seconds in a sample project, and
+/// minutes in others. While a menu is open Windows takes the messages, without that work, and the
+/// same search takes one or two seconds. The selection, the running command and the focus stay.
+/// Keys would go to the menu, so nothing else may be sent meanwhile.
+pub struct SystemMenu(isize);
+
+impl SystemMenu {
+    /// None when the window has none, or is in the middle of something that a menu would end: a
+    /// drag, an open list, another menu.
+    pub fn open(h: HWND) -> Option<SystemMenu> {
+        let has_mouse = |who: HWND| input_of(h).is_some_and(|gi| gi.hwndCapture == who && gi.flags & (GUI_INMENUMODE | GUI_INMOVESIZE) == 0);
+        let nobody = std::ptr::null_mut();
+        // After a list of WPF is closed with a key, its main window keeps the mouse, and no menu opens.
+        let mut popups: Vec<HWND> = vec![];
+        unsafe { EnumThreadWindows(window_pid(h).1, Some(collect), &mut popups as *mut _ as LPARAM) };
+        if has_mouse(h) && !popups.into_iter().any(|p| shown(p) && is_popup(p)) {
+            unsafe { PostMessageW(h, WM_CANCELMODE, 0, 0) };
+            let t0 = Instant::now();
+            while !has_mouse(nobody) && t0.elapsed() < Duration::from_secs(1) {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        if !has_mouse(nobody) || !enabled(h) || unsafe { GetWindowLongW(h, GWL_STYLE) } as u32 & WS_SYSMENU == 0 {
+            return None;
+        }
+        unsafe { PostMessageW(h, WM_SYSCOMMAND, SC_KEYMENU as WPARAM, ' ' as LPARAM) };
+        // Dropped also when it did not open in time: messages keep their order, so it closes then.
+        let menu = SystemMenu(h as isize);
+        menu_is(h, true, 3000).then_some(menu)
+    }
+}
+
+impl Drop for SystemMenu {
+    fn drop(&mut self) {
+        unsafe { PostMessageW(self.0 as HWND, WM_CANCELMODE, 0, 0) };
+        menu_is(self.0 as HWND, false, 2000);
+    }
 }
 
 /// Open the menu of a menu bar that lies at this place, as F10 and the arrow keys do.
@@ -1333,11 +1380,7 @@ pub fn focus_of(h: HWND) -> HWND {
 
 /// The control that has keyboard focus in a window's thread, if one has it.
 pub fn focused(h: HWND) -> Option<HWND> {
-    let (_, tid) = window_pid(h);
-    let mut gi: GUITHREADINFO = unsafe { std::mem::zeroed() };
-    gi.cbSize = std::mem::size_of::<GUITHREADINFO>() as u32;
-    let known = unsafe { GetGUIThreadInfo(tid, &mut gi) } != 0;
-    Some(gi.hwndFocus).filter(|f| known && !f.is_null())
+    input_of(h).map(|gi| gi.hwndFocus).filter(|f| !f.is_null())
 }
 
 /// Run f on a fresh thread attached to a desktop. Needed for anything that shares input state
@@ -2012,6 +2055,44 @@ pub fn get_text_utf16(h: HWND) -> Result<Vec<u16>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_system_menu_ends_nothing_that_the_window_is_in_the_middle_of() {
+        use crate::testkit::{pane, Window, Workspace};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static CAUGHT: AtomicBool = AtomicBool::new(true);
+        let ws = Workspace::start("sysmenu");
+        let mouse = |h: HWND| {
+            CAUGHT.fetch_and(unsafe { SetCapture(h); GetCapture() == h }, Ordering::SeqCst);
+        };
+        let free = Window::open(&ws.desktop(), "Menus", true);
+        // Its thread has the mouse: as in a drag, while a list is open, and after one was closed.
+        let drags = Window::with(&ws.desktop(), "Menus", true, move |h| mouse(pane("part", (0, 0), h as isize, true) as HWND));
+        let lists = Window::with(&ws.desktop(), "Menus", true, move |h| {
+            pane("list", (0, 0), h as isize, false);
+            mouse(h);
+        });
+        let listed = Window::with(&ws.desktop(), "Menus", true, mouse);
+        let all = [free.hwnd, drags.hwnd, lists.hwnd, listed.hwnd];
+        on_desktop(&ws.desktop(), move || {
+            let [free, drags, lists, listed] = all.map(|h| h as HWND);
+            let menu = SystemMenu::open(free).expect("no menu");
+            assert!(in_menu(free));
+            assert!(SystemMenu::open(free).is_none(), "another menu is open");
+            assert!(in_menu(free), "and stays open");
+            drop(menu);
+            assert!(!in_menu(free));
+            assert!(CAUGHT.load(Ordering::SeqCst));
+            for busy in [drags, lists] {
+                assert!(SystemMenu::open(busy).is_none());
+                assert!(!input_of(busy).unwrap().hwndCapture.is_null(), "it has lost the mouse");
+            }
+            assert!(SystemMenu::open(listed).is_some(), "the list is closed");
+            unsafe { EnableWindow(free, 0) };
+            assert!(SystemMenu::open(free).is_none(), "a dialog holds it");
+        })
+        .unwrap();
+    }
 
     #[test]
     fn a_line_break_is_one_enter_however_it_is_written() {

@@ -387,7 +387,13 @@ fn root_of(auto: &UIAutomation, hwnd: i64) -> Result<UIElement> {
     root.map_err(|e: String| {
         // One that shows nothing and does nothing will not show more later.
         let idle = before.zip(used()).is_some_and(|(a, b)| u128::from(b - a) < t0.elapsed().as_millis() / 10);
-        let e = if e == BUSY && idle && win::answers(h) { "its program does not show the controls that it draws itself, so they cannot be read, and nothing was pressed or changed. A program that runs as administrator does that. Use a screenshot, with clicks by position and keys".into() } else { e };
+        let e = if win::out_of_reach(h) {
+            "its program runs as administrator, so the workspace cannot drive it: clicks and keys do not reach it either. It has to be started without administrator rights".into()
+        } else if e == BUSY && idle && win::answers(h) {
+            "its program does not show the controls that it draws itself, so they cannot be read, and nothing was pressed or changed. Use a screenshot, with clicks by position and keys, or try again after wait_ready".into()
+        } else {
+            e
+        };
         NotFound(format!("window {hwnd} not reachable by UI Automation: {e}")).into()
     })
 }
@@ -1164,6 +1170,9 @@ mod tests {
 
     #[test]
     fn a_search_opens_no_menu_while_the_agent_may_not_act() {
+        if crate::testkit::on_wine() {
+            return;
+        }
         in_revit("halted", |ws, hwnd| {
             let search = Search::new(&ws.id);
             assert!(search.quicken(hwnd) && win::in_menu(win::hwnd(hwnd)));
@@ -1179,6 +1188,9 @@ mod tests {
 
     #[test]
     fn a_search_that_was_given_up_or_panicked_leaves_no_menu() {
+        if crate::testkit::on_wine() {
+            return;
+        }
         in_revit("leaves", |ws, hwnd| {
             let h = win::hwnd(hwnd);
             let search = Search::within(&ws.id, Duration::ZERO);

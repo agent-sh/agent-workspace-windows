@@ -73,9 +73,8 @@ pub fn serve(id: &str) -> Result<()> {
                 // A panic in one step must not end the daemon (it owns the workspace's terminals).
                 Ok(req) => {
                     // The daemon before this one may have been ended in the middle of a search.
-                    if crate::recipes::halted(id).is_none() {
-                        let _ = win::open_desktop(&m.desktop).map(|d| win::close_left_menus(&d));
-                    }
+                    let running = crate::recipes::halted(id).is_none();
+                    let left = running.then(|| win::open_desktop(&m.desktop).ok()).flatten().and_then(|d| win::close_left_menus(&d));
                     ctx.forget_after_launch(id);
                     if let Some(w) = req.get("last_window") {
                         ctx.last_window = w.as_i64();
@@ -83,7 +82,10 @@ pub fn serve(id: &str) -> Result<()> {
                     // A look apart from the job neither uses nor changes what its steps used last.
                     let mut apart = Ctx::default();
                     let ctx = if req["apart"] == true { &mut apart } else { &mut ctx };
-                    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| actions::run(id, &req["step"], ctx, &perms))) {
+                    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match &left {
+                        Some(title) if !only_looks(&req["step"]) => Err(anyhow!("{title:?} is busy, nothing was pressed; use wait_ready and try again")),
+                        _ => actions::run(id, &req["step"], ctx, &perms),
+                    })) {
                         Ok(Ok(v)) => json!({"ok": true, "detail": v}),
                         Ok(Err(e)) => json!({"ok": false, "error": e.to_string()}),
                         Err(_) => json!({"ok": false, "error": "the step failed inside the workspace daemon (panic); the daemon keeps running"}),
@@ -259,7 +261,7 @@ mod tests {
 
     #[test]
     fn the_menu_of_a_search_whose_daemon_was_ended_takes_nothing() {
-        use crate::testkit::{alone, on_wine, Window, Workspace, MENUS, WPF};
+        use crate::testkit::{alone, on_wine, Window, Workspace, KEEPS_MENU, MENUS, WPF};
         use std::sync::atomic::Ordering;
         if on_wine() || !alone("daemon::tests::the_menu_of_a_search_whose_daemon_was_ended_takes_nothing") {
             return;
@@ -272,12 +274,19 @@ mod tests {
             let step = |s: Value| call(&id, &json!({"step": s}), Duration::from_secs(5)).unwrap();
             // A menu that a step opened is not touched.
             step_menu(own);
+            KEEPS_MENU.store(true, Ordering::SeqCst);
             win::SystemMenu::open(h).unwrap().leave_open();
             assert!(win::in_menu(h));
             let daemon = std::thread::spawn({
-                let id = id.clone();
-                move || serve(&id)
+                let (id, desktop) = (id.clone(), ws::load(&id).unwrap().desktop);
+                move || win::on_desktop(&desktop, move || serve(&id))
             });
+            // While it stays open, a key would go to it.
+            let r = step(json!({"action": "key", "key": "m", "window_id": raw}));
+            assert!(r["error"].as_str().is_some_and(|e| e.contains("is busy, nothing was pressed")), "{r}");
+            assert_eq!(step(json!({"action": "active_window"}))["ok"], true);
+            assert!(win::in_menu(h));
+            KEEPS_MENU.store(false, Ordering::SeqCst);
             // Move is only in that menu.
             let r = step(json!({"action": "ui_invoke", "name": "Move", "window_id": raw}));
             assert!(r["error"].as_str().is_some_and(|e| e.contains("no element matches")), "{r}");
@@ -289,7 +298,7 @@ mod tests {
             m.stopped = true;
             ws::save(&m).unwrap();
             let _ = call(&id, &json!({"ping": 1}), Duration::from_secs(1));
-            daemon.join().unwrap().unwrap();
+            daemon.join().unwrap().unwrap().unwrap();
         })
         .unwrap();
     }

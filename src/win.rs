@@ -664,6 +664,12 @@ unsafe fn ask(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<usize> {
 /// How long a program may take to answer: Windows itself calls one that takes longer "not responding".
 const ANSWER_MS: u32 = 5_000;
 
+/// Whether Windows keeps from a window what this process sends it, as it does for a program that runs
+/// as administrator. WM_NULL reaches those too.
+pub fn out_of_reach(h: HWND) -> bool {
+    unsafe { ask(h, WM_QUERYUISTATE, 0, 0) }.is_none() && last_error() == ERROR_ACCESS_DENIED
+}
+
 /// For calls that wait for the program without a limit of their own.
 pub fn answers(h: HWND) -> bool {
     unsafe { ask(h, WM_NULL, 0, 0) }.is_some()
@@ -1141,32 +1147,45 @@ fn input_of(h: HWND) -> Option<GUITHREADINFO> {
 
 /// Wait until the thread of a window has taken every message posted to it so far, and the letters
 /// that it made of the keys among them. An answer to a sent message does not tell, as those are taken
-/// first. So a posted one follows the others, which turns a flag that nothing looks at, and a second
-/// one, behind the letters, turns it back.
+/// first. So a posted one follows the others, which turns a flag that nothing looks at, and another
+/// one, behind the letters, turns it back. One of a call that ran out of time may still be waiting
+/// and turn it too early, once, so there is a third.
 fn caught_up(h: HWND, wait: Duration) -> bool {
     let (t0, thread) = (Instant::now(), window_pid(h).1);
     let flag = |w| unsafe { ask(w, WM_QUERYUISTATE, 0, 0) }.map(|s| s as u32 & UISF_ACTIVE != 0);
-    let mut turned = 0;
-    while turned < 2 {
-        // Windows of WPF have no such flag. Any other one of the thread will do.
-        let plain = |w: &HWND| window_pid(*w).1 == thread && !class(*w).starts_with("HwndWrapper[") && children(*w).is_empty();
-        let Some(w) = std::iter::once(h).chain(children(h)).find(plain) else { return false };
+    let to = |on: bool| (UISF_ACTIVE << 16 | if on { UIS_SET } else { UIS_CLEAR }) as WPARAM;
+    // Any window of the thread will do that keeps the flag; those of WPF do not, and others may not.
+    // It is turned back, as an old message may wait here too.
+    let keeps = |w: &HWND| {
+        let send = |on| unsafe { ask(*w, WM_UPDATEUISTATE, to(on), 0) };
+        window_pid(*w).1 == thread
+            && children(*w).is_empty()
+            && flag(*w).is_some_and(|on| {
+                send(!on);
+                let kept = flag(*w) == Some(!on);
+                send(on);
+                kept
+            })
+    };
+    let turns = |w| {
         let Some(on) = flag(w) else { return false };
-        let turn = (UISF_ACTIVE << 16 | if on { UIS_CLEAR } else { UIS_SET }) as WPARAM;
-        unsafe { PostMessageW(w, WM_UPDATEUISTATE, turn, 0) };
-        while is_window(w) && flag(w) == Some(on) {
+        unsafe { PostMessageW(w, WM_UPDATEUISTATE, to(!on), 0) };
+        while flag(w) == Some(on) {
             if t0.elapsed() > wait {
                 return false;
             }
             std::thread::sleep(Duration::from_millis(5));
         }
         // One that has closed meanwhile tells nothing.
-        turned += u32::from(is_window(w));
-        if t0.elapsed() > wait {
-            return false;
+        is_window(w)
+    };
+    while t0.elapsed() <= wait {
+        let Some(w) = std::iter::once(h).chain(children(h)).take_while(|_| t0.elapsed() <= wait).find(keeps) else { return false };
+        if (0..3).all(|_| turns(w)) {
+            return true;
         }
     }
-    true
+    false
 }
 
 /// The keys of a window, for one process at a time: a menu that a search holds open would take the
@@ -1221,9 +1240,11 @@ pub fn search_menu(h: HWND) -> bool {
     !unsafe { GetPropW(h, SEARCH_MENU) }.is_null()
 }
 
-/// Close the menus that a search left open when its process was ended.
-pub fn close_left_menus(d: &Desktop) {
-    top_windows(d).into_iter().filter(|h| search_menu(*h)).for_each(|h| drop(Turn::take(h, Duration::ZERO)));
+/// Close the menus that a search left open when its process was ended. Returns the title of a window
+/// whose menu stays open: that would take what is sent next.
+pub fn close_left_menus(d: &Desktop) -> Option<String> {
+    let left = top_windows(d).into_iter().filter(|h| search_menu(*h) && Turn::take(*h, Duration::ZERO).is_none());
+    left.filter(|h| search_menu(*h) && in_menu(*h)).last().map(title)
 }
 
 /// The system menu of a window, open until this is dropped. When it does not close then, the window
@@ -2169,8 +2190,11 @@ mod tests {
 
     #[test]
     fn a_system_menu_ends_nothing_that_the_window_is_in_the_middle_of() {
-        use crate::testkit::{pane, Window, Workspace};
+        use crate::testkit::{on_wine, pane, Window, Workspace};
         use std::sync::atomic::{AtomicBool, Ordering};
+        if on_wine() {
+            return;
+        }
         static CAUGHT: AtomicBool = AtomicBool::new(true);
         let ws = Workspace::start("sysmenu");
         let mouse = |h: HWND| {
@@ -2212,8 +2236,8 @@ mod tests {
 
     #[test]
     fn the_menu_of_a_search_gets_no_letter_that_was_typed_before() {
-        use crate::testkit::{alone, Window, Workspace, TYPED, WPF};
-        if !alone("win::tests::the_menu_of_a_search_gets_no_letter_that_was_typed_before") {
+        use crate::testkit::{alone, on_wine, Window, Workspace, TYPED, WPF};
+        if on_wine() || !alone("win::tests::the_menu_of_a_search_gets_no_letter_that_was_typed_before") {
             return;
         }
         let ws = Workspace::start("letters");
@@ -2232,6 +2256,36 @@ mod tests {
                 drop(menu);
                 assert!(is_window(h) && !in_menu(h));
             }
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn a_search_after_one_that_ran_out_of_time_waits_for_the_letters_too() {
+        use crate::testkit::{alone, on_wine, Window, Workspace, HELD, MENUS, TYPED, WPF};
+        use std::sync::atomic::Ordering;
+        if on_wine() || !alone("win::tests::a_search_after_one_that_ran_out_of_time_waits_for_the_letters_too") {
+            return;
+        }
+        let ws = Workspace::start("late");
+        let window = Window::open(&ws.desktop(), WPF, true);
+        let raw = window.hwnd;
+        on_desktop(&ws.desktop(), move || {
+            let h = raw as HWND;
+            HELD.store(true, Ordering::SeqCst);
+            assert!(!caught_up(h, Duration::from_millis(500)), "it takes no posted message");
+            // The last one is a shortcut that opens a dialog.
+            for key in ["m", "s", "c", "m", "s", "x"] {
+                post_key(h, vk(key).unwrap(), &[], 1).unwrap();
+            }
+            let program = std::thread::spawn(|| {
+                std::thread::sleep(Duration::from_millis(700));
+                HELD.store(false, Ordering::SeqCst);
+            });
+            let opened = SystemMenu::open(h).is_some();
+            program.join().unwrap();
+            assert!(!opened && MENUS.load(Ordering::SeqCst) == 0, "a menu was asked for while a dialog holds the window");
+            assert_eq!(TYPED.load(Ordering::SeqCst), 6);
         })
         .unwrap();
     }

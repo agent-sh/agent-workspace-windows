@@ -10,7 +10,7 @@ use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{mpsc, Arc, Mutex, Once};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Accessibility::*;
 use windows_sys::Win32::Foundation::HWND;
@@ -103,9 +103,13 @@ pub static COMMAND: AtomicU32 = AtomicU32::new(0);
 /// How often the button of a Window of the class "Holds" was pressed.
 pub static PRESSED: AtomicU32 = AtomicU32::new(0);
 
-/// How many letters the windows of testkit got, and how often one of them opened a menu.
+/// How many letters the windows of testkit got, and how often one of them was told to open a menu.
 pub static TYPED: AtomicU32 = AtomicU32::new(0);
 pub static MENUS: AtomicU32 = AtomicU32::new(0);
+
+/// While set, the windows of testkit answer but take no posted message: always, or once a menu is open.
+pub static HELD: AtomicBool = AtomicBool::new(false);
+pub static KEEPS_MENU: AtomicBool = AtomicBool::new(false);
 
 /// The class of a Window that UI Automation takes for one of WPF, as Revit's main window is.
 pub const WPF: &str = "HwndWrapper[Test.exe;;1]";
@@ -134,13 +138,26 @@ unsafe extern "system" fn takes_commands(h: HWND, m: u32, w: usize, l: isize) ->
         let drawn: IRawElementProviderSimple = Drawn(h as isize).into();
         return UiaReturnRawElementProvider(windows::Win32::Foundation::HWND(h), windows::Win32::Foundation::WPARAM(w), windows::Win32::Foundation::LPARAM(l), &drawn).0;
     }
-    // Those of WPF do not keep it.
-    if m == WM_UPDATEUISTATE && win::class(h).starts_with("HwndWrapper[") {
+    // Those of WPF do not keep it, nor do some others.
+    if m == WM_UPDATEUISTATE && (win::class(h).starts_with("HwndWrapper[") || win::class(h) == "Plain") {
         return 0;
     }
     match m {
-        WM_CHAR => drop(TYPED.fetch_add(1, Ordering::SeqCst)),
-        WM_ENTERMENULOOP => drop(MENUS.fetch_add(1, Ordering::SeqCst)),
+        WM_CHAR => {
+            TYPED.fetch_add(1, Ordering::SeqCst);
+            if w == 'x' as usize {
+                EnableWindow(h, 0);
+            }
+        }
+        WM_SYSCOMMAND if w as u32 & 0xfff0 == SC_KEYMENU => drop(MENUS.fetch_add(1, Ordering::SeqCst)),
+        WM_INITMENUPOPUP => {
+            // Not for ever: a test that failed would never end.
+            let t0 = Instant::now();
+            while KEEPS_MENU.load(Ordering::SeqCst) && t0.elapsed() < Duration::from_secs(20) {
+                PeekMessageW(&mut std::mem::zeroed(), std::ptr::null_mut(), 0, 0, PM_QS_SENDMESSAGE);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
         _ => {}
     }
     // A command that opens a dialog once it gets to it, as those of Revit's ribbon do.
@@ -175,6 +192,7 @@ impl Window {
     /// field with "old" (8), and waits for its dialog "Really?", which has a field too. One of a WPF
     /// class has a title bar with a system menu and a line "Ready", and one of the class "Slow" too, and both
     /// make letters of keys; the first does 20 ms of other work between two messages, the second 40 ms.
+    /// The letter x switches it off, as a dialog does.
     pub fn open(desktop: &str, class: &str, answers: bool) -> Window {
         Self::with(desktop, class, answers, |_| {})
     }
@@ -220,17 +238,26 @@ impl Window {
                     child("EDIT", "", 20, 9, dialog);
                 }
                 if class.starts_with(&win::wide("HwndWrapper[")[..12]) {
+                    c.lpszClassName = windows_sys::w!("Plain");
+                    RegisterClassW(&c);
+                    let hidden = || CreateWindowExW(0, c.lpszClassName, null as _, WS_CHILD, 0, 0, 9, 9, h, null, null, std::ptr::null());
+                    hidden();
                     CreateWindowExW(0, win::wide("Static").as_ptr(), win::wide("Ready").as_ptr(), WS_CHILD | WS_VISIBLE, 0, 140, 90, 20, h, null, null, std::ptr::null());
+                    hidden();
                 }
                 more(h);
                 tx.send(h as isize).unwrap();
                 while !done.load(Ordering::SeqCst) {
                     let mut m: MSG = std::mem::zeroed();
-                    while answers && PeekMessageW(&mut m, null, 0, 0, PM_REMOVE) != 0 {
+                    let take = || if HELD.load(Ordering::SeqCst) { PM_QS_SENDMESSAGE } else { PM_REMOVE };
+                    while answers && PeekMessageW(&mut m, null, 0, 0, take()) != 0 {
                         if idle > 5 {
                             TranslateMessage(&m);
                         }
                         DispatchMessageW(&m);
+                        if idle > 5 {
+                            break;
+                        }
                     }
                     std::thread::sleep(Duration::from_millis(idle));
                 }

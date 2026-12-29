@@ -253,6 +253,18 @@ pub fn stop(id: &str, dry_run: bool) -> Result<Value> {
     stop_as(id, dry_run, false)
 }
 
+/// The lock of the manifest is for one Windows session, so a step logged in another one can write its
+/// older copy over the mark of a stop. A new start has a new session id and is left alone.
+fn mark_again(stopped: &Manifest) -> Result<()> {
+    if load(&stopped.id).is_ok_and(|now| !now.stopped && now.session_id == stopped.session_id) {
+        update(&stopped.id, |now| {
+            now.stopped_by_user = stopped.stopped_by_user;
+            now.stopped = true;
+        })?;
+    }
+    Ok(())
+}
+
 pub fn stop_as(id: &str, dry_run: bool, by_user: bool) -> Result<Value> {
     // Marked first, so a program that is just starting sees it.
     let m = if dry_run {
@@ -276,6 +288,9 @@ pub fn stop_as(id: &str, dry_run: bool, by_user: bool) -> Result<Value> {
     for a in &m.apps {
         a.end();
     }
+    // Time for a step that was just being logged.
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    mark_again(&m)?;
     crate::daemon::wake(id);
     keep().lock().unwrap().remove(id);
     event(id, "workspace_stop", summary.clone());
@@ -1168,6 +1183,19 @@ mod tests {
     fn windows_of(ws: &Workspace, name: &str) -> Result<Vec<u32>> {
         let wm = WindowMatch { app: Some(name.into()), ..Default::default() };
         Ok(fitting(&load(&ws.id)?, &wm, [100, 200, 300].map(window).to_vec())?.iter().map(|w| w.pid).collect())
+    }
+
+    #[test]
+    fn a_stop_that_was_written_over_is_written_again() {
+        let ws = crate::testkit::Workspace::on_paper("writtenover", false, vec![]);
+        let before = load(&ws.id).unwrap();
+        let mut stopped = before.clone();
+        stopped.stopped = true;
+        mark_again(&stopped).unwrap();
+        assert!(load(&ws.id).unwrap().stopped);
+        save(&Manifest { session_id: "a new start".into(), ..before }).unwrap();
+        mark_again(&stopped).unwrap();
+        assert!(!load(&ws.id).unwrap().stopped);
     }
 
     #[test]

@@ -47,7 +47,11 @@ fn over(id: &str, job: Option<&win::Job>) -> bool {
         }
         std::thread::sleep(Duration::from_millis(20));
     }
-    !ws::dir(id).join("manifest.json").exists()
+    let gone = !ws::dir(id).join("manifest.json").exists();
+    if let Some(j) = job.filter(|_| gone) {
+        win::terminate_job(j);
+    }
+    gone
 }
 
 pub fn serve(id: &str) -> Result<()> {
@@ -135,8 +139,19 @@ pub fn wake(id: &str) {
 }
 
 /// Whether a daemon serves this workspace, seen from any Windows session: pipes have no session.
+/// Between two clients there is no pipe for a moment, so one look is not enough for a no.
 pub fn there(id: &str) -> bool {
-    unsafe { WaitNamedPipeW(win::wide(&pipe_name(id)).as_ptr(), 1) != 0 || GetLastError() != ERROR_FILE_NOT_FOUND }
+    let name = win::wide(&pipe_name(id));
+    let t0 = Instant::now();
+    loop {
+        if unsafe { WaitNamedPipeW(name.as_ptr(), 1) != 0 || GetLastError() != ERROR_FILE_NOT_FOUND } {
+            return true;
+        }
+        if t0.elapsed() > Duration::from_millis(400) {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 /// How long a step waits for its turn while the daemon runs the step of another client (a second
@@ -281,27 +296,34 @@ mod tests {
     /// a launcher left running.
     #[test]
     fn a_daemon_that_ends_takes_the_programs_of_the_job_with_it() {
-        let ws = crate::testkit::Workspace::start("leftover");
-        let m = ws::load(&ws.id).unwrap();
-        let job = win::open_job(&m.job).unwrap();
-        let log = ws::dir(&ws.id).join("leftover.log");
-        let line = "cmd.exe /c ping -n 60 127.0.0.1";
-        let _program = win::launch_logged(&m.desktop, line, None, &job, &[], &log, &log).unwrap();
-        let id = ws.id.clone();
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || tx.send(serve(&id).is_ok()));
-        assert_eq!(call(&ws.id, &json!({"ping": 1}), Duration::from_secs(5)).unwrap()["ok"], true);
-        assert!(!win::job_pids(&job).is_empty());
-        std::thread::sleep(Duration::from_millis(300));
-        let mut m = m;
-        m.stopped = true;
-        ws::save(&m).unwrap();
-        wake(&ws.id);
-        assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(true));
-        let t0 = Instant::now();
-        while !win::job_pids(&job).is_empty() {
-            assert!(t0.elapsed() < Duration::from_secs(5), "still running: {:?}", win::job_pids(&job));
-            std::thread::sleep(Duration::from_millis(20));
+        for (name, removed) in [("leftstopped", false), ("leftremoved", true)] {
+            let ws = crate::testkit::Workspace::start(name);
+            let m = ws::load(&ws.id).unwrap();
+            let job = win::open_job(&m.job).unwrap();
+            let log = std::env::temp_dir().join(format!("leftover-{}-{removed}.log", std::process::id()));
+            let line = "cmd.exe /c ping -n 60 127.0.0.1";
+            let _program = win::launch_logged(&m.desktop, line, None, &job, &[], &log, &log).unwrap();
+            let id = ws.id.clone();
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || tx.send(serve(&id).is_ok()));
+            assert_eq!(call(&ws.id, &json!({"ping": 1}), Duration::from_secs(5)).unwrap()["ok"], true);
+            assert!(!win::job_pids(&job).is_empty());
+            std::thread::sleep(Duration::from_millis(300));
+            if removed {
+                std::fs::remove_dir_all(ws::dir(&ws.id)).unwrap();
+            } else {
+                let mut m = m;
+                m.stopped = true;
+                ws::save(&m).unwrap();
+            }
+            wake(&ws.id);
+            assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(true));
+            let t0 = Instant::now();
+            while !win::job_pids(&job).is_empty() {
+                assert!(t0.elapsed() < Duration::from_secs(5), "removed {removed}, still running: {:?}", win::job_pids(&job));
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let _ = std::fs::remove_file(log);
         }
     }
 

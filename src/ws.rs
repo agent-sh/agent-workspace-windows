@@ -256,10 +256,12 @@ pub fn stop(id: &str, dry_run: bool) -> Result<Value> {
 /// The lock of the manifest is for one Windows session, so a step logged in another one can write its
 /// older copy over the mark of a stop. A new start has a new session id and is left alone.
 fn mark_again(stopped: &Manifest) -> Result<()> {
-    if load(&stopped.id).is_ok_and(|now| !now.stopped && now.session_id == stopped.session_id) {
+    if load(&stopped.id).is_ok_and(|now| !now.stopped) {
         update(&stopped.id, |now| {
-            now.stopped_by_user = stopped.stopped_by_user;
-            now.stopped = true;
+            if !now.stopped && now.session_id == stopped.session_id {
+                now.stopped_by_user = stopped.stopped_by_user;
+                now.stopped = true;
+            }
         })?;
     }
     Ok(())
@@ -290,10 +292,11 @@ pub fn stop_as(id: &str, dry_run: bool, by_user: bool) -> Result<Value> {
     }
     // Time for a step that was just being logged.
     std::thread::sleep(std::time::Duration::from_millis(50));
-    mark_again(&m)?;
+    let marked = mark_again(&m);
     crate::daemon::wake(id);
     keep().lock().unwrap().remove(id);
     event(id, "workspace_stop", summary.clone());
+    marked?;
     Ok(json!({"stopped": true, "terminated": summary}))
 }
 
@@ -993,14 +996,13 @@ pub fn cleanup_stale(only: Option<&str>, dry_run: bool) -> Result<Value> {
     let mut skipped = vec![];
     let mut removed = vec![];
     if let Ok(rd) = fs::read_dir(root()) {
-        for e in rd.flatten() {
-            if !e.path().is_dir() {
-                continue;
-            }
-            let id = e.file_name().to_string_lossy().to_string();
-            if only.map(|o| o != id).unwrap_or(false) {
-                continue;
-            }
+        let id_of = |e: &fs::DirEntry| e.file_name().to_string_lossy().to_string();
+        let folders: Vec<fs::DirEntry> = rd.flatten().filter(|e| e.path().is_dir() && only.is_none_or(|o| o == id_of(e))).collect();
+        let going: Vec<String> = folders.iter().map(id_of).filter(|id| load(id).is_ok_and(|m| !m.stopped)).collect();
+        // Asked once for all, and before the manifests are read, so a start meanwhile is seen.
+        let served = crate::daemon::served(&going);
+        for e in folders {
+            let id = id_of(&e);
             let Ok(m) = load(&id) else {
                 skipped.push(json!({"id": id, "reason": "no manifest: not a workspace folder, left alone"}));
                 continue;
@@ -1008,7 +1010,7 @@ pub fn cleanup_stale(only: Option<&str>, dry_run: bool) -> Result<Value> {
             let desktop_live = win::open_desktop(&m.desktop).is_ok();
             let running: Vec<u32> = m.apps.iter().filter(|a| a.runs()).map(|a| a.pid).collect();
             let job_pids: Vec<u32> = win::open_job(&m.job).map(|j| win::job_pids(&j)).unwrap_or_default();
-            let stale = m.stopped || (!desktop_live && running.is_empty() && job_pids.is_empty() && !crate::daemon::there(&id));
+            let stale = m.stopped || (!desktop_live && running.is_empty() && job_pids.is_empty() && !served.contains(&id));
             if !stale {
                 skipped.push(json!({"id": id, "reason": "live", "apps_running": running.len()}));
                 continue;

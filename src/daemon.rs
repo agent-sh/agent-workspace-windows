@@ -47,7 +47,7 @@ fn over(id: &str, job: Option<&win::Job>) -> bool {
         }
         std::thread::sleep(Duration::from_millis(20));
     }
-    let gone = !ws::dir(id).join("manifest.json").exists();
+    let gone = ws::dir(id).join("manifest.json").try_exists().is_ok_and(|there| !there);
     if let Some(j) = job.filter(|_| gone) {
         win::terminate_job(j);
     }
@@ -138,17 +138,17 @@ pub fn wake(id: &str) {
     let _ = std::fs::OpenOptions::new().read(true).write(true).open(pipe_name(id));
 }
 
-/// Whether a daemon serves this workspace, seen from any Windows session: pipes have no session.
-/// Between two clients there is no pipe for a moment, so one look is not enough for a no.
-pub fn there(id: &str) -> bool {
-    let name = win::wide(&pipe_name(id));
+/// The workspaces out of these that a daemon serves, seen from any Windows session: pipes have no
+/// session. Between two clients there is no pipe for a moment, so one look is not enough for a no.
+pub fn served(ids: &[String]) -> Vec<String> {
+    let (mut yes, mut open) = (vec![], ids.to_vec());
     let t0 = Instant::now();
     loop {
-        if unsafe { WaitNamedPipeW(name.as_ptr(), 1) != 0 || GetLastError() != ERROR_FILE_NOT_FOUND } {
-            return true;
-        }
-        if t0.elapsed() > Duration::from_millis(400) {
-            return false;
+        let (found, rest) = open.into_iter().partition(|id| unsafe { WaitNamedPipeW(win::wide(&pipe_name(id)).as_ptr(), 1) != 0 || GetLastError() != ERROR_FILE_NOT_FOUND });
+        yes.extend::<Vec<String>>(found);
+        open = rest;
+        if open.is_empty() || t0.elapsed() > Duration::from_millis(400) {
+            return yes;
         }
         std::thread::sleep(Duration::from_millis(10));
     }

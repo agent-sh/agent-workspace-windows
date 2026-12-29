@@ -33,6 +33,23 @@ fn only_looks(step: &Value) -> bool {
     matches!(action.as_str(), "terminal_read" | "active_window" | "ui_read" | "ui_find" | "ui_wait")
 }
 
+/// Whether the workspace is stopped or gone. A manifest that cannot be read just now, as another
+/// process may be writing it, is read again: a daemon that ends takes the terminals with it.
+fn over(id: &str, job: Option<&win::Job>) -> bool {
+    for _ in 0..10 {
+        if let Ok(m) = ws::load(id) {
+            // Programs that a stop from another Windows session could not reach. Once this handle
+            // of the job is closed nobody can find them by its name.
+            if let Some(j) = job.filter(|_| m.stopped) {
+                win::terminate_job(j);
+            }
+            return m.stopped;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    !ws::dir(id).join("manifest.json").exists()
+}
+
 pub fn serve(id: &str) -> Result<()> {
     let m = ws::load(id)?;
     // One daemon per workspace: a second one (started while the first was between pipe
@@ -44,12 +61,12 @@ pub fn serve(id: &str) -> Result<()> {
     }
     // Hold the workspace job open: a job with no open handle can no longer be found by name,
     // so a restarted MCP server could not end the workspace's processes.
-    let _job = win::open_job(&m.job);
+    let job = win::open_job(&m.job);
     let name = win::wide(&pipe_name(id));
     let perms = Permissions::default();
     let mut ctx = Ctx::default();
     loop {
-        if ws::load(id).map(|m| m.stopped).unwrap_or(true) {
+        if over(id, job.as_ref()) {
             return Ok(());
         }
         let h = unsafe {
@@ -57,6 +74,11 @@ pub fn serve(id: &str) -> Result<()> {
         };
         if h == INVALID_HANDLE_VALUE {
             bail!("CreateNamedPipeW failed: {}", unsafe { GetLastError() });
+        }
+        // Looked at again now that there is a pipe: a stop before it found nothing to wake.
+        if over(id, job.as_ref()) {
+            unsafe { CloseHandle(h) };
+            return Ok(());
         }
         let ok = unsafe { ConnectNamedPipe(h, std::ptr::null_mut()) } != 0 || unsafe { GetLastError() } == ERROR_PIPE_CONNECTED;
         if !ok {
@@ -102,6 +124,19 @@ pub fn serve(id: &str) -> Result<()> {
         }
         // dropping the File closes the pipe instance; loop for the next client
     }
+}
+
+/// Let the daemon of a workspace that was stopped or removed see it. A stop ends the job of the
+/// workspace, but a job is found by name only from the same Windows session: a stop from another
+/// one, such as over SSH, leaves the daemon waiting for a client. Any client makes it look again.
+/// Without a daemon, or with one at work, which looks by itself afterwards, this does nothing.
+pub fn wake(id: &str) {
+    let _ = std::fs::OpenOptions::new().read(true).write(true).open(pipe_name(id));
+}
+
+/// Whether a daemon serves this workspace, seen from any Windows session: pipes have no session.
+pub fn there(id: &str) -> bool {
+    unsafe { WaitNamedPipeW(win::wide(&pipe_name(id)).as_ptr(), 1) != 0 || GetLastError() != ERROR_FILE_NOT_FOUND }
 }
 
 /// How long a step waits for its turn while the daemon runs the step of another client (a second
@@ -216,6 +251,74 @@ mod tests {
         let r = within(Duration::from_secs(5), move || call_within(&id, &req, Duration::from_secs(1), Duration::from_millis(300)));
         unsafe { CloseHandle(pipe) };
         assert!(r.as_ref().is_some_and(|r| r.as_ref().is_err_and(|e| e.to_string().contains("did not answer"))), "{r:?}");
+    }
+
+    /// The daemon runs outside the job here, as one that the stop cannot reach.
+    #[test]
+    fn a_daemon_that_the_job_does_not_end_goes_with_its_workspace() {
+        let ends = |name: &str, end: fn(&str)| {
+            let ws = crate::testkit::Workspace::on_paper(name, false, vec![]);
+            let id = ws.id.clone();
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || tx.send(serve(&id).is_ok()));
+            assert_eq!(call(&ws.id, &json!({"ping": 1}), Duration::from_secs(5)).unwrap()["ok"], true);
+            // It waits for the next client by now.
+            std::thread::sleep(Duration::from_millis(300));
+            assert!(rx.try_recv().is_err(), "ended before the stop");
+            end(&ws.id);
+            assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(true), "{name}: the daemon stayed");
+        };
+        ends("stopapart", |id| drop(ws::stop(id, false).unwrap()));
+        ends("cleanapart", |id| {
+            let mut m = ws::load(id).unwrap();
+            m.stopped = true;
+            ws::save(&m).unwrap();
+            ws::cleanup_stale(Some(id), false).unwrap();
+        });
+    }
+
+    /// A stop from another Windows session finds no job by its name, so only the daemon can end what
+    /// a launcher left running.
+    #[test]
+    fn a_daemon_that_ends_takes_the_programs_of_the_job_with_it() {
+        let ws = crate::testkit::Workspace::start("leftover");
+        let m = ws::load(&ws.id).unwrap();
+        let job = win::open_job(&m.job).unwrap();
+        let log = ws::dir(&ws.id).join("leftover.log");
+        let line = "cmd.exe /c ping -n 60 127.0.0.1";
+        let _program = win::launch_logged(&m.desktop, line, None, &job, &[], &log, &log).unwrap();
+        let id = ws.id.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || tx.send(serve(&id).is_ok()));
+        assert_eq!(call(&ws.id, &json!({"ping": 1}), Duration::from_secs(5)).unwrap()["ok"], true);
+        assert!(!win::job_pids(&job).is_empty());
+        std::thread::sleep(Duration::from_millis(300));
+        let mut m = m;
+        m.stopped = true;
+        ws::save(&m).unwrap();
+        wake(&ws.id);
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(true));
+        let t0 = Instant::now();
+        while !win::job_pids(&job).is_empty() {
+            assert!(t0.elapsed() < Duration::from_secs(5), "still running: {:?}", win::job_pids(&job));
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Its desktop and job cannot be seen from another Windows session.
+    #[test]
+    fn a_cleanup_leaves_a_workspace_with_a_daemon_alone() {
+        let ws = crate::testkit::Workspace::on_paper("elsewhere", false, vec![]);
+        let id = ws.id.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || tx.send(serve(&id).is_ok()));
+        assert_eq!(call(&ws.id, &json!({"ping": 1}), Duration::from_secs(5)).unwrap()["ok"], true);
+        std::thread::sleep(Duration::from_millis(300));
+        let r = ws::cleanup_stale(Some(&ws.id), false).unwrap();
+        assert_eq!(r["skipped"][0]["reason"], "live", "{r}");
+        assert!(ws::load(&ws.id).is_ok());
+        ws::stop(&ws.id, false).unwrap();
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(true));
     }
 
     #[test]

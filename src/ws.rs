@@ -276,6 +276,7 @@ pub fn stop_as(id: &str, dry_run: bool, by_user: bool) -> Result<Value> {
     for a in &m.apps {
         a.end();
     }
+    crate::daemon::wake(id);
     keep().lock().unwrap().remove(id);
     event(id, "workspace_stop", summary.clone());
     Ok(json!({"stopped": true, "terminated": summary}))
@@ -992,7 +993,7 @@ pub fn cleanup_stale(only: Option<&str>, dry_run: bool) -> Result<Value> {
             let desktop_live = win::open_desktop(&m.desktop).is_ok();
             let running: Vec<u32> = m.apps.iter().filter(|a| a.runs()).map(|a| a.pid).collect();
             let job_pids: Vec<u32> = win::open_job(&m.job).map(|j| win::job_pids(&j)).unwrap_or_default();
-            let stale = m.stopped || (!desktop_live && running.is_empty() && job_pids.is_empty());
+            let stale = m.stopped || (!desktop_live && running.is_empty() && job_pids.is_empty() && !crate::daemon::there(&id));
             if !stale {
                 skipped.push(json!({"id": id, "reason": "live", "apps_running": running.len()}));
                 continue;
@@ -1009,7 +1010,9 @@ pub fn cleanup_stale(only: Option<&str>, dry_run: bool) -> Result<Value> {
                 }
             }
             keep().lock().unwrap().remove(&id);
-            match fs::remove_dir_all(e.path()) {
+            let gone = fs::remove_dir_all(e.path());
+            crate::daemon::wake(&id);
+            match gone {
                 Ok(()) => removed.push(entry),
                 Err(err) => skipped.push(json!({"id": id, "reason": format!("could not remove: {err}")})),
             }
